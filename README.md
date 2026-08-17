@@ -1,0 +1,120 @@
+# notebook
+
+An interactive computing workspace for the browser, built on Scala 3.8.4 with Mill.
+
+Cells contain Scala code or text. Together they form a **dependency DAG**: evaluating a
+cell re-evaluates its transitive dependents (and lazily evaluates missing upstream cells
+first). The same workspace renders as a linear **notebook** or as a **node canvas** —
+the engine is layout-agnostic, so other frontends (e.g. VS Code notebooks) can drive it.
+
+## Modules
+
+```
+core    cross JVM/JS   workspace model, DAG + invalidation, content hashing,
+                       using-directive parsing, display-value schema (incl. tabular),
+                       tapir endpoint definitions, jsoniter wire codecs,
+                       scala-object-notation file format
+kernel  JVM subprocess embeds the Scala 3 compiler; wraps each cell in a fresh
+                       generation object (REPL-style shadowing), parses sources to
+                       discover referenced bindings (DAG edges + precise imports),
+                       reflects bindings for inspection, renders values to the
+                       display schema, captures stdout; JSON-RPC over stdio
+server  JVM            tapir + netty-sync (Loom); kernel supervisor; coursier
+                       resolution of `//> using dep` directives;
+                       scala3-presentation-compiler for completions/hover;
+                       workspace file store + sidecar output cache
+ui      Scala.js       Laminar app: notebook layout, draggable node-graph layout,
+                       value/table visualiser; code cells use CodeMirror 6
+                       (vendored bundle, ui/vendor) with Scala highlighting and
+                       compiler-backed lint / completions / hover
+```
+
+## Run
+
+Development (Mill wires the kernel classpath and linked UI assets via `forkEnv`):
+
+```
+./mill server.run [--port 8080] [--file demo/demo.workspace.scala]
+```
+
+Standalone (one self-contained jar — server, kernel, and UI resources; the kernel
+subprocess is spawned from the jar itself):
+
+```
+./mill dist.assembly
+java -jar out/dist/assembly.dest/out.jar [--port 8080] [--file my.workspace.scala]
+```
+
+then open http://localhost:8080. `NOTEBOOK_KERNEL_CLASSPATH` / `NOTEBOOK_UI_ASSETS` /
+`NOTEBOOK_UI_VENDOR` remain available as overrides but are not required.
+
+- **Ctrl/Cmd+Enter** run cell · completions as you type (and after `.`) · hover for
+  signatures · error squiggles appear ~0.6s after you stop typing
+- `run` on a cell evaluates it and cascades through the DAG
+- `save` exports the workspace and caches outputs
+
+Editor features are cross-cell aware: the server wraps each cell in the same
+imports the kernel generates and puts kernel generation classfiles on the
+presentation-compiler classpath, so `points.` completes with the real
+`Vector[Point]` API even when `points` is defined in another (already-run) cell.
+All definitions travel this way, not just `val`s: classes, objects, enums, defs,
+type aliases and givens (anonymous givens too, via their TASTy-mangled names) are
+enumerated from each cell's TASTy output and imported into dependent cells — and
+using any of them records a DAG edge, so editing the defining cell re-evaluates
+its users.
+Diagnostics come from a typer-only run of the real compiler frontend (the Scala 3
+presentation compiler's `didChange` does not report diagnostics), so squiggles
+match `./mill`-grade errors exactly.
+
+## Workspace format
+
+A workspace exports to a vanilla `.scala` file holding one
+`val Workspace = (...)` declaration in
+[scala-object-notation](https://github.com/bishabosha/scala-object-notation) — diffable,
+parseable, and it records the DAG. Cell outputs are cached in a sidecar
+`<file>.cache/` directory keyed by content hash (cell source + transitive dependency
+hashes), so reopening a workspace shows cached results without a kernel, and any
+upstream edit invalidates the downstream chain.
+
+## Dependencies in cells
+
+Declare scala-cli style directives in a code cell:
+
+```scala
+//> using dep org.typelevel::cats-core:2.12.0
+```
+
+The server resolves them with Coursier and feeds both the kernel and the presentation
+compiler. Dependency changes apply live: whenever a cell edit changes the workspace's
+directive set, the server re-resolves, restarts the kernel with the new classpath and
+rebuilds the presentation compiler — previously evaluated cells are marked stale, since
+the kernel session (like any notebook kernel restart) starts fresh.
+
+## Tests
+
+```
+./mill __.test
+```
+
+Covers DAG invalidation/topology, hash-chain invalidation, the workspace-format
+round-trip, using-directive parsing, and end-to-end kernel evaluation (bindings,
+dependency discovery, generation shadowing, stdout capture, error diagnostics,
+tabular rendering).
+
+## Notes / next steps
+
+- Dependency discovery uses parser-level scanning; binding **types** are read from the
+  compiled cell's TASTy output (`TastyBindings`), so they are un-erased Scala types.
+- Value visualisers are resolved at **cell compile time**: the wrapper captures
+  `val __display_x = Inspect.of(x)`, an inline `summonFrom` that picks a derived
+  `ValueDisplay` for the binding's static type (named tuples render with their labels —
+  single values as labelled records, collections as labelled tables, schema available
+  even for empty collections) and falls back to the runtime-structural `Render`.
+  Cells compile with `-experimental` (dataframe-nt and the kernel's own classes
+  require it), and the presentation compiler matches.
+- `dataframe-nt` is on the kernel classpath (rendered via its own pretty-printer;
+  first-class `Table` extraction pending public column accessors).
+- WebSocket push for cell states (netty-sync supports WS via Ox) is stubbed out in
+  favour of full-state responses for now.
+- The kernel is one JVM per server; per-workspace kernels and hot dependency reload
+  are straightforward extensions of `KernelClient`.
