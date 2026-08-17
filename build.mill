@@ -1,0 +1,109 @@
+package build
+
+import mill.*, scalalib.*, scalajslib.*, scalajslib.api.*
+
+object V {
+  val scala = "3.8.4"
+  val scalaJS = "1.22.0"
+
+  val tapir = "1.13.31"
+  val jsoniter = "2.40.1"
+  val laminar = "17.2.1"
+  val scalajsDom = "2.8.1"
+  val scon = "0.4.3"
+  val dataframe = "0.1.6-SNAPSHOT"
+  val coursierInterface = "1.0.28"
+  val munit = "1.3.5"
+}
+
+trait Common extends ScalaModule {
+  def scalaVersion = V.scala
+  def scalacOptions = Seq("-deprecation", "-feature", "-unchecked")
+
+  trait CommonTests extends ScalaTests with TestModule.Munit {
+    def mvnDeps = Seq(mvn"org.scalameta::munit::${V.munit}")
+  }
+}
+
+/** Shared model + protocol: workspace, cells, DAG, display schemas, endpoints. Cross JVM/JS. */
+object core extends Module {
+  trait CoreModule extends Common with PlatformScalaModule {
+    def mvnDeps = Seq(
+      mvn"io.github.bishabosha::scala-object-notation::${V.scon}",
+      mvn"com.github.plokhotnyuk.jsoniter-scala::jsoniter-scala-core::${V.jsoniter}",
+      mvn"com.github.plokhotnyuk.jsoniter-scala::jsoniter-scala-macros::${V.jsoniter}",
+      mvn"com.softwaremill.sttp.tapir::tapir-core::${V.tapir}",
+      mvn"com.softwaremill.sttp.tapir::tapir-jsoniter-scala::${V.tapir}"
+    )
+  }
+  object jvm extends CoreModule {
+    object test extends CommonTests
+  }
+  object js extends CoreModule with ScalaJSModule {
+    def scalaJSVersion = V.scalaJS
+  }
+}
+
+/** Kernel subprocess: embeds the Scala 3 compiler, evaluates cells, tracks bindings. */
+object kernel extends Common {
+  def moduleDeps = Seq(core.jvm)
+  // -experimental: dataframe-nt 0.1.6 is built with experimental named tuples (Scala 3.6)
+  def scalacOptions = super.scalacOptions() ++ Seq("-experimental")
+  def mvnDeps = Seq(
+    mvn"org.scala-lang::scala3-compiler::${V.scala}",
+    mvn"org.scala-lang::scala3-tasty-inspector::${V.scala}",
+    mvn"io.github.bishabosha::dataframe-nt::${V.dataframe}"
+  )
+  def mainClass = Some("notebook.kernel.KernelMain")
+  object test extends CommonTests
+}
+
+/** Local host process: HTTP/WS server, kernel supervisor, presentation compiler, workspace store. */
+object server extends Common {
+  def moduleDeps = Seq(core.jvm)
+  def mvnDeps = Seq(
+    mvn"com.softwaremill.sttp.tapir::tapir-netty-server-sync::${V.tapir}",
+    mvn"com.softwaremill.sttp.tapir::tapir-files::${V.tapir}",
+    mvn"org.scala-lang::scala3-presentation-compiler::${V.scala}",
+    mvn"io.get-coursier:interface:${V.coursierInterface}"
+  )
+  def mainClass = Some("notebook.server.ServerMain")
+
+  /** Dev wiring: the server spawns the kernel from its runClasspath and serves the linked UI. */
+  def forkEnv = Task {
+    Map(
+      "NOTEBOOK_KERNEL_CLASSPATH" -> kernel.runClasspath().map(_.path).mkString(java.io.File.pathSeparator),
+      "NOTEBOOK_UI_ASSETS" -> ui.fastLinkJS().dest.path.toString,
+      "NOTEBOOK_UI_VENDOR" -> (ui.moduleDir / "vendor").toString
+    )
+  }
+  object test extends CommonTests
+}
+
+/** Standalone distribution: one assembly jar bundling server + kernel + UI.
+  * `./mill dist.assembly` then `java -jar out/dist/assembly.dest/out.jar`.
+  * The server spawns the kernel from the jar itself and serves the UI from
+  * classpath resources — no environment variables needed.
+  */
+object dist extends Common {
+  def moduleDeps = Seq(server, kernel)
+  def mainClass = Some("notebook.server.ServerMain")
+  def resources = Task {
+    os.copy(ui.fastLinkJS().dest.path, Task.dest / "assets", createFolders = true)
+    os.copy(ui.vendorDir().path, Task.dest / "vendor", createFolders = true)
+    Seq(PathRef(Task.dest))
+  }
+}
+
+/** Browser UI: Laminar app rendering notebook and node-graph layouts. */
+object ui extends Common with ScalaJSModule {
+  def scalaJSVersion = V.scalaJS
+  /** vendored single-file CodeMirror bundle, served at /vendor */
+  def vendorDir = Task.Source(moduleDir / "vendor")
+  def moduleDeps = Seq(core.js)
+  def moduleKind = ModuleKind.ESModule
+  def mvnDeps = Seq(
+    mvn"com.raquo::laminar::${V.laminar}",
+    mvn"org.scala-js::scalajs-dom::${V.scalajsDom}"
+  )
+}

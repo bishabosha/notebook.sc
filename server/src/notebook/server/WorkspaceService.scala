@@ -1,0 +1,270 @@
+package notebook.server
+
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Path}
+
+import scala.collection.mutable
+import scala.util.control.NonFatal
+
+import com.github.plokhotnyuk.jsoniter_scala.core.{readFromString, writeToString}
+
+import notebook.core.*
+import notebook.core.KernelProtocol.{KernelRequest, KernelResponse}
+import notebook.core.Protocol.cellStateCodec
+
+/** Holds the live workspace: cells, the reactive DAG, per-cell evaluation
+  * state, and the sidecar output cache. Evaluating a cell re-evaluates its
+  * transitive dependents (and lazily evaluates missing upstream cells first).
+  */
+final class WorkspaceService(
+    filePath: Path,
+    kernel: KernelClient,
+    pc: PcService,
+    initial: Workspace,
+    /** re-resolve + restart kernel/pc for a new set of dependency coordinates */
+    onDepsChanged: Vector[String] => Unit = _ => ()
+):
+
+  private var workspace: Workspace = initial
+  private var dag: Dag = initial.dag
+  private var states: Map[CellId, CellState] = Map.empty
+  // cells evaluated successfully in the current kernel session
+  private var sessionOk: Set[CellId] = Set.empty
+  private var depCoords: Vector[String] = UsingDirectives.allDependencies(initial.cells)
+
+  refreshStates()
+  loadCache()
+
+  private def cacheDir: Path =
+    filePath.resolveSibling(filePath.getFileName.toString + ".cache")
+
+  private def currentHashes: Map[CellId, String] =
+    Hashing.cellHashes(workspace.cells, dag)
+
+  def view: WorkspaceView = synchronized {
+    WorkspaceView(workspace.withEdges(dag.edges), orderedStates)
+  }
+
+  def updateCell(id: CellId, source: String): WorkspaceView = synchronized {
+    applySource(id, source)
+    syncDeps()
+    refreshStates()
+    view
+  }
+
+  /** Update a cell's source; if it actually changed, the cell and its
+    * transitive dependents are no longer session-consistent — a later run must
+    * re-evaluate them rather than trust the kernel's existing bindings.
+    */
+  private def applySource(id: CellId, source: String): Unit =
+    if workspace.cell(id).exists(_.source != source) then
+      workspace = workspace.updateCell(id, source)
+      sessionOk -= id
+      sessionOk --= dag.transitiveDependents(id)
+
+  def addCell(after: Option[CellId], kind: CellKind): WorkspaceView = synchronized {
+    val id = workspace.freshId
+    val source = kind match
+      case CellKind.Code => ""
+      case CellKind.Text => ""
+    workspace = workspace.addCell(Cell(id, kind, source), after)
+    refreshStates()
+    view
+  }
+
+  def removeCell(id: CellId): WorkspaceView = synchronized {
+    workspace = workspace.removeCell(id)
+    dag = dag.without(id)
+    states -= id
+    sessionOk -= id
+    kernel.request(KernelRequest.Invalidate(id))
+    pc.removeCell(id)
+    syncDeps()
+    refreshStates()
+    view
+  }
+
+  def moveNode(id: CellId, x: Double, y: Double): WorkspaceView = synchronized {
+    val graph0 = workspace.layouts.graph.filterNot(_.id == id) :+ NodePos(id, x, y)
+    workspace = workspace.copy(layouts = workspace.layouts.copy(graph = graph0))
+    view
+  }
+
+  /** Evaluate `id` and cascade through the DAG: upstream cells missing from
+    * the kernel session are evaluated first; transitive dependents are
+    * re-evaluated after; dependents of a failed cell are marked stale.
+    */
+  def run(id: CellId, sources: Vector[CellSource] = Vector.empty): Either[String, RunResponse] = synchronized {
+    // apply the client's current editor contents first, atomically with the
+    // evaluation — a run can never race ahead of the edits it includes
+    sources.foreach(s => applySource(s.id, s.source))
+    syncDeps()
+    refreshStates()
+    workspace.cell(id) match
+      case None => Left(s"no such cell: $id")
+      case Some(_) =>
+        val visiting = mutable.Set.empty[CellId]
+
+        def ensureEvaluated(cid: CellId, force: Boolean): Boolean =
+          if sessionOk.contains(cid) && !force then true
+          else if !visiting.add(cid) then false // dependency cycle
+          else
+            try
+              val depsOk = dag.dependenciesOf(cid).toVector.sorted
+                .forall(dep => ensureEvaluated(dep, force = false))
+              depsOk && evalOne(cid)
+            finally visiting -= cid
+
+        val rootOk = ensureEvaluated(id, force = true)
+
+        if rootOk then
+          // cascade: re-evaluate transitive dependents; the DAG can gain edges
+          // as evaluations report their true dependencies, so recompute.
+          var done = Set(id)
+          var failedOrSkipped = Set.empty[CellId]
+          var continue = true
+          while continue do
+            dag.evaluationPlan(id) match
+              case Left(_) => continue = false
+              case Right(plan) =>
+                plan.find(cid => !done(cid) && !failedOrSkipped(cid)) match
+                  case None => continue = false
+                  case Some(cid) =>
+                    val blockedByFailure =
+                      dag.dependenciesOf(cid).exists(failedOrSkipped)
+                    if blockedByFailure then
+                      markStale(cid)
+                      failedOrSkipped += cid
+                    else if ensureEvaluated(cid, force = true) then done += cid
+                    else failedOrSkipped += cid
+
+        refreshHashesAfterRun()
+        Right(RunResponse(orderedStates, dag.edges))
+  }
+
+  def save(): SaveResponse = synchronized {
+    workspace = workspace.withEdges(dag.edges)
+    Files.writeString(filePath, WorkspaceFormat.render(workspace), StandardCharsets.UTF_8)
+    Files.createDirectories(cacheDir)
+    val hashes = currentHashes
+    val cacheable = states.values.toVector.filter(s =>
+      (s.status == CellStatus.Ok || s.status == CellStatus.Cached) && s.hash == hashes.getOrElse(s.id, "")
+    )
+    cacheable.foreach { s =>
+      val path = cacheDir.resolve(s.hash + ".json")
+      Files.writeString(path, writeToString(s.copy(status = CellStatus.Cached)), StandardCharsets.UTF_8)
+    }
+    SaveResponse(filePath.toString, cacheable.length)
+  }
+
+  // --- internals ---
+
+  private def evalOne(cid: CellId): Boolean = workspace.cell(cid) match
+    case None       => false
+    case Some(cell) => evalCell(cell)
+
+  private def evalCell(cell: Cell): Boolean =
+    val cid = cell.id
+    val hash = currentHashes.getOrElse(cid, "")
+    cell.kind match
+      case CellKind.Text =>
+        states = states.updated(
+          cid,
+          CellState(cid, CellStatus.Ok, hash, Some(DisplayValue.Markup(cell.source)), Vector.empty, "", None, 0L)
+        )
+        sessionOk += cid
+        true
+      case CellKind.Code =>
+        kernel.request(KernelRequest.Eval(cid, cell.source)) match
+          case ev: KernelResponse.Evaluated =>
+            dag = dag.withDependencies(cid, ev.dependsOn.toSet)
+            val valNames = ev.bindings.map(_.name).toSet
+            states = states.updated(
+              cid,
+              CellState(
+                cid, CellStatus.Ok, hash, ev.display, ev.bindings, ev.stdout, None, ev.durationMs,
+                defines = ev.exports.filterNot(valNames)
+              )
+            )
+            sessionOk += cid
+            pc.updateContext(cid, ev.objectName, ev.outputDir, ev.exports)
+            true
+          case KernelResponse.EvalFailed(_, message, diagnostics, stdout) =>
+            val detail = diagnostics
+              .map(d => if d.line > 0 then s"line ${d.line}: ${d.message}" else d.message)
+              .mkString("\n")
+            val error = if detail.isEmpty then message else s"$message\n$detail"
+            states = states.updated(
+              cid,
+              CellState(cid, CellStatus.Error, hash, None, Vector.empty, stdout, Some(error), 0L)
+            )
+            sessionOk -= cid
+            false
+          case KernelResponse.Crashed(message) =>
+            states = states.updated(
+              cid,
+              CellState(cid, CellStatus.Error, hash, None, Vector.empty, "", Some(message), 0L)
+            )
+            sessionOk = Set.empty // kernel restarted; session bindings are gone
+            false
+          case _ => false
+
+  private def markStale(cid: CellId): Unit =
+    states.get(cid).foreach { s =>
+      val status = s.status match
+        case CellStatus.Ok | CellStatus.Cached => CellStatus.Stale
+        case other                             => other
+      states = states.updated(cid, s.copy(status = status))
+    }
+
+  /** If the workspace's `//> using dep` set changed, re-resolve and restart
+    * the kernel + presentation compiler. The kernel session is lost, so every
+    * evaluated cell becomes stale.
+    */
+  private def syncDeps(): Unit =
+    val coords = UsingDirectives.allDependencies(workspace.cells)
+    if coords != depCoords then
+      depCoords = coords
+      onDepsChanged(coords)
+      sessionOk = Set.empty
+      workspace.cells.foreach(c => markStale(c.id))
+
+  private def orderedStates: Vector[CellState] =
+    workspace.cells.map(c => states.getOrElse(c.id, CellState.idle(c.id, "")))
+
+  /** Reconcile states with current sources: sync hashes, downgrade stale results. */
+  private def refreshStates(): Unit =
+    val hashes = currentHashes
+    workspace.cells.foreach { c =>
+      val hash = hashes.getOrElse(c.id, "")
+      states.get(c.id) match
+        case None => states = states.updated(c.id, CellState.idle(c.id, hash))
+        case Some(s) if s.hash != hash =>
+          val status = s.status match
+            case CellStatus.Ok | CellStatus.Cached => CellStatus.Stale
+            case other                             => other
+          states = states.updated(c.id, s.copy(status = status))
+        case Some(_) => ()
+    }
+
+  private def refreshHashesAfterRun(): Unit =
+    // hashes may shift when the DAG gains edges; keep freshly-Ok cells current
+    val hashes = currentHashes
+    states = states.map { (id, s) =>
+      val hash = hashes.getOrElse(id, s.hash)
+      if s.status == CellStatus.Ok && sessionOk.contains(id) then id -> s.copy(hash = hash)
+      else id -> s
+    }
+
+  private def loadCache(): Unit =
+    if Files.isDirectory(cacheDir) then
+      val hashes = currentHashes
+      workspace.cells.foreach { c =>
+        val hash = hashes.getOrElse(c.id, "")
+        val path = cacheDir.resolve(hash + ".json")
+        if hash.nonEmpty && Files.isRegularFile(path) then
+          try
+            val cached = readFromString[CellState](Files.readString(path, StandardCharsets.UTF_8))
+            states = states.updated(c.id, cached.copy(id = c.id, hash = hash, status = CellStatus.Cached))
+          catch case NonFatal(_) => ()
+      }

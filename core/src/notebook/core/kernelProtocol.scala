@@ -1,0 +1,52 @@
+package notebook.core
+
+import com.github.plokhotnyuk.jsoniter_scala.core.JsonValueCodec
+import com.github.plokhotnyuk.jsoniter_scala.macros.{CodecMakerConfig, JsonCodecMaker}
+
+/** JSON-RPC-style messages between the server and the kernel subprocess,
+  * framed one JSON document per line over the kernel's stdio. The kernel's
+  * real stdout (cell prints) is captured per evaluation and returned in
+  * [[KernelResponse.Evaluated]].
+  */
+object KernelProtocol:
+
+  final case class Diagnostic(message: String, line: Int, col: Int, severity: String)
+
+  enum KernelRequest:
+    case Ping
+    /** Evaluate a cell. The kernel discovers which existing bindings the
+      * source references (compiler-parsed), imports only those, and reports
+      * them back so the server can maintain the DAG.
+      */
+    case Eval(id: CellId, source: String)
+    /** Forget a cell's bindings (cell deleted). */
+    case Invalidate(id: CellId)
+    /** Drop all state; next evals start from scratch. */
+    case Reset
+
+  enum KernelResponse:
+    case Pong
+    case Ack
+    case Evaluated(
+        id: CellId,
+        bindings: Vector[BindingInfo],
+        display: Option[DisplayValue],
+        usedNames: Vector[String],
+        dependsOn: Vector[CellId],
+        stdout: String,
+        durationMs: Long,
+        /** wrapper object holding this generation's bindings */
+        objectName: String,
+        /** classfile output dir of this generation, for the presentation compiler */
+        outputDir: String,
+        /** every importable name the cell defines: vals, defs, classes,
+          * objects, enums, type aliases, givens
+          */
+        exports: Vector[String]
+    )
+    case EvalFailed(id: CellId, message: String, diagnostics: Vector[Diagnostic], stdout: String)
+    case Crashed(message: String)
+
+  private inline def config = CodecMakerConfig.withAllowRecursiveTypes(true)
+  given requestCodec: JsonValueCodec[KernelRequest] = JsonCodecMaker.make(config)
+  given responseCodec: JsonValueCodec[KernelResponse] = JsonCodecMaker.make(config)

@@ -1,0 +1,162 @@
+package notebook.kernel
+
+import notebook.core.DisplayValue
+import notebook.core.KernelProtocol.KernelResponse.*
+
+class EvaluatorSuite extends munit.FunSuite:
+
+  override def munitTimeout = scala.concurrent.duration.Duration(120, "s")
+
+  lazy val evaluator = Evaluator(Nil)
+
+  test("evaluates a cell and reports its bindings"):
+    evaluator.eval("a", "val x = 21\nval greeting = \"hello\"") match
+      case Evaluated(id, bindings, display, used, deps, stdout, _, _, _, _) =>
+        assertEquals(id, "a")
+        assertEquals(bindings.map(_.name).sorted, Vector("greeting", "x"))
+        assertEquals(bindings.map(b => b.name -> b.tpe).toMap, Map("x" -> "Int", "greeting" -> "String"))
+        assertEquals(deps, Vector.empty)
+      case other => fail(s"unexpected: $other")
+
+  test("binding types come from TASTy, not erased signatures"):
+    evaluator.eval("types", "case class Rec(label: String, n: Int)\nval recs = Vector(Rec(\"a\", 1))\nval pairs = Map(1 -> List(\"x\"))") match
+      case Evaluated(_, bindings, _, _, _, _, _, _, _, _) =>
+        val types = bindings.map(b => b.name -> b.tpe).toMap
+        assertEquals(types.get("recs"), Some("Vector[Rec]"))
+        assertEquals(types.get("pairs"), Some("Map[Int, List[String]]"))
+      case other => fail(s"unexpected: $other")
+
+  test("dependent cell sees upstream bindings and reports the edge"):
+    evaluator.eval("b", "val y = x * 2\ny") match
+      case Evaluated(_, bindings, display, used, deps, _, _, _, _, _) =>
+        assertEquals(deps, Vector("a"))
+        assert(used.contains("x"))
+        assertEquals(display, Some(DisplayValue.Atom("Int", "42")))
+      case other => fail(s"unexpected: $other")
+
+  test("stdout is captured, not leaked"):
+    evaluator.eval("c", """println("side effect")""") match
+      case Evaluated(_, _, _, _, _, stdout, _, _, _, _) => assertEquals(stdout.trim, "side effect")
+      case other                               => fail(s"unexpected: $other")
+
+  test("re-evaluation shadows previous generation"):
+    evaluator.eval("a", "val x = 100")
+    evaluator.eval("b", "val y = x * 2\ny") match
+      case Evaluated(_, _, display, _, deps, _, _, _, _, _) =>
+        assertEquals(display, Some(DisplayValue.Atom("Int", "200")))
+        assertEquals(deps, Vector("a"))
+      case other => fail(s"unexpected: $other")
+
+  test("compile errors surface as diagnostics"):
+    evaluator.eval("bad", "val z: Int = \"nope\"") match
+      case EvalFailed(_, _, diagnostics, _) =>
+        assert(diagnostics.exists(_.severity == "error"))
+        assertEquals(diagnostics.head.line, 1)
+      case other => fail(s"unexpected: $other")
+
+  test("runtime failures are reported with the cause"):
+    evaluator.eval("boom", "val k = 1 / 0") match
+      case EvalFailed(_, message, _, _) => assert(message.contains("ArithmeticException"), message)
+      case other                        => fail(s"unexpected: $other")
+
+  test("collections of case classes render as tables"):
+    evaluator.eval("t", "case class P(name: String, n: Int)\nSeq(P(\"a\", 1), P(\"b\", 2))") match
+      case Evaluated(_, _, Some(DisplayValue.Table(cols, rows, total)), _, _, _, _, _, _, _) =>
+        assertEquals(cols.map(_.name), Vector("name", "n"))
+        assertEquals(rows, Vector(Vector("a", "1"), Vector("b", "2")))
+        assertEquals(total, 2)
+      case other => fail(s"unexpected: $other")
+
+  test("type definitions, methods and givens are visible in other cells"):
+    evaluator.eval(
+      "defs",
+      """case class Shape(w: Int, h: Int)
+        |object ShapeOps { val unit = Shape(1, 1) }
+        |type Pair = (Int, Int)
+        |def area(s: Shape): Int = s.w * s.h
+        |given Ordering[Shape] = Ordering.by(area)
+        |""".stripMargin
+    ) match
+      case e: Evaluated =>
+        assert(e.exports.contains("Shape"), e.exports)
+        assert(e.exports.contains("ShapeOps"), e.exports)
+        assert(e.exports.contains("Pair"), e.exports)
+        assert(e.exports.contains("area"), e.exports)
+        assert(e.exports.exists(_.startsWith("given_")), e.exports)
+      case other => fail(s"unexpected: $other")
+
+    evaluator.eval(
+      "useDefs",
+      """val shapes = List(Shape(2, 3), ShapeOps.unit).sorted
+        |val p: Pair = (1, 2)
+        |area(shapes.head)
+        |""".stripMargin
+    ) match
+      case e: Evaluated =>
+        assertEquals(e.dependsOn, Vector("defs"))
+        assertEquals(e.display, Some(DisplayValue.Atom("Int", "1")))
+        assertEquals(e.bindings.map(b => b.name -> b.tpe).toMap.get("shapes"), Some("List[Shape]"))
+      case other => fail(s"unexpected: $other")
+
+  test("named tuples render with their labels via compile-time derivation"):
+    evaluator.eval(
+      "nt",
+      """val row = (name = "a", n = 1)
+        |val rows = Vector((name = "a", n = 1), (name = "b", n = 2))
+        |val none = Vector.empty[(name: String, n: Int)]
+        |""".stripMargin
+    ) match
+      case e: Evaluated =>
+        val byName = e.bindings.map(b => b.name -> b.display).toMap
+        byName("row") match
+          case DisplayValue.Struct(_, names, values) =>
+            assertEquals(names, Vector("name", "n"))
+            assertEquals(values, Vector(DisplayValue.Atom("String", "a"), DisplayValue.Atom("Int", "1")))
+          case other => fail(s"row not a labelled struct: $other")
+        byName("rows") match
+          case DisplayValue.Table(cols, rowsOut, total) =>
+            assertEquals(cols.map(_.name), Vector("name", "n"))
+            assertEquals(rowsOut, Vector(Vector("a", "1"), Vector("b", "2")))
+            assertEquals(total, 2)
+          case other => fail(s"rows not a labelled table: $other")
+        // empty collection: schema derivable only from the static type
+        byName("none") match
+          case DisplayValue.Table(cols, rowsOut, total) =>
+            assertEquals(cols.map(_.name), Vector("name", "n"))
+            assertEquals(rowsOut, Vector.empty[Vector[String]])
+            assertEquals(total, 0)
+          case other => fail(s"none not a labelled table: $other")
+        // instrumentation must not leak into exports
+        assert(!e.exports.exists(_.startsWith("__")), e.exports)
+      case other => fail(s"unexpected: $other")
+
+  test("derivation recurses through nested collections and named-tuple fields"):
+    evaluator.eval(
+      "nested",
+      """val grid = Vector.tabulate(2, 2)((x = _, y = _))
+        |val mix = (pt = (x = 1, y = 2), tag = "t")
+        |""".stripMargin
+    ) match
+      case e: Evaluated =>
+        val byName = e.bindings.map(b => b.name -> b.display).toMap
+        // Vector[Vector[(x: Int, y: Int)]] -> sequence of labelled tables
+        byName("grid") match
+          case DisplayValue.Sequence(_, items, _) =>
+            assertEquals(items.length, 2)
+            items.foreach {
+              case DisplayValue.Table(cols, rows, _) =>
+                assertEquals(cols.map(_.name), Vector("x", "y"))
+                assertEquals(rows.length, 2)
+              case other => fail(s"inner not a labelled table: $other")
+            }
+          case other => fail(s"grid not a sequence: $other")
+        // labels survive inside nested named tuples
+        byName("mix") match
+          case DisplayValue.Struct(_, names, values) =>
+            assertEquals(names, Vector("pt", "tag"))
+            values.head match
+              case DisplayValue.Struct(_, innerNames, _) =>
+                assertEquals(innerNames, Vector("x", "y"))
+              case other => fail(s"pt not a labelled struct: $other")
+          case other => fail(s"mix not a struct: $other")
+      case other => fail(s"unexpected: $other")
