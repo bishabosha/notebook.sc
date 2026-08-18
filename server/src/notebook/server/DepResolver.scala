@@ -35,6 +35,39 @@ object DepResolver:
         .toSeq
         .map(_.toPath)
 
+  /** Index-backed coordinate completion (the machinery behind `cs
+    * complete-dep`): org prefixes, artifact names — with `_3`/platform
+    * suffixes elided for `::` inputs — and versions.
+    */
+  // `org:name:<partial>` or `org::name:<partial>` — the version segment
+  private val versionQuery = """^[^:]+::?[^:]+:[^:]*$""".r
+
+  def completeDep(input: String, scalaVersion: String): (Int, Vector[String]) =
+    try
+      val result = coursierapi.Complete
+        .create()
+        .addRepositories(coursierapi.Repository.ivy2Local())
+        .withScalaVersion(scalaVersion)
+        .withInput(input)
+        .complete()
+      val completions = result.getCompletions.asScala.toVector
+      val ordered =
+        if versionQuery.matches(input) then completions.sorted(using VersionOrder.ordering.reverse)
+        else completions
+      (result.getFrom, ordered)
+    catch case scala.util.control.NonFatal(_) => (0, Vector.empty)
+
+  /** Latest known release of a coordinate (highest completion that looks like
+    * a plain release version), for outdated-dependency warnings.
+    */
+  def latestVersion(org: String, name: String, crossed: Boolean, scalaVersion: String): Option[String] =
+    val sep = if crossed then "::" else ":"
+    // the version segment is always separated by a single colon, even for `::`
+    // artifacts; completeDep returns versions newest-first
+    val (_, versions) = completeDep(s"$org$sep$name:", scalaVersion)
+    val stable = versions.filter(_.matches("""\d+(\.\d+)*"""))
+    stable.headOption.orElse(versions.headOption)
+
   /** The scala runtime jars every cell and the presentation compiler need. */
   def scalaRuntime(scalaVersion: String): Seq[Path] =
     coursierapi.Fetch

@@ -85,7 +85,14 @@ object ServerMain:
       Api.run.serverLogic[Identity](r => service.run(r.id, r.sources)),
       Api.complete.serverLogic[Identity](r => Right(pc.complete(r))),
       Api.hover.serverLogic[Identity](r => Right(pc.hover(r))),
-      Api.diagnostics.serverLogic[Identity](r => Right(pc.diagnostics(r))),
+      Api.diagnostics.serverLogic[Identity] { r =>
+        val compilerDiags = pc.diagnostics(r)
+        Right(compilerDiags.copy(items = compilerDiags.items ++ DepWarnings.check(r.source, ScalaVersion)))
+      },
+      Api.completeDep.serverLogic[Identity](r =>
+        val (from, completions) = DepResolver.completeDep(r.input, ScalaVersion)
+        Right(DepCompleteResponse(from, completions))
+      ),
       Api.ping.serverLogic[Identity](_ => Right(PingResponse(kernel.isAlive))),
       Api.save.serverLogic[Identity](_ =>
         try Right(service.save())

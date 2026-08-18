@@ -61,6 +61,13 @@ final case class SaveResponse(path: String, cachedOutputs: Int)
 
 final case class PingResponse(kernelAlive: Boolean)
 
+/** Coursier-backed dependency coordinate completion for `//> using dep`.
+  * `input` is the partial coordinate; `from` is the index within it that the
+  * completions replace.
+  */
+final case class DepCompleteRequest(input: String)
+final case class DepCompleteResponse(from: Int, completions: Vector[String])
+
 object Protocol:
   private inline def config = CodecMakerConfig.withAllowRecursiveTypes(true)
 
@@ -80,6 +87,8 @@ object Protocol:
   given diagnosticsResponseCodec: JsonValueCodec[DiagnosticsResponse] = JsonCodecMaker.make(config)
   given saveResponseCodec: JsonValueCodec[SaveResponse] = JsonCodecMaker.make(config)
   given pingResponseCodec: JsonValueCodec[PingResponse] = JsonCodecMaker.make(config)
+  given depCompleteRequestCodec: JsonValueCodec[DepCompleteRequest] = JsonCodecMaker.make(config)
+  given depCompleteResponseCodec: JsonValueCodec[DepCompleteResponse] = JsonCodecMaker.make(config)
 
 /** Typed HTTP API shared by the server (interpreter) and any client. */
 object Api:
@@ -117,6 +126,8 @@ object Api:
   given Schema[DiagnosticsResponse] = Schema.derived
   given Schema[SaveResponse] = Schema.derived
   given Schema[PingResponse] = Schema.derived
+  given Schema[DepCompleteRequest] = Schema.derived
+  given Schema[DepCompleteResponse] = Schema.derived
 
   private val base = endpoint.errorOut(stringBody).in("api")
 
@@ -152,3 +163,6 @@ object Api:
 
   val ping: PublicEndpoint[Unit, String, PingResponse, Any] =
     base.get.in("ping").out(jsonBody[PingResponse])
+
+  val completeDep: PublicEndpoint[DepCompleteRequest, String, DepCompleteResponse, Any] =
+    base.post.in("complete-dep").in(jsonBody[DepCompleteRequest]).out(jsonBody[DepCompleteResponse])

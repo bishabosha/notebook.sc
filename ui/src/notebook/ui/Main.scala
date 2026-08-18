@@ -24,7 +24,7 @@ object Main:
   /** Bumped on UI behavior fixes; check the browser console to confirm which
     * bundle is actually loaded.
     */
-  val BuildTag = "notebook-ui 2026-08-18 heartbeat"
+  val BuildTag = "notebook-ui 2026-08-18 dep-loading"
 
   def main(args: Array[String]): Unit =
     dom.console.log(BuildTag)
@@ -70,24 +70,31 @@ object Main:
     * Used by silent blur-pushes so their responses never repaint the UI.
     */
   def foldSource(id: CellId, source: String): Unit =
-    viewVar.update(_.map { v =>
-      val changed = v.workspace.cell(id).exists(_.source != source)
-      val ws = v.workspace.updateCell(id, source)
-      if !changed then v.copy(workspace = ws)
-      else
-        val downstream = ws.dag.transitiveDependents(id) + id
-        val states = v.states.map { s =>
-          if downstream(s.id) && (s.status == CellStatus.Ok || s.status == CellStatus.Cached)
-          then s.copy(status = CellStatus.Stale)
-          else s
-        }
-        v.copy(workspace = ws, states = states)
-    })
+    viewVar.update(_.map(foldSourceInto(_, id, source)))
 
-  /** Optimistic feedback: the run cell shows Running the moment it is clicked. */
-  def markRunning(id: CellId): Unit =
-    viewVar.update(_.map { v =>
-      v.copy(states = v.states.map(s => if s.id == id then s.copy(status = CellStatus.Running) else s))
+  private def foldSourceInto(v: WorkspaceView, id: CellId, source: String): WorkspaceView =
+    val changed = v.workspace.cell(id).exists(_.source != source)
+    val ws = v.workspace.updateCell(id, source)
+    if !changed then v.copy(workspace = ws)
+    else
+      val downstream = ws.dag.transitiveDependents(id) + id
+      val states = v.states.map { s =>
+        if downstream(s.id) && (s.status == CellStatus.Ok || s.status == CellStatus.Cached)
+        then s.copy(status = CellStatus.Stale)
+        else s
+      }
+      v.copy(workspace = ws, states = states)
+
+  /** One atomic view update when a run starts: fold every dirty editor's
+    * source into the local workspace (so the rebuild shows the text being
+    * evaluated, not the stale server copy) and flip the run cell to Running.
+    */
+  def beginRun(runId: CellId, sources: Vector[CellSource]): Unit =
+    viewVar.update(_.map { v0 =>
+      val v1 = sources.foldLeft(v0)((v, s) => foldSourceInto(v, s.id, s.source))
+      v1.copy(states =
+        v1.states.map(s => if s.id == runId then s.copy(status = CellStatus.Running) else s)
+      )
     })
 
   /** Apply a run's result; `sent` are the editor sources that travelled with
@@ -97,8 +104,12 @@ object Main:
   def applyRun(f: Future[RunResponse], sent: Vector[CellSource] = Vector.empty): Unit =
     f.onComplete {
       case Success(r) =>
+        // text typed while the run was in flight must survive the rebuild:
+        // live editor buffers win over both the sent sources and the snapshot
+        val liveNow = NotebookView.liveDocs()
         viewVar.update(_.map { v =>
-          val ws = sent.foldLeft(v.workspace)((w, s) => w.updateCell(s.id, s.source))
+          val ws0 = sent.foldLeft(v.workspace)((w, s) => w.updateCell(s.id, s.source))
+          val ws = liveNow.foldLeft(ws0)((w, kv) => w.updateCell(kv._1, kv._2))
           v.copy(workspace = ws.withEdges(r.edges), states = r.states)
         })
       case Failure(e) => notify(s"run failed: ${e.getMessage}")

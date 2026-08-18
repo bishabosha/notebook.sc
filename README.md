@@ -85,7 +85,11 @@ Declare scala-cli style directives in a code cell:
 ```
 
 The server resolves them with Coursier and feeds both the kernel and the presentation
-compiler. Dependency changes apply live: whenever a cell edit changes the workspace's
+compiler. Directive lines are syntax-highlighted, coordinates complete from the real
+package index as you type (orgs → artifacts → versions; `::` elides the Scala-version
+suffix, platform variants appear as `_sjs1`/`_native` entries, and a single `:` reaches
+raw suffixed artifacts), and a pinned release older than the newest available gets a
+scala-cli-style warning squiggle. Dependency changes apply live: whenever a cell edit changes the workspace's
 directive set, the server re-resolves, restarts the kernel with the new classpath and
 rebuilds the presentation compiler — previously evaluated cells are marked stale, since
 the kernel session (like any notebook kernel restart) starts fresh.

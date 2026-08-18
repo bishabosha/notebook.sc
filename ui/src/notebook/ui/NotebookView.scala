@@ -18,6 +18,10 @@ object NotebookView:
     */
   private var liveEditors: Map[CellId, () => String] = Map.empty
 
+  /** Current buffer contents of every live editor. */
+  private[ui] def liveDocs(): Map[CellId, String] =
+    liveEditors.view.mapValues(_.apply()).toMap
+
   private def dirtySources(): Vector[CellSource] =
     Main.viewVar.now() match
       case None => Vector.empty
@@ -53,7 +57,7 @@ object NotebookView:
       // one atomic request: every dirty editor's source travels with the run,
       // so evaluation can never race ahead of (or miss) pending edits
       val sources = dirtySources()
-      Main.markRunning(cell.id)
+      Main.beginRun(cell.id, sources)
       Main.applyRun(ApiClient.run(cell.id, sources), sources)
 
     def pushSource(source: String): Unit =
