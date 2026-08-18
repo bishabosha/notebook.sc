@@ -42,7 +42,7 @@ object DepWarnings:
       offset += line.length
     out.result()
 
-  private def tokensWithOffsets(s: String): Vector[(String, Int)] =
+  private[server] def tokensWithOffsets(s: String): Vector[(String, Int)] =
     val out = Vector.newBuilder[(String, Int)]
     var i = 0
     while i < s.length do

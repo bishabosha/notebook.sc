@@ -11,9 +11,16 @@ import notebook.core.KernelProtocol.{*, given}
   * The kernel is a separate JVM so crashing cells or classpath changes never
   * take down the server; [[restart]] gives a fresh session.
   */
-final class KernelClient(kernelClasspath: String, initialDeps: Seq[Path]):
+final class KernelClient(
+    kernelClasspath: String,
+    initialDeps: Seq[Path],
+    initialCompiler: Seq[Path] = Nil,
+    initialOptions: Seq[String] = Nil
+):
 
   private var depsClasspath: Seq[Path] = initialDeps
+  private var compilerClasspath: Seq[Path] = initialCompiler
+  private var scalacOptions: Seq[String] = initialOptions
 
   private val javaBin =
     Path.of(System.getProperty("java.home"), "bin", "java").toString
@@ -28,7 +35,11 @@ final class KernelClient(kernelClasspath: String, initialDeps: Seq[Path]):
     val args = Seq(javaBin, "-cp", kernelClasspath, "notebook.kernel.KernelMain") ++
       (if depsClasspath.nonEmpty then
          Seq("--deps", depsClasspath.mkString(java.io.File.pathSeparator))
-       else Seq.empty)
+       else Seq.empty) ++
+      (if compilerClasspath.nonEmpty then
+         Seq("--compiler", compilerClasspath.mkString(java.io.File.pathSeparator))
+       else Seq.empty) ++
+      scalacOptions.flatMap(o => Seq("--opt", o))
     val builder = ProcessBuilder(args*)
     builder.redirectError(ProcessBuilder.Redirect.INHERIT) // kernel logs -> server stderr
     process = builder.start()
@@ -48,13 +59,17 @@ final class KernelClient(kernelClasspath: String, initialDeps: Seq[Path]):
     start()
   }
 
-  /** Swap the dependency classpath and restart the kernel with it. The
-    * session's bindings are lost — callers must treat all cells as stale.
+  /** Swap the toolchain (deps, custom compiler, scalac flags) and restart the
+    * kernel with it. The session's bindings are lost — callers must treat all
+    * cells as stale.
     */
-  def updateDeps(deps: Seq[Path]): Unit = synchronized {
-    depsClasspath = deps
-    restart()
-  }
+  def updateToolchain(deps: Seq[Path], compiler: Seq[Path], options: Seq[String]): Unit =
+    synchronized {
+      depsClasspath = deps
+      compilerClasspath = compiler
+      scalacOptions = options
+      restart()
+    }
 
   def isAlive: Boolean = synchronized(process != null && process.isAlive)
 

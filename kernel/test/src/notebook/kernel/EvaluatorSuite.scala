@@ -229,3 +229,38 @@ class EvaluatorSuite extends munit.FunSuite:
               case other                          => fail(s"inner not labelled: $other")
           case other => fail(s"nestedArr not a derived sequence: $other")
       case other => fail(s"unexpected: $other")
+
+  test("uniform nested sequences render as a grid"):
+    evaluator.eval(
+      "grid",
+      """val grid = Vector.tabulate(120, 3)((r, c) => r * 10 + c)
+        |val jagged = Vector(Vector(1), Vector(1, 2))
+        |val arrGrid = Array.tabulate(4, 2)((r, c) => r + c)
+        |""".stripMargin
+    ) match
+      case e: Evaluated =>
+        val byName = e.bindings.map(b => b.name -> b.display).toMap
+        byName("grid") match
+          case DisplayValue.Table(cols, rows, total) =>
+            assertEquals(cols.map(_.name), Vector("0", "1", "2"))
+            assertEquals(rows.length, 50) // preview capped
+            assertEquals(total, 120)
+            assertEquals(rows(1), Vector("10", "11", "12"))
+          case other => fail(s"grid not a table: $other")
+        byName("jagged") match
+          case _: DisplayValue.Sequence => ()
+          case other                    => fail(s"jagged should stay a sequence: $other")
+        byName("arrGrid") match
+          case DisplayValue.Table(cols, _, total) =>
+            assertEquals(cols.map(_.name), Vector("0", "1"))
+            assertEquals(total, 4)
+          case other => fail(s"arrGrid not a table: $other")
+      case other => fail(s"unexpected: $other")
+    // show-all fetches full grid rows
+    evaluator.fetchSlice("grid", "grid", 0, 120) match
+      case Sliced(rows, items, total) =>
+        assertEquals(rows.length, 120)
+        assertEquals(total, 120)
+        assertEquals(rows(119), Vector("1190", "1191", "1192"))
+        assertEquals(items, Vector.empty)
+      case other => fail(s"unexpected: $other")

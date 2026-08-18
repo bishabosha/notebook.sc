@@ -23,7 +23,11 @@ import notebook.core.KernelProtocol.*
   * once per generation, and re-evaluating a cell simply appends a new
   * generation whose bindings shadow the old ones.
   */
-final class Evaluator(depsClasspath: Seq[Path]):
+final class Evaluator(
+    depsClasspath: Seq[Path],
+    compilerJars: Seq[Path] = Nil,
+    scalacOptions: Seq[String] = Nil
+):
 
   private final case class CellUnit(
       id: CellId,
@@ -34,6 +38,34 @@ final class Evaluator(depsClasspath: Seq[Path]):
 
   private val workDir = Files.createTempDirectory("notebook-kernel")
   private val depsLoader = URLClassLoader(depsClasspath.map(_.toUri.toURL).toArray, getClass.getClassLoader)
+
+  /** `//> using scala` support: compile cells with an isolated, coursier-
+    * resolved compiler instead of the embedded one.
+    */
+  private val bridge: Option[CompilerBridge] =
+    if compilerJars.isEmpty then None
+    else
+      try
+        val b = CompilerBridge(compilerJars)
+        System.err.println(s"[kernel] using custom compiler ${b.versionString}")
+        Some(b)
+      catch
+        case NonFatal(e) =>
+          System.err.println(s"[kernel] failed to load custom compiler, falling back: $e")
+          None
+
+  private val kernelScala = dotty.tools.dotc.config.Properties.simpleVersionString
+  // display captures reference kernel classes whose TASTy an OLDER compiler
+  // cannot read; a newer (nightly) compiler reads them fine
+  private val skipCaptures = bridge.exists(b => numericVersionLt(b.versionString, kernelScala))
+  private val supportsExperimentalFlag =
+    bridge.forall(b => !numericVersionLt(b.versionString, "3.4.0"))
+
+  private def numericVersionLt(a: String, b: String): Boolean =
+    def core(v: String) =
+      v.takeWhile(c => c.isDigit || c == '.').split('.').filter(_.nonEmpty).map(_.toLong)
+    val (x, y) = (core(a), core(b))
+    x.zipAll(y, 0L, 0L).find((p, q) => p != q).exists((p, q) => p < q)
 
   private var chainLoader: ClassLoader = depsLoader
   private var generation = 0
@@ -89,7 +121,10 @@ final class Evaluator(depsClasspath: Seq[Path]):
         p.productIterator.map(v => Render.truncate(String.valueOf(v))).toVector
       }
       KernelResponse.Sliced(rows, Vector.empty, total)
-    else KernelResponse.Sliced(Vector.empty, elems.map(Render.item), total)
+    else
+      Render.asGrid(elems, total, maxRows = elems.length) match
+        case Some(grid) => KernelResponse.Sliced(grid.rows, Vector.empty, total)
+        case None       => KernelResponse.Sliced(Vector.empty, elems.map(Render.item), total)
 
   private def evalImpl(id: CellId, source: String): KernelResponse =
     val started = System.nanoTime()
@@ -116,7 +151,9 @@ final class Evaluator(depsClasspath: Seq[Path]):
     // Display captures are compiled with the cell, so ValueDisplay derivation
     // sees the bindings' static types (e.g. named-tuple labels). Appended
     // after the source: they never disturb user-facing diagnostic positions.
-    val capturedNames = scan.valNames ++ (if scan.lastExprSpan.isDefined then Vector("__result") else Vector.empty)
+    val capturedNames =
+      if skipCaptures then Vector.empty
+      else scan.valNames ++ (if scan.lastExprSpan.isDefined then Vector("__result") else Vector.empty)
     val captureLines = capturedNames.distinct.map { n =>
       s"val `__display_$n` = notebook.kernel.Inspect.of(`$n`)"
     }
@@ -128,23 +165,49 @@ final class Evaluator(depsClasspath: Seq[Path]):
     Files.write(srcFile, wrapper.getBytes(StandardCharsets.UTF_8))
     val outDir = Files.createDirectories(genDir.resolve("classes"))
 
+    // With a custom compiler, its own stdlib replaces the kernel's on the
+    // compile classpath — two stdlib versions confuse TASTy reading in both
+    // directions. (Runtime still uses the kernel's stdlib via the classloader
+    // chain.)
+    def isStdlibJar(p: String): Boolean =
+      val n = p.substring(p.lastIndexOf(java.io.File.separatorChar) + 1)
+      n.startsWith("scala3-library") || n.startsWith("scala-library")
+    val kernelCp = System.getProperty("java.class.path").split(java.io.File.pathSeparator).toSeq
     val classpathEntries =
-      System.getProperty("java.class.path").split(java.io.File.pathSeparator).toSeq
+      bridge.map(_.libraryJars.map(_.toString)).getOrElse(Nil)
+        ++ (if bridge.isDefined then kernelCp.filterNot(isStdlibJar) else kernelCp)
         ++ (depsClasspath ++ outDirs).map(_.toString)
     val classpath = classpathEntries.mkString(java.io.File.pathSeparator)
 
-    val reporter = new CollectingReporter
     // -experimental: cells may use experimental features, and the kernel's own
     // classes (Inspect, dataframe-nt) referenced by the wrapper carry the flag
-    Driver().process(
-      Array("-d", outDir.toString, "-classpath", classpath, "-experimental", "-color:never", srcFile.toString),
-      reporter
-    )
-    if reporter.hasErrors then
-      val diags = reporter.collected.toVector.map { d =>
-        Diagnostic0(d, headerLines)
-      }
-      return KernelResponse.EvalFailed(id, "compilation failed", diags, "")
+    val args =
+      Vector("-d", outDir.toString, "-classpath", classpath)
+        ++ (if supportsExperimentalFlag then Vector("-experimental") else Vector.empty)
+        ++ scalacOptions
+        ++ Vector("-color:never", srcFile.toString)
+
+    val compileErrors: Vector[KernelProtocol.Diagnostic] = bridge match
+      case Some(b) =>
+        val (hasErrors, diags) = b.compile(args.toArray)
+        if hasErrors then
+          diags.map(d =>
+            KernelProtocol.Diagnostic(
+              d.message,
+              if d.line >= 0 then d.line + 1 - headerLines else 0,
+              d.col,
+              d.severity
+            )
+          )
+        else Vector.empty
+      case None =>
+        val reporter = new CollectingReporter
+        Driver().process(args.toArray, reporter)
+        if reporter.hasErrors then reporter.collected.toVector.map(d => Diagnostic0(d, headerLines))
+        else Vector.empty
+
+    if compileErrors.nonEmpty then
+      return KernelResponse.EvalFailed(id, "compilation failed", compileErrors, "")
 
     val loader = URLClassLoader(Array(outDir.toUri.toURL), chainLoader)
     val (initResult, stdout) = captureOutput {
@@ -177,9 +240,12 @@ final class Evaluator(depsClasspath: Seq[Path]):
         generation += 1
         outDirs :+= outDir
 
-        // declared types and the full export list from the compiler's TASTy output
+        // declared types and the full export list from the compiler's TASTy
+        // output — only readable when the cell was compiled by our own
+        // compiler version; custom-version cells use parse-level fallbacks
         val members =
-          TastyBindings.readMembers(outDir.resolve(objectName + ".tasty"), classpathEntries, objectName)
+          if bridge.exists(_.versionString != kernelScala) then TastyBindings.Members.empty
+          else TastyBindings.readMembers(outDir.resolve(objectName + ".tasty"), classpathEntries, objectName)
         val tastyTypes = members.valTypes
 
         val fieldNames = cls.getDeclaredFields.map(_.getName).toSet
@@ -221,10 +287,11 @@ final class Evaluator(depsClasspath: Seq[Path]):
         )
 
         // everything importable by other cells: vals, defs, classes, objects,
-        // enums, type aliases, givens; fall back to the vals if TASTy failed
+        // enums, type aliases, givens; when TASTy inspection is unavailable
+        // (nightly-compiled cells), fall back to parse-level definitions
         val exports =
           if members.exports.nonEmpty then members.exports.map(_.name)
-          else bindings.map(_.name)
+          else (scan.definedNames ++ bindings.map(_.name)).distinct
 
         units = units.updated(id, CellUnit(id, objectName, outDir, exports))
         globalBindings = globalBindings.filterNot((_, owner) => owner == id)

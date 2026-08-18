@@ -13,6 +13,7 @@ object Render:
   private val MaxRows = 50
   private val MaxDepth = 3
   private val MaxRepr = 1000
+  private val MaxGridCols = 100
 
   def apply(value: Any): DisplayValue = render(value, 0)
 
@@ -55,10 +56,12 @@ object Render:
     val items = it.take(MaxItems + 1).toVector
     val truncated = items.length > MaxItems
     val shown = items.take(MaxItems)
-    asTable(shown, size).getOrElse {
-      if depth >= MaxDepth then Atom(tpe, truncate(shown.mkString(", ")))
-      else Sequence(tpe, shown.map(render(_, depth + 1)), truncated, total = size)
-    }
+    asTable(shown, size)
+      .orElse(asGrid(shown, size))
+      .getOrElse {
+        if depth >= MaxDepth then Atom(tpe, truncate(shown.mkString(", ")))
+        else Sequence(tpe, shown.map(render(_, depth + 1)), truncated, total = size)
+      }
 
   /** A collection whose elements are same-shaped records becomes a table. */
   private def asTable(items: Vector[Any], totalRows: Int): Option[DisplayValue] =
@@ -87,6 +90,44 @@ object Render:
     "Float" -> "Float",
     "Double" -> "Double"
   )
+
+  /** A collection of same-length collections of scalars is a grid: one table
+    * with numbered columns (e.g. `Vector.tabulate(5, 5)(...)`). Jagged rows,
+    * over-wide rows, or non-scalar cells fall back to the sequence view.
+    */
+  private[kernel] def asGrid(
+      items: Vector[Any],
+      totalRows: Int,
+      maxRows: Int = MaxRows
+  ): Option[DisplayValue.Table] =
+    def cellsOf(v: Any): Option[Vector[Any]] = v match
+      case it: Iterable[?] => Some(it.iterator.take(MaxGridCols + 1).toVector)
+      case arr: Array[?]   => Some(arr.iterator.take(MaxGridCols + 1).toVector)
+      case _               => None
+    def scalar(v: Any): Boolean = v match
+      case null                             => true
+      case _: Iterable[?] | _: Array[?]     => false
+      case p: Product if p.productArity > 0 => false
+      case _                                => true
+    if items.isEmpty then None
+    else
+      val cellRows = items.map(cellsOf)
+      if cellRows.exists(_.isEmpty) then None
+      else
+        val rows = cellRows.flatten
+        val width = rows.head.length
+        val uniform = width > 0 && width <= MaxGridCols
+          && rows.forall(r => r.length == width && r.forall(scalar))
+        if !uniform then None
+        else
+          val columns = (0 until width).map(i => TableColumn(i.toString, typeName(rows.head(i)))).toVector
+          Some(
+            DisplayValue.Table(
+              columns,
+              rows.take(maxRows).map(_.map(c => truncate(String.valueOf(c)))),
+              totalRows
+            )
+          )
 
   def typeName(v: Any): String =
     if v == null then "Null"

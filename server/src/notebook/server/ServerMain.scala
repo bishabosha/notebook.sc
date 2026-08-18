@@ -20,6 +20,28 @@ object ServerMain:
 
   private val ScalaVersion = "3.8.4"
 
+  /** Last toolchain-resolution failures, surfaced as in-cell diagnostics on
+    * the offending directive instead of dying silently in the server log.
+    */
+  final class ToolchainStatus:
+    @volatile var scalaError: Option[(String, String)] = None // (requested token, message)
+    @volatile var depsError: Option[String] = None
+
+  private def shortMessage(e: Throwable): String =
+    Option(e.getMessage).getOrElse(e.toString).linesIterator.next().take(240)
+
+  /** Resolution against an unreachable repository can hang through coursier's
+    * retries; cap it so failures surface as diagnostics instead of stuck runs.
+    */
+  private def timed[A](what: String, seconds: Int)(body: => A): A =
+    import scala.concurrent.{Await, ExecutionContext, Future, blocking}
+    import scala.concurrent.duration.*
+    given ExecutionContext = ExecutionContext.global
+    try Await.result(Future(blocking(body)), seconds.seconds)
+    catch
+      case _: java.util.concurrent.TimeoutException =>
+        throw RuntimeException(s"$what timed out after ${seconds}s (repository unreachable?)")
+
   def main(args: Array[String]): Unit =
     val opts = parseArgs(args)
     val port = opts.getOrElse("port", "8080").toInt
@@ -30,13 +52,76 @@ object ServerMain:
     println(s"[server] workspace '${workspace.name}' (${workspace.cells.length} cells) from $filePath")
 
     val depCoords = UsingDirectives.allDependencies(workspace.cells)
+    val initialScala = UsingDirectives.scalaVersion(workspace.cells)
+    val initialOpts = UsingDirectives.scalacOptions(workspace.cells)
     if depCoords.nonEmpty then println(s"[server] resolving deps: ${depCoords.mkString(", ")}")
-    val depsClasspath =
-      try DepResolver.resolve(depCoords)
+    val status = ToolchainStatus()
+
+    def resolveDeps(coords: Vector[String]): Option[Seq[Path]] =
+      try
+        val r = DepResolver.resolve(coords)
+        status.depsError = None
+        Some(r)
       catch
         case NonFatal(e) =>
           System.err.println(s"[server] dependency resolution failed: $e")
-          Seq.empty
+          status.depsError = Some(shortMessage(e))
+          None
+
+    val depsClasspath = resolveDeps(depCoords).getOrElse(Seq.empty)
+
+    /** `using scala` toolchain artifacts: (compiler jars, pc jars). */
+    def resolveScalaToolchain(requested: Option[String]): (Option[Seq[Path]], Option[Seq[Path]]) =
+      status.scalaError = None
+      requested match
+        case None => (None, None)
+        case Some(token) =>
+          val version = token match
+            case "nightly" =>
+              val v =
+                try timed("nightly version listing", 60)(DepResolver.latestNightly(ScalaVersion))
+                catch case NonFatal(_) => None
+              if v.isEmpty then
+                System.err.println("[server] no NIGHTLY scala version found")
+                status.scalaError =
+                  Some((token, "cannot list NIGHTLY versions (is repo.scala-lang.org reachable?)"))
+              v
+            case v => Some(v)
+          version match
+            case None => (None, None)
+            case Some(v) =>
+              println(s"[server] resolving scala toolchain $v")
+              val compiler =
+                try Some(timed(s"resolving scala3-compiler $v", 120)(DepResolver.scalaCompiler(v)))
+                catch
+                  case NonFatal(e) =>
+                    System.err.println(s"[server] cannot resolve scala3-compiler $v: $e")
+                    status.scalaError = Some((token, shortMessage(e)))
+                    None
+              val pcJars =
+                if compiler.isEmpty then None
+                else
+                  try
+                    Some(
+                      timed(s"resolving presentation compiler $v", 120)(
+                        DepResolver.presentationCompiler(v)
+                      )
+                    )
+                  catch
+                    case NonFatal(e) =>
+                      System.err.println(s"[server] cannot resolve presentation compiler $v: $e")
+                      if status.scalaError.isEmpty then
+                        status.scalaError = Some((token, s"presentation compiler: ${shortMessage(e)}"))
+                      None
+              (compiler, pcJars)
+
+    def libraryJarsOf(compiler: Option[Seq[Path]]): Seq[Path] =
+      compiler.getOrElse(Nil).filter { p =>
+        val n = p.getFileName.toString
+        n.startsWith("scala3-library_3") || n.startsWith("scala-library")
+      }
+
+    val (initialCompilerJars, initialPcJars) = resolveScalaToolchain(initialScala)
 
     val kernelClasspath = sys.env
       .get("NOTEBOOK_KERNEL_CLASSPATH") // dev override, set by ./mill server.run
@@ -46,7 +131,8 @@ object ServerMain:
           "cannot locate the kernel: set NOTEBOOK_KERNEL_CLASSPATH (or run ./mill server.run / the dist assembly jar)"
         )
       )
-    val kernel = KernelClient(kernelClasspath, depsClasspath)
+    val kernel =
+      KernelClient(kernelClasspath, depsClasspath, initialCompilerJars.getOrElse(Nil), initialOpts)
     sys.addShutdownHook(kernel.close())
 
     // include the kernel's classpath: cell TASTy references kernel classes
@@ -59,22 +145,46 @@ object ServerMain:
     val scalaRuntimeCp =
       try DepResolver.scalaRuntime(ScalaVersion)
       catch case NonFatal(_) => Seq.empty[Path]
-    val pc = PcService(scalaRuntimeCp ++ depsClasspath ++ kernelCpEntries)
 
-    // hot dependency reload: re-resolve and restart kernel + pc when the
-    // workspace's `//> using dep` set changes — no server restart needed
-    val onDepsChanged: Vector[String] => Unit = coords =>
-      println(s"[server] dependencies changed, resolving: ${if coords.isEmpty then "(none)" else coords.mkString(", ")}")
-      try
-        val resolved = DepResolver.resolve(coords)
-        kernel.updateDeps(resolved)
-        pc.updateBaseClasspath(scalaRuntimeCp ++ resolved ++ kernelCpEntries)
-        println(s"[server] kernel restarted with ${resolved.length} dependency jars")
-      catch
-        case NonFatal(e) =>
-          System.err.println(s"[server] dependency resolution failed (keeping previous classpath): $e")
+    // custom-version stdlib replaces the default one so the pc reads a single,
+    // matching stdlib TASTy
+    def pcBaseCp(compiler: Option[Seq[Path]], deps: Seq[Path]): Seq[Path] =
+      def isStdlibJar(p: Path): Boolean =
+        val n = p.getFileName.toString
+        n.startsWith("scala3-library") || n.startsWith("scala-library")
+      val rest = scalaRuntimeCp ++ deps ++ kernelCpEntries
+      if compiler.isDefined then libraryJarsOf(compiler) ++ rest.filterNot(isStdlibJar)
+      else rest
 
-    val service = WorkspaceService(filePath, kernel, pc, workspace, onDepsChanged)
+    val pc = PcService(pcBaseCp(initialCompilerJars, depsClasspath), initialOpts)
+    if initialScala.isDefined then
+      pc.updateToolchain(
+        pcBaseCp(initialCompilerJars, depsClasspath),
+        initialPcJars, initialCompilerJars, initialOpts, initialScala
+      )
+
+    // hot toolchain reload: re-resolve and restart kernel + pc when the
+    // workspace's `//> using` deps/scala/options change — no server restart
+    val onToolchainChanged: (Vector[String], Option[String], Vector[String]) => Unit =
+      (coords, scalaV, options) =>
+        println(s"[server] toolchain changed: deps=${coords.mkString(",")} scala=${scalaV.getOrElse("(default)")} options=${options.mkString(" ")}")
+        try
+          val (compilerJars, pcJars) = resolveScalaToolchain(scalaV)
+          resolveDeps(coords) match
+            case None => // failure surfaced via directive diagnostics; keep previous toolchain
+              System.err.println("[server] keeping previous toolchain (dependency resolution failed)")
+            case Some(resolved) =>
+              kernel.updateToolchain(resolved, compilerJars.getOrElse(Nil), options)
+              pc.updateToolchain(pcBaseCp(compilerJars, resolved), pcJars, compilerJars, options, scalaV)
+              println(s"[server] kernel restarted (scala ${scalaV.getOrElse("default")})")
+        catch
+          case NonFatal(e) =>
+            System.err.println(s"[server] toolchain resolution failed (keeping previous): $e")
+
+    val service = WorkspaceService(filePath, kernel, pc, workspace, onToolchainChanged)
+    // cross-cell context for completions/hover/diagnostics comes from sources
+    // + the persisted DAG, so it works before anything has been evaluated
+    pc.contextProvider = service.upstreamSources
 
     val api: List[ServerEndpoint[Any, Identity]] = List(
       Api.workspace.serverLogic[Identity](_ => Right(service.view)),
@@ -87,7 +197,13 @@ object ServerMain:
       Api.hover.serverLogic[Identity](r => Right(pc.hover(r))),
       Api.diagnostics.serverLogic[Identity] { r =>
         val compilerDiags = pc.diagnostics(r)
-        Right(compilerDiags.copy(items = compilerDiags.items ++ DepWarnings.check(r.source, ScalaVersion)))
+        Right(
+          compilerDiags.copy(items =
+            compilerDiags.items
+              ++ DepWarnings.check(r.source, ScalaVersion)
+              ++ DirectiveDiagnostics.check(r.source, status.scalaError, status.depsError)
+          )
+        )
       },
       Api.completeDep.serverLogic[Identity](r =>
         val (from, completions) = DepResolver.completeDep(r.input, ScalaVersion)
@@ -112,7 +228,12 @@ object ServerMain:
         staticRoute("vendor", "NOTEBOOK_UI_VENDOR", probe = "vendor/codemirror.js")
 
     println(s"[server] listening on http://localhost:$port")
-    NettySyncServer()
+    // runs can legitimately take minutes (dependency + toolchain downloads,
+    // kernel restarts); the default netty request timeout would 503 them
+    val nettyConfig =
+      import scala.concurrent.duration.*
+      sttp.tapir.server.netty.NettyConfig.default.requestTimeout(15.minutes)
+    NettySyncServer(nettyConfig)
       .port(port)
       .addEndpoints(api ++ static :+ index)
       .startAndWait()

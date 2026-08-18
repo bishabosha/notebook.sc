@@ -21,8 +21,10 @@ final class WorkspaceService(
     kernel: KernelClient,
     pc: PcService,
     initial: Workspace,
-    /** re-resolve + restart kernel/pc for a new set of dependency coordinates */
-    onDepsChanged: Vector[String] => Unit = _ => ()
+    /** re-resolve + restart kernel/pc for a new toolchain: (dependency
+      * coordinates, `using scala` version, `using options` flags)
+      */
+    onToolchainChanged: (Vector[String], Option[String], Vector[String]) => Unit = (_, _, _) => ()
 ):
 
   private var workspace: Workspace = initial
@@ -30,7 +32,15 @@ final class WorkspaceService(
   private var states: Map[CellId, CellState] = Map.empty
   // cells evaluated successfully in the current kernel session
   private var sessionOk: Set[CellId] = Set.empty
-  private var depCoords: Vector[String] = UsingDirectives.allDependencies(initial.cells)
+  private var toolchain: (Vector[String], Option[String], Vector[String]) =
+    toolchainOf(initial.cells)
+
+  private def toolchainOf(cells: Vector[Cell]) =
+    (
+      UsingDirectives.allDependencies(cells),
+      UsingDirectives.scalaVersion(cells),
+      UsingDirectives.scalacOptions(cells)
+    )
 
   refreshStates()
   loadCache()
@@ -43,6 +53,24 @@ final class WorkspaceService(
 
   def view: WorkspaceView = synchronized {
     WorkspaceView(workspace.withEdges(dag.edges), orderedStates)
+  }
+
+  /** Sources of `id`'s transitive DAG dependencies, dependencies-first — the
+    * presentation compiler inlines them so cross-cell names resolve from
+    * sources alone (no evaluation needed, e.g. right after loading a cached
+    * workspace).
+    */
+  def upstreamSources(id: CellId): Vector[String] = synchronized {
+    def closure(frontier: Set[CellId], acc: Set[CellId]): Set[CellId] =
+      if frontier.isEmpty then acc
+      else
+        val next = frontier.flatMap(dag.dependenciesOf) -- acc
+        closure(next, acc ++ next)
+    val deps = closure(Set(id), Set.empty) - id
+    dag.topologicalOrder(deps) match
+      case Left(_) => Vector.empty // cycle: no static context
+      case Right(sorted) =>
+        sorted.flatMap(workspace.cell).filter(_.kind == CellKind.Code).map(_.source)
   }
 
   def updateCell(id: CellId, source: String): WorkspaceView = synchronized {
@@ -78,7 +106,6 @@ final class WorkspaceService(
     states -= id
     sessionOk -= id
     kernel.request(KernelRequest.Invalidate(id))
-    pc.removeCell(id)
     syncDeps()
     refreshStates()
     view
@@ -198,7 +225,6 @@ final class WorkspaceService(
               )
             )
             sessionOk += cid
-            pc.updateContext(cid, ev.objectName, ev.outputDir, ev.exports)
             true
           case KernelResponse.EvalFailed(_, message, diagnostics, stdout) =>
             val detail = diagnostics
@@ -228,15 +254,15 @@ final class WorkspaceService(
       states = states.updated(cid, s.copy(status = status))
     }
 
-  /** If the workspace's `//> using dep` set changed, re-resolve and restart
-    * the kernel + presentation compiler. The kernel session is lost, so every
-    * evaluated cell becomes stale.
+  /** If the workspace's `//> using` toolchain (deps, scala version, options)
+    * changed, re-resolve and restart the kernel + presentation compiler. The
+    * kernel session is lost, so every evaluated cell becomes stale.
     */
   private def syncDeps(): Unit =
-    val coords = UsingDirectives.allDependencies(workspace.cells)
-    if coords != depCoords then
-      depCoords = coords
-      onDepsChanged(coords)
+    val current = toolchainOf(workspace.cells)
+    if current != toolchain then
+      toolchain = current
+      onToolchainChanged(current._1, current._2, current._3)
       sessionOk = Set.empty
       workspace.cells.foreach(c => markStale(c.id))
 

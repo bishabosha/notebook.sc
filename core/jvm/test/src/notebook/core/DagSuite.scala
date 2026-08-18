@@ -59,6 +59,19 @@ class UsingDirectivesSuite extends munit.FunSuite:
     val src = """//> using dep "org.typelevel::cats-core::2.12.0""""
     assertEquals(UsingDirectives.dependencies(src), Vector("org.typelevel::cats-core::2.12.0"))
 
+  test("scala version and options directives"):
+    val cells = Vector(
+      Cell("a", CellKind.Code, "//> using scala nightly\n//> using options -Werror -Wvalue-discard\nval x = 1"),
+      Cell("b", CellKind.Code, "//> using option -deprecation\nval y = 2"),
+      Cell("t", CellKind.Text, "//> using scala 9.9.9")
+    )
+    assertEquals(UsingDirectives.scalaVersion(cells), Some("nightly"))
+    assertEquals(
+      UsingDirectives.scalacOptions(cells),
+      Vector("-Werror", "-Wvalue-discard", "-deprecation")
+    )
+    assertEquals(UsingDirectives.scalaVersion(cells.drop(2)), None)
+
 class WorkspaceFormatSuite extends munit.FunSuite:
 
   val ws = Workspace(

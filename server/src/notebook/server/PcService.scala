@@ -16,48 +16,71 @@ import notebook.core.*
   * scala3-presentation-compiler directly — the same engine Metals embeds, but
   * in-process and pointed at the workspace's resolved classpath.
   *
-  * Cross-cell awareness: after each kernel evaluation the service learns which
-  * wrapper object owns each binding and where its classfiles live. Requests
-  * wrap the cell source in the same imports the kernel would generate, so
-  * `points.` completes from another cell's `val points`, and positions are
-  * shifted back into cell coordinates on the way out.
+  * Cross-cell awareness is purely source-based: requests wrap the cell in the
+  * sources of its transitive DAG dependencies (via [[contextProvider]]), so
+  * `points.` completes from another cell's `val points` even when nothing has
+  * been evaluated yet (e.g. a freshly loaded cached workspace), and upstream
+  * edits are visible to dependents immediately. Positions are shifted back
+  * into cell coordinates on the way out, and diagnostics inside the inlined
+  * context are dropped — they belong to their own cells.
   */
-final class PcService(initialClasspath: Seq[Path]):
+final class PcService(
+    initialClasspath: Seq[Path],
+    initialOptions: Seq[String] = Nil
+):
 
   private var baseClasspath: Seq[Path] = initialClasspath
-  private var owners: Map[String, (CellId, String)] = Map.empty // name -> (cell, object)
-  private var outputDirs: Vector[Path] = Vector.empty
+  private var scalacOpts: Seq[String] = initialOptions
+  private var pcJars: Option[Seq[Path]] = None // custom `using scala` version
+  private var diagCompilerJars: Option[Seq[Path]] = None
+  private var customVersion: Option[String] = None
+  private var isolatedScalac: Option[Isolated.Scalac] = None
   private var pc: PresentationCompiler = create()
 
-  /** Swap the base classpath (e.g. after dependency changes) and rebuild. */
-  def updateBaseClasspath(cp: Seq[Path]): Unit = synchronized {
+  /** Upstream sources (dependencies-first) for a cell; wired to the workspace
+    * service after construction.
+    */
+  @volatile var contextProvider: CellId => Vector[String] = _ => Vector.empty
+
+  /** Swap classpath / Scala version / flags (deps or directives changed). */
+  def updateToolchain(
+      cp: Seq[Path],
+      customPcJars: Option[Seq[Path]],
+      customCompilerJars: Option[Seq[Path]],
+      options: Seq[String],
+      scalaVersion: Option[String]
+  ): Unit = synchronized {
     baseClasspath = cp
+    pcJars = customPcJars
+    diagCompilerJars = customCompilerJars
+    scalacOpts = options
+    customVersion = scalaVersion
+    isolatedScalac = None
     pc.shutdown()
     pc = create()
   }
 
+  // old compilers reject the -experimental flag entirely
+  private def experimentalOk: Boolean =
+    customVersion.forall(v => VersionOrder.compare(v, "3.4.0") >= 0)
+
+  private def effectiveOptions: Seq[String] =
+    (if experimentalOk then Seq("-experimental") else Seq.empty) ++ scalacOpts
+
   private def create(): PresentationCompiler =
-    ScalaPresentationCompiler()
-      .newInstance(
-        "notebook-workspace",
-        (baseClasspath ++ outputDirs).asJava,
-        List("-experimental").asJava // match the kernel's cell compilation
-      )
-
-  /** Called after each successful kernel evaluation. */
-  def updateContext(id: CellId, objectName: String, outputDir: String, bindings: Seq[String]): Unit =
-    synchronized {
-      owners = owners.filterNot((_, v) => v._1 == id) ++ bindings.map(_ -> (id, objectName))
-      val dir = Paths.get(outputDir)
-      if !outputDirs.contains(dir) && Files.isDirectory(dir) then
-        outputDirs :+= dir
-        pc.shutdown()
-        pc = create()
-    }
-
-  def removeCell(id: CellId): Unit = synchronized {
-    owners = owners.filterNot((_, v) => v._1 == id)
-  }
+    val impl = pcJars match
+      case Some(jars) =>
+        try Isolated.presentationCompiler(jars)
+        catch
+          case NonFatal(e) =>
+            System.err.println(s"[server] failed to load custom presentation compiler: $e")
+            ScalaPresentationCompiler()
+      case None => ScalaPresentationCompiler()
+    impl.newInstance(
+      "notebook-workspace",
+      baseClasspath.asJava,
+      effectiveOptions.asJava
+    )
 
   def complete(req: CompletionRequest): CompletionResponse =
     val (text, delta) = wrap(req.id, req.source)
@@ -100,31 +123,41 @@ final class PcService(initialClasspath: Seq[Path]):
       try
         val src = dir.resolve("probe.scala")
         Files.writeString(src, text)
-        val classpath = synchronized((baseClasspath ++ outputDirs)).mkString(java.io.File.pathSeparator)
-        val reporter = new DiagReporter
-        dotty.tools.dotc.Driver().process(
-          Array(
-            "-d", dir.toString,
-            "-classpath", classpath,
-            "-Ystop-after:typer",
-            "-experimental",
-            "-color:never",
-            src.toString
-          ),
-          reporter
-        )
-        val items = reporter.collected.iterator
-          .filter(_.pos.exists)
-          .map { d =>
-            val from = (d.pos.span.start - delta).max(0).min(req.source.length)
-            val to = (d.pos.span.end - delta).max(from).min(req.source.length)
-            val severity = d.level match
-              case dotty.tools.dotc.interfaces.Diagnostic.ERROR   => "error"
-              case dotty.tools.dotc.interfaces.Diagnostic.WARNING => "warning"
-              case _                                              => "info"
-            Diag(from, to, severity, d.msg.message)
+        val classpath = synchronized(baseClasspath).mkString(java.io.File.pathSeparator)
+        val args =
+          Vector("-d", dir.toString, "-classpath", classpath, "-Ystop-after:typer")
+            ++ effectiveOptions ++ Vector("-color:never", src.toString)
+
+        // raw (message, severity, startOffset, endOffset) from whichever
+        // compiler matches the workspace's Scala version
+        val raw: Vector[(String, String, Int, Int)] = synchronized(diagCompilerJars) match
+          case Some(jars) =>
+            val scalac = synchronized {
+              isolatedScalac.getOrElse {
+                val s = Isolated.Scalac(jars)
+                isolatedScalac = Some(s)
+                s
+              }
+            }
+            scalac.compile(args.toArray).filter(_.hasPos).map(d => (d.message, d.severity, d.start, d.end))
+          case None =>
+            val reporter = new DiagReporter
+            dotty.tools.dotc.Driver().process(args.toArray, reporter)
+            reporter.collected.toVector.filter(_.pos.exists).map { d =>
+              val severity = d.level match
+                case dotty.tools.dotc.interfaces.Diagnostic.ERROR   => "error"
+                case dotty.tools.dotc.interfaces.Diagnostic.WARNING => "warning"
+                case _                                              => "info"
+              (d.msg.message, severity, d.pos.span.start, d.pos.span.end)
+            }
+
+        val items = raw
+          .filter((_, _, _, end) => end >= delta) // inlined-context diags belong to their own cells
+          .map { (message, severity, start, end) =>
+            val from = (start - delta).max(0).min(req.source.length)
+            val to = (end - delta).max(from).min(req.source.length)
+            Diag(from, to, severity, message)
           }
-          .filter(d => d.to > 0 || d.from == 0) // drop diags entirely in the synthetic header
           .toVector
         DiagnosticsResponse(items)
       finally
@@ -137,22 +170,16 @@ final class PcService(initialClasspath: Seq[Path]):
 
   // --- internals ---
 
-  /** Wrap a cell source with imports of every binding owned by other cells,
-    * mirroring the kernel's wrapper. Returns the wrapped text and the offset
-    * delta of the cell source within it.
+  /** Wrap a cell source in the sources of its transitive dependencies (object
+    * members may forward-reference, so plain concatenation is enough for name
+    * resolution). Returns the wrapped text and the offset delta of the cell
+    * source within it.
     */
   private def wrap(id: CellId, source: String): (String, Int) =
-    val importLines = synchronized {
-      owners.toVector
-        .filter((_, v) => v._1 != id)
-        .groupBy((_, v) => v._2)
-        .toVector
-        .sortBy(_._1)
-        .map((obj, names) => s"import $obj.{${names.map(_._1).sorted.mkString(", ")}}")
-    }
+    val upstream = contextProvider(id)
     val sanitized = id.map(c => if c.isLetterOrDigit then c else '_')
     val header = s"object PcProbe_$sanitized {\n" +
-      (if importLines.isEmpty then "" else importLines.mkString("", "\n", "\n"))
+      (if upstream.isEmpty then "" else upstream.mkString("", "\n", "\n"))
     (header + source + "\n}\n", header.length)
 
   private def insertTextOf(item: org.eclipse.lsp4j.CompletionItem): String =

@@ -76,13 +76,26 @@ parseable, and it records the DAG. Cell outputs are cached in a sidecar
 hashes), so reopening a workspace shows cached results without a kernel, and any
 upstream edit invalidates the downstream chain.
 
-## Dependencies in cells
+## Dependencies, Scala version, and options in cells
 
 Declare scala-cli style directives in a code cell:
 
 ```scala
 //> using dep org.typelevel::cats-core:2.12.0
+//> using scala nightly              // or an exact version, e.g. 3.9.0-RC1-bin-...-NIGHTLY
+//> using options -Werror -language:experimental.dedentedStringLiterals
 ```
+
+`using scala` swaps the whole toolchain live: the server resolves that version's
+`scala3-compiler` and `scala3-presentation-compiler` with Coursier and runs them in
+isolated classloaders (sharing only the stable `dotty.tools.dotc.interfaces` /
+`scala.meta.pc` Java APIs — the Metals technique), so evaluation, completions, hover
+and diagnostics all speak the chosen version, nightlies included. `using options`
+flags flow to cell compilation, the presentation compiler and diagnostics alike.
+Trade-offs under a custom version: binding types fall back to erased signatures and
+cross-cell exports to parser-level names (our TASTy inspector can't read foreign
+TASTy), and cells *run* against the kernel's own stdlib — new-in-nightly language
+features work; brand-new stdlib APIs may not exist at runtime.
 
 The server resolves them with Coursier and feeds both the kernel and the presentation
 compiler. Directive lines are syntax-highlighted, coordinates complete from the real

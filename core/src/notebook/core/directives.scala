@@ -36,6 +36,25 @@ object UsingDirectives:
       .toVector
       .distinct
 
+  /** Workspace Scala version override (`//> using scala 3.9.0-RC1-...-NIGHTLY`
+    * or `//> using scala nightly`); the first directive found wins.
+    */
+  def scalaVersion(cells: Iterable[Cell]): Option[String] =
+    cells.iterator
+      .filter(_.kind == CellKind.Code)
+      .flatMap(c => parse(c.source))
+      .collectFirst { case Directive("scala", values) if values.nonEmpty => values.head }
+
+  /** Extra scalac flags from `//> using option(s) ...`, in cell order. */
+  def scalacOptions(cells: Iterable[Cell]): Vector[String] =
+    cells.iterator
+      .filter(_.kind == CellKind.Code)
+      .flatMap(c => parse(c.source))
+      .collect { case Directive("option" | "options", values) => values }
+      .flatten
+      .toVector
+      .distinct
+
   private def tokenize(s: String): Vector[String] =
     val out = Vector.newBuilder[String]
     var i = 0

@@ -70,10 +70,40 @@ object DepResolver:
 
   /** The scala runtime jars every cell and the presentation compiler need. */
   def scalaRuntime(scalaVersion: String): Seq[Path] =
+    fetchArtifact("org.scala-lang", "scala3-library_3", scalaVersion)
+
+  /** Scala 3 nightlies are published here, not to Maven Central. */
+  private val nightlyRepo =
+    coursierapi.MavenRepository.of("https://repo.scala-lang.org/artifactory/maven-nightlies")
+
+  def fetchArtifact(org: String, name: String, version: String): Seq[Path] =
     coursierapi.Fetch
       .create()
-      .addDependencies(coursierapi.Dependency.of("org.scala-lang", "scala3-library_3", scalaVersion))
+      .addRepositories(coursierapi.Repository.ivy2Local(), nightlyRepo)
+      .addDependencies(coursierapi.Dependency.of(org, name, version))
       .fetch()
       .asScala
       .toSeq
       .map(_.toPath)
+
+  /** `//> using scala <version>` toolchain artifacts. */
+  def scalaCompiler(version: String): Seq[Path] =
+    fetchArtifact("org.scala-lang", "scala3-compiler_3", version)
+  def presentationCompiler(version: String): Seq[Path] =
+    fetchArtifact("org.scala-lang", "scala3-presentation-compiler_3", version)
+
+  /** `//> using scala nightly`: the newest NIGHTLY compiler, from the
+    * scala-lang nightly repository (Central only has stale pre-2026 ones).
+    */
+  def latestNightly(scalaVersion: String): Option[String] =
+    try
+      val result = coursierapi.Complete
+        .create()
+        .addRepositories(nightlyRepo)
+        .withScalaVersion(scalaVersion)
+        .withInput("org.scala-lang:scala3-compiler_3:")
+        .complete()
+      result.getCompletions.asScala.toVector
+        .filter(_.endsWith("NIGHTLY"))
+        .maxOption(using VersionOrder.ordering)
+    catch case scala.util.control.NonFatal(_) => None

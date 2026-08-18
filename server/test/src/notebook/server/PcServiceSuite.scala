@@ -34,3 +34,32 @@ class PcServiceSuite extends munit.FunSuite:
     val source = "val v = Vector(1, 2, 3)"
     val result = pc.hover(HoverRequest("d4", source, source.indexOf("Vector") + 2))
     assert(result.content.exists(_.contains("Vector")), result)
+
+class PcSourceContextSuite extends munit.FunSuite:
+
+  override def munitTimeout = scala.concurrent.duration.Duration(120, "s")
+
+  lazy val pc =
+    val p = PcService(DepResolver.scalaRuntime("3.8.4"))
+    p.contextProvider = {
+      case "dep1" => Vector("case class Point(label: String, x: Int)\nval points = Vector(Point(\"a\", 1))")
+      case _      => Vector.empty
+    }
+    p
+
+  test("cross-cell names resolve from sources alone (no evaluation)"):
+    val result = pc.diagnostics(DiagnosticsRequest("dep1", "val total = points.map(_.x).sum"))
+    assertEquals(result.items.filter(_.severity == "error"), Vector.empty)
+
+  test("completions see upstream source bindings"):
+    val source = "points.ma"
+    val result = pc.complete(CompletionRequest("dep1", source, source.length))
+    assert(result.items.exists(_.insert.startsWith("map")), result.items.take(5))
+
+  test("errors in upstream context are not reported on this cell"):
+    // upstream defines `points`; this cell's own error must be the only one,
+    // at cell-local offsets
+    val source = "val bad: Int = \"str\"\nval ok = points.length"
+    val result = pc.diagnostics(DiagnosticsRequest("dep1", source))
+    assertEquals(result.items.map(_.severity), Vector("error"))
+    assertEquals(source.substring(result.items.head.from, result.items.head.to), "\"str\"")

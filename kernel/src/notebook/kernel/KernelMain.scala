@@ -18,14 +18,23 @@ import notebook.core.KernelProtocol.{*, given}
 object KernelMain:
 
   def main(args: Array[String]): Unit =
-    val depsClasspath: Seq[Path] = args.toSeq match
-      case Seq("--deps", cp, _*) if cp.nonEmpty =>
-        cp.split(java.io.File.pathSeparatorChar).toSeq.filter(_.nonEmpty).map(Paths.get(_))
-      case _ => Seq.empty
+    def splitCp(cp: String): Seq[Path] =
+      cp.split(java.io.File.pathSeparatorChar).toSeq.filter(_.nonEmpty).map(Paths.get(_))
+    var deps = Seq.empty[Path]
+    var compiler = Seq.empty[Path]
+    val opts = Seq.newBuilder[String]
+    var rest = args.toList
+    while rest.nonEmpty do
+      rest = rest match
+        case "--deps" :: cp :: tail     => deps = splitCp(cp); tail
+        case "--compiler" :: cp :: tail => compiler = splitCp(cp); tail
+        case "--opt" :: o :: tail       => opts += o; tail
+        case _ :: tail                  => tail
+        case Nil                        => Nil
 
     val protocolOut = PrintStream(java.io.FileOutputStream(java.io.FileDescriptor.out), true, "UTF-8")
     val stdin = BufferedReader(InputStreamReader(System.in, "UTF-8"))
-    val evaluator = Evaluator(depsClasspath)
+    val evaluator = Evaluator(deps, compiler, opts.result())
 
     def send(response: KernelResponse): Unit =
       protocolOut.println(writeToString(response))

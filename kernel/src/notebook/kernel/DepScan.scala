@@ -21,10 +21,15 @@ object DepScan:
       /** [start, end) span of the trailing expression in the source, if any. */
       lastExprSpan: Option[(Int, Int)],
       /** plain top-level `val` names, for display-capture instrumentation */
-      valNames: Vector[String]
+      valNames: Vector[String],
+      /** all top-level definition names (vals, defs, classes, objects, type
+        * aliases) — the export fallback when TASTy inspection is unavailable
+        * (e.g. cells compiled by a newer nightly compiler)
+        */
+      definedNames: Vector[String]
   )
 
-  val emptyScan: Scan = Scan(Set.empty, None, Vector.empty)
+  val emptyScan: Scan = Scan(Set.empty, None, Vector.empty, Vector.empty)
 
   def scan(source: String): Either[String, Scan] =
     given Context = ContextBase().initialCtx.fresh
@@ -47,5 +52,11 @@ object DepScan:
               && !vd.mods.is(dotty.tools.dotc.core.Flags.Private) =>
           vd.name.toString
       }.toVector
-      Right(Scan(refs.toSet, lastExpr, valNames))
+      val definedNames = stats.collect {
+        case vd: untpd.ValDef                                          => vd.name.toString
+        case dd: untpd.DefDef if !dd.name.toString.startsWith("<")     => dd.name.toString
+        case md: untpd.ModuleDef                                       => md.name.toString
+        case td: untpd.TypeDef                                         => td.name.toString
+      }.toVector.distinct
+      Right(Scan(refs.toSet, lastExpr, valNames, definedNames))
     catch case e: Throwable => Left(s"parse failed: ${e.getMessage}")
