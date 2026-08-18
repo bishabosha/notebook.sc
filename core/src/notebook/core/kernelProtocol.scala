@@ -46,7 +46,9 @@ object KernelProtocol:
         /** every importable name the cell defines: vals, defs, classes,
           * objects, enums, type aliases, givens
           */
-        exports: Vector[String]
+        exports: Vector[String],
+        /** declared type of the trailing-expression result, when present */
+        resultType: Option[TypeInfo] = None
     )
     case EvalFailed(id: CellId, message: String, diagnostics: Vector[Diagnostic], stdout: String)
     /** table-shaped values fill `rows` (headers come from the original

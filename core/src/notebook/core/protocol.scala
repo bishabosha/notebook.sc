@@ -6,7 +6,69 @@ import com.github.plokhotnyuk.jsoniter_scala.macros.{CodecMakerConfig, JsonCodec
 enum CellStatus derives CanEqual:
   case Idle, Running, Ok, Error, Stale, Cached
 
-final case class BindingInfo(name: String, tpe: String, display: DisplayValue)
+/** A binding's type, structured for display: `short` is a one-line summary
+  * (refinement bodies collapsed, length-capped) for the variable pills;
+  * `full` is the complete type, ANSI-free and indented, shown in the
+  * inspector.
+  */
+final case class TypeInfo(short: String, full: String, tree: TypeTree = TypeTree.empty)
+
+object TypeInfo:
+  private val MaxShort = 60
+  private val ansi = "\u001b\\[[0-9;]*m".r
+
+  val empty: TypeInfo = TypeInfo("", "")
+
+  def of(raw: String): TypeInfo =
+    // the compiler's printer wraps long types itself; normalize to one line
+    // before applying our own structure-aware formatting
+    val cleaned = ansi.replaceAllIn(raw, "").replaceAll("\\s+", " ").trim
+    TypeInfo(shorten(cleaned), indent(cleaned))
+
+  /** Collapse `{ ... }` refinement bodies and cap the length. */
+  private def shorten(t: String): String =
+    val sb = StringBuilder()
+    var depth = 0
+    for c <- t do
+      c match
+        case '{' =>
+          if depth == 0 then sb ++= "{…}"
+          depth += 1
+        case '}' => depth = math.max(0, depth - 1)
+        case other => if depth == 0 then sb += other
+    val collapsed = sb.result().trim
+    if collapsed.length <= MaxShort then collapsed
+    else collapsed.take(MaxShort - 1) + "…"
+
+  /** Break and indent at braces and refinement separators. */
+  private def indent(t: String): String =
+    if !t.exists(c => c == '{' || c == ';') then t
+    else
+      val sb = StringBuilder()
+      var depth = 0
+      var i = 0
+      def newline(): Unit =
+        sb += '\n'
+        sb ++= "  " * depth
+      while i < t.length do
+        t(i) match
+          case '{' =>
+            depth += 1
+            sb += '{'
+            newline()
+            while i + 1 < t.length && t(i + 1) == ' ' do i += 1
+          case '}' =>
+            depth = math.max(0, depth - 1)
+            newline()
+            sb += '}'
+          case ';' =>
+            newline()
+            while i + 1 < t.length && t(i + 1) == ' ' do i += 1
+          case c => sb += c
+        i += 1
+      sb.result()
+
+final case class BindingInfo(name: String, tpe: TypeInfo, display: DisplayValue)
 
 /** The evaluation state of one cell, as shown in the UI and cached on disk. */
 final case class CellState(
@@ -19,7 +81,9 @@ final case class CellState(
     error: Option[String],
     durationMs: Long,
     /** non-value definitions the cell exports (classes, defs, givens, ...) */
-    defines: Vector[String] = Vector.empty
+    defines: Vector[String] = Vector.empty,
+    /** declared type of the trailing-expression result */
+    resultType: Option[TypeInfo] = None
 )
 
 object CellState:
@@ -112,6 +176,8 @@ object Api:
   given Schema[DagEdge] = Schema.derived
   given Schema[Layouts] = Schema.derived
   given Schema[Workspace] = Schema.derived
+  given Schema[TypeTree] = Schema.any
+  given Schema[TypeInfo] = Schema.derived
   given Schema[BindingInfo] = Schema.derived
   given Schema[CellState] = Schema.derived
   given Schema[WorkspaceView] = Schema.derived

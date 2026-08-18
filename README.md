@@ -48,6 +48,19 @@ java -jar out/dist/assembly.dest/out.jar [--port 8080] [--file my.workspace.scal
 then open http://localhost:8080. `NOTEBOOK_KERNEL_CLASSPATH` / `NOTEBOOK_UI_ASSETS` /
 `NOTEBOOK_UI_VENDOR` remain available as overrides but are not required.
 
+### BSP mode: attach to a project
+
+```
+java -jar notebook.jar --bsp /path/to/project [--module core.jvm] [--bsp-server mill-bsp]
+```
+
+Discovers the project's build server via its `.bsp/*.json` connection files (run your
+build tool's BSP setup first, e.g. `./mill mill.bsp.BSP/install`), lists the Scala
+build targets (interactive prompt, or pick with `--module`), compiles the selected one
+over BSP, and starts the workspace with that module's full classpath — cells can
+import and run the project's own code, with completions/hover/diagnostics aware of it.
+The module classpath persists across `//> using` toolchain reloads.
+
 - **Ctrl/Cmd+Enter** run cell · completions as you type (and after `.`) · hover for
   signatures · error squiggles appear ~0.6s after you stop typing
 - `run` on a cell evaluates it and cascades through the DAG

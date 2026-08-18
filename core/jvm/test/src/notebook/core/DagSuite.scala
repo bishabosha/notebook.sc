@@ -122,3 +122,53 @@ class WorkspaceEditSuite extends munit.FunSuite:
   test("addCell after a missing cell appends"):
     val out = ws.addCell(Cell("z", CellKind.Code, ""), after = Some("gone"))
     assertEquals(out.cells.map(_.id), Vector[CellId]("a", "b", "z"))
+
+
+class TypeInfoSuite extends munit.FunSuite:
+
+  test("simple types pass through"):
+    val t = TypeInfo.of("Vector[Point]")
+    assertEquals(t.short, "Vector[Point]")
+    assertEquals(t.full, "Vector[Point]")
+
+  test("ANSI escapes are stripped"):
+    val esc = "\u001b"
+    val t = TypeInfo.of(s"${esc}[33mMirror${esc}[0m.Of[${esc}[35mFoo${esc}[0m]")
+    assertEquals(t.short, "Mirror.Of[Foo]")
+    assertEquals(t.full, "Mirror.Of[Foo]")
+
+  test("refinements collapse in short, indent in full"):
+    val raw = "Mirror.Product{ type MirroredType = Foo; type MirroredLabel = \"Foo\" }"
+    val t = TypeInfo.of(raw)
+    assertEquals(t.short, "Mirror.Product{…}")
+    assert(t.full.contains("\n"), t.full)
+    assert(t.full.linesIterator.exists(_.trim == "type MirroredType = Foo"), t.full)
+
+  test("overlong shorts truncate"):
+    val t = TypeInfo.of("A" * 100)
+    assert(t.short.length <= 60)
+    assert(t.short.endsWith("…"))
+
+
+class TypeTreeSuite extends munit.FunSuite:
+
+  import TypeNode.*
+
+  test("round-trips through the flat arena encoding"):
+    val node = Refined(
+      Ref("Mirror.Product"),
+      Vector("type", "type"),
+      Vector("MirroredType", "MirroredLabel"),
+      Vector(Ref("Foo"), Constant("\"Foo\""))
+    )
+    assertEquals(TypeTree.fromNode(node).root, node)
+    val nested = Applied(Ref("Vector"), Vector(NamedTupleOf(Vector("x", "y"), Vector(Ref("Int"), Ref("Int")))))
+    assertEquals(TypeTree.fromNode(nested).root, nested)
+    val fn = FunctionOf(Vector(Ref("Int"), Ref("String")), Infix("|", Vector(Ref("A"), Ref("B"))))
+    assertEquals(TypeTree.fromNode(fn).root, fn)
+
+  test("empty and malformed trees decode safely"):
+    assertEquals(TypeTree.empty.root, Other(""))
+    // backwards/self child indices are ignored rather than looping
+    val bad = TypeTree(Vector(TypeTree.Node("applied", children = Vector(0))))
+    assertEquals(bad.root, Other(""))

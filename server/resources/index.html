@@ -67,6 +67,23 @@
                     overflow: hidden; text-overflow: ellipsis; }
     .sidebar-head .cellref { color: var(--muted); font-size: .75rem; }
     .sidebar-head code { color: var(--accent); }
+    .type-section { border-bottom: 1px solid var(--line); font-size: .78rem; }
+    .type-section .type-full { margin: 0; padding: .35rem .7rem .45rem; overflow-x: auto;
+                               font-family: "SF Mono", ui-monospace, Menlo, monospace; }
+    .ty { line-height: 1.6; }
+    .ty-name { color: var(--accent); }
+    .ty-label { color: var(--fg); font-weight: 600; }
+    .ty-const { color: var(--ok); }
+    .ty-punct { color: var(--muted); }
+    .ty-kw { color: var(--stale); }
+    .ty-other { color: var(--fg); }
+    .ty-fold { cursor: pointer; color: var(--muted);
+               border-bottom: 1px dotted var(--muted); user-select: none; }
+    .ty-fold:hover { color: var(--accent); border-bottom-color: var(--accent); }
+    .ty-members { padding-left: 1rem; }
+    /* hanging indent: wrapped RHS lines align under the value, not the keyword */
+    .ty-member { padding-left: 3.5rem; text-indent: -2.5rem; }
+    .ty-member .ty-members { text-indent: 0; }
     .sidebar-head .tpe { opacity: .55; font-size: .78rem;
                          font-family: "SF Mono", ui-monospace, Menlo, monospace; }
     .sidebar thead th { top: 2.35rem; }

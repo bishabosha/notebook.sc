@@ -267,7 +267,7 @@ final class Evaluator(
         def bindingOf(m: java.lang.reflect.Method): BindingInfo =
           val tpe = tastyTypes.getOrElse(
             m.getName,
-            shortTypeName(m.getGenericReturnType.getTypeName) // fallback: erased signature
+            TypeInfo.of(shortTypeName(m.getGenericReturnType.getTypeName)) // fallback: erased
           )
           val display = capturedDisplays.getOrElse(m.getName, Render(m.invoke(module)))
           BindingInfo(m.getName, tpe, display)
@@ -285,6 +285,12 @@ final class Evaluator(
         val display = resultAccessor.headOption.map(m =>
           capturedDisplays.getOrElse("__result", Render(m.invoke(module)))
         )
+        val resultType = resultAccessor.headOption.map(m =>
+          tastyTypes.getOrElse(
+            "__result",
+            TypeInfo.of(shortTypeName(m.getGenericReturnType.getTypeName))
+          )
+        )
 
         // everything importable by other cells: vals, defs, classes, objects,
         // enums, type aliases, givens; when TASTy inspection is unavailable
@@ -301,7 +307,7 @@ final class Evaluator(
         val durationMs = (System.nanoTime() - started) / 1_000_000
         KernelResponse.Evaluated(
           id, bindings, display, used, dependsOn, stdout, durationMs, objectName, outDir.toString,
-          exports
+          exports, resultType
         )
 
   private def captureOutput[A](body: => A): (A, String) =

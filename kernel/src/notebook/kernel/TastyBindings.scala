@@ -19,14 +19,14 @@ import scala.util.control.NonFatal
 object TastyBindings:
 
   final case class Member(name: String, kind: String)
-  final case class Members(valTypes: Map[String, String], exports: Vector[Member])
+  final case class Members(valTypes: Map[String, notebook.core.TypeInfo], exports: Vector[Member])
 
   object Members:
     val empty: Members = Members(Map.empty, Vector.empty)
 
   def readMembers(tastyFile: Path, classpath: Seq[String], objectName: String): Members =
     val moduleClassName = objectName + "$"
-    val valTypes = mutable.Map.empty[String, String]
+    val valTypes = mutable.Map.empty[String, notebook.core.TypeInfo]
     val exports = mutable.LinkedHashMap.empty[String, Member]
 
     // names starting with "__" are kernel instrumentation (__result, __display_*)
@@ -42,8 +42,82 @@ object TastyBindings:
         def showType(tpe: TypeRepr): String =
           try
             val impl = quotes.asInstanceOf[scala.quoted.runtime.impl.QuotesImpl]
-            tpe.asInstanceOf[dotty.tools.dotc.core.Types.Type].show(using impl.ctx)
+            // color:never — the printer would otherwise emit ANSI escapes
+            val plainCtx = impl.ctx.fresh.setSetting(impl.ctx.settings.color, "never")
+            tpe.asInstanceOf[dotty.tools.dotc.core.Types.Type].show(using plainCtx)
           catch case NonFatal(_) => tpe.show(using Printer.TypeReprShortCode)
+
+
+        // structural type tree for rich display (fold + highlight in the UI);
+        // anything unhandled degrades to Other(prettyPrinted)
+        def toNode(t: TypeRepr, depth: Int): notebook.core.TypeNode =
+          import notebook.core.TypeNode as N
+          def fallback = N.Other(clean(showType(t)))
+          if depth > 10 then fallback
+          else
+            try
+              t match
+                case Refinement(_, _, _) =>
+                  var base: TypeRepr = t
+                  var members = List.empty[(String, String, N)]
+                  var guard = 0
+                  while guard < 64 && (base match { case Refinement(_, _, _) => true; case _ => false }) do
+                    guard += 1
+                    base match
+                      case Refinement(parent, name, info) =>
+                        val (kind, node) = info match
+                          case TypeBounds(lo, hi) if lo =:= hi => ("type", toNode(hi, depth + 1))
+                          case tb: TypeBounds                  => ("type", N.Other(clean(showType(tb))))
+                          case _: MethodType | _: PolyType | _: ByNameType =>
+                            ("def", N.Other(clean(showType(info))))
+                          case other => ("val", toNode(other, depth + 1))
+                        members = (kind, name, node) :: members
+                        base = parent
+                      case _ => ()
+                  N.Refined(
+                    toNode(base, depth + 1),
+                    members.map(_._1).toVector,
+                    members.map(_._2).toVector,
+                    members.map(_._3).toVector
+                  )
+                case AppliedType(tycon, args) =>
+                  val sym = tycon.typeSymbol
+                  val symName = sym.name
+                  def genericApplied =
+                    N.Applied(toNode(tycon, depth + 1), args.map(toNode(_, depth + 1)).toVector)
+                  if symName == "NamedTuple" && args.length == 2 then
+                    (constStrings(args(0)), tupleTypes(args(1))) match
+                      case (Some(ls), Some(vs)) if ls.length == vs.length =>
+                        N.NamedTupleOf(ls, vs.map(toNode(_, depth + 1)).toVector)
+                      case _ => genericApplied
+                  else if sym.fullName.matches("""scala\.Function\d+""") && args.nonEmpty then
+                    N.FunctionOf(args.init.map(toNode(_, depth + 1)).toVector, toNode(args.last, depth + 1))
+                  else if sym.fullName.matches("""scala\.Tuple\d+""") then
+                    N.TupleOf(args.map(toNode(_, depth + 1)).toVector)
+                  else if symName == "*:" then
+                    tupleTypes(t) match
+                      case Some(es) => N.TupleOf(es.map(toNode(_, depth + 1)).toVector)
+                      case None     => genericApplied
+                  else genericApplied
+                case ConstantType(c) => N.Constant(c.show)
+                case AndType(l, r)   => N.Infix("&", Vector(toNode(l, depth + 1), toNode(r, depth + 1)))
+                case OrType(l, r)    => N.Infix("|", Vector(toNode(l, depth + 1), toNode(r, depth + 1)))
+                case _: TypeRef | _: TermRef | _: ThisType | _: ParamRef => N.Ref(clean(showType(t)))
+                case _ => fallback
+            catch case NonFatal(_) => fallback
+
+        def tupleTypes(t: TypeRepr): Option[List[TypeRepr]] = t match
+          case AppliedType(tc, as) if tc.typeSymbol.fullName.matches("""scala\.Tuple\d+""") => Some(as)
+          case AppliedType(tc, List(h, tl)) if tc.typeSymbol.name == "*:" => tupleTypes(tl).map(h :: _)
+          case tr: TermRef if tr.termSymbol.name == "EmptyTuple" => Some(Nil)
+          case _ if t.typeSymbol.name.stripSuffix("$") == "EmptyTuple" => Some(Nil)
+          case _ => None
+
+        def constStrings(t: TypeRepr): Option[Vector[String]] =
+          tupleTypes(t).flatMap { ts =>
+            val ss = ts.collect { case ConstantType(StringConstant(s)) => s }
+            if ss.length == ts.length then Some(ss.toVector) else None
+          }
 
         def owned(sym: Symbol): Boolean =
           val owner = sym.maybeOwner
@@ -63,7 +137,10 @@ object TastyBindings:
                     if !flags.is(Flags.Synthetic) then add(vd.name, "object")
                   else if flags.is(Flags.Given) then add(vd.name, "given")
                   else if !vd.name.startsWith("__display_") then
-                    valTypes(vd.name) = clean(showType(vd.tpt.tpe))
+                    val printed = clean(showType(vd.tpt.tpe))
+                    valTypes(vd.name) = notebook.core.TypeInfo
+                      .of(printed)
+                      .copy(tree = notebook.core.TypeTree.fromNode(toNode(vd.tpt.tpe, 0)))
                     add(vd.name, "val")
                 super.traverseTree(tree)(owner)
               case dd: DefDef if owned(dd.symbol) =>

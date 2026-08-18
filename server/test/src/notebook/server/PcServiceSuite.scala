@@ -63,3 +63,64 @@ class PcSourceContextSuite extends munit.FunSuite:
     val result = pc.diagnostics(DiagnosticsRequest("dep1", source))
     assertEquals(result.items.map(_.severity), Vector("error"))
     assertEquals(source.substring(result.items.head.from, result.items.head.to), "\"str\"")
+
+class PcResultRewriteSuite extends munit.FunSuite:
+
+  override def munitTimeout = scala.concurrent.duration.Duration(120, "s")
+
+  lazy val pc = PcService(DepResolver.scalaRuntime("3.8.4"))
+
+  test("no pure-expression warning for a trailing expression"):
+    val result = pc.diagnostics(DiagnosticsRequest("r1", "val x = 2\nx * 2"))
+    assertEquals(result.items, Vector.empty)
+    // whole-source expression too
+    assertEquals(pc.diagnostics(DiagnosticsRequest("r2", "1 + 1")).items, Vector.empty)
+
+  test("a mid-cell pure statement still warns"):
+    val src = "1 + 1\nval x = 2"
+    val result = pc.diagnostics(DiagnosticsRequest("r3", src))
+    assert(result.items.exists(d => d.severity == "warning" && d.message.contains("pure expression")), result)
+
+  test("errors inside a rewritten trailing expression keep exact spans"):
+    val src = "val y = 2\ny.noSuchMethod"
+    val result = pc.diagnostics(DiagnosticsRequest("r4", src))
+    val errs = result.items.filter(_.severity == "error")
+    assertEquals(errs.length, 1)
+    assertEquals(src.substring(errs.head.from, errs.head.to), "y.noSuchMethod")
+
+  test("completions work at a cursor inside the trailing expression"):
+    val src = "val s = \"hi\"\ns.toUpp"
+    val result = pc.complete(CompletionRequest("r5", src, src.length))
+    assert(result.items.exists(_.insert.startsWith("toUpperCase")), result.items.take(5))
+    assert(!result.items.exists(_.label.startsWith("__result")))
+
+class PcUpstreamResultSuite extends munit.FunSuite:
+
+  override def munitTimeout = scala.concurrent.duration.Duration(120, "s")
+
+  lazy val pc =
+    val p = PcService(DepResolver.scalaRuntime("3.8.4"))
+    p.contextProvider = {
+      // both upstreams end in a trailing (pure) expression, like real cells
+      // whose results were captured by the kernel
+      case "down" => Vector("val base = 10\nbase * 2", "val extra = \"hi\"\nextra.length")
+      case _      => Vector.empty
+    }
+    p
+
+  test("upstream trailing expressions neither warn nor clash"):
+    // target also has a trailing expression -> only IT gets the __result rewrite
+    val result = pc.diagnostics(DiagnosticsRequest("down", "val use = base + extra.length\nuse * 3"))
+    assertEquals(result.items, Vector.empty)
+
+  test("completions on upstream bindings still work through the inlining"):
+    val src = "base.toBin"
+    val result = pc.complete(CompletionRequest("down", src, src.length))
+    assert(result.items.exists(_.insert.startsWith("toBinaryString")), result.items.take(5))
+
+  test("genuine errors in the target keep exact spans despite upstream inlining"):
+    val src = "val z: String = base"
+    val result = pc.diagnostics(DiagnosticsRequest("down", src))
+    val errs = result.items.filter(_.severity == "error")
+    assertEquals(errs.length, 1)
+    assertEquals(src.substring(errs.head.from, errs.head.to), "base")

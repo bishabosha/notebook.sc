@@ -1,6 +1,6 @@
 package notebook.kernel
 
-import notebook.core.DisplayValue
+import notebook.core.{DisplayValue, TypeNode}
 import notebook.core.KernelProtocol.KernelResponse.*
 
 class EvaluatorSuite extends munit.FunSuite:
@@ -11,24 +11,24 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("evaluates a cell and reports its bindings"):
     evaluator.eval("a", "val x = 21\nval greeting = \"hello\"") match
-      case Evaluated(id, bindings, display, used, deps, stdout, _, _, _, _) =>
+      case Evaluated(id, bindings, display, used, deps, stdout, _, _, _, _, _) =>
         assertEquals(id, "a")
         assertEquals(bindings.map(_.name).sorted, Vector("greeting", "x"))
-        assertEquals(bindings.map(b => b.name -> b.tpe).toMap, Map("x" -> "Int", "greeting" -> "String"))
+        assertEquals(bindings.map(b => b.name -> b.tpe.short).toMap, Map("x" -> "Int", "greeting" -> "String"))
         assertEquals(deps, Vector.empty)
       case other => fail(s"unexpected: $other")
 
   test("binding types come from TASTy, not erased signatures"):
     evaluator.eval("types", "case class Rec(label: String, n: Int)\nval recs = Vector(Rec(\"a\", 1))\nval pairs = Map(1 -> List(\"x\"))") match
-      case Evaluated(_, bindings, _, _, _, _, _, _, _, _) =>
-        val types = bindings.map(b => b.name -> b.tpe).toMap
+      case Evaluated(_, bindings, _, _, _, _, _, _, _, _, _) =>
+        val types = bindings.map(b => b.name -> b.tpe.short).toMap
         assertEquals(types.get("recs"), Some("Vector[Rec]"))
         assertEquals(types.get("pairs"), Some("Map[Int, List[String]]"))
       case other => fail(s"unexpected: $other")
 
   test("dependent cell sees upstream bindings and reports the edge"):
     evaluator.eval("b", "val y = x * 2\ny") match
-      case Evaluated(_, bindings, display, used, deps, _, _, _, _, _) =>
+      case Evaluated(_, bindings, display, used, deps, _, _, _, _, _, _) =>
         assertEquals(deps, Vector("a"))
         assert(used.contains("x"))
         assertEquals(display, Some(DisplayValue.Atom("Int", "42")))
@@ -36,13 +36,13 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("stdout is captured, not leaked"):
     evaluator.eval("c", """println("side effect")""") match
-      case Evaluated(_, _, _, _, _, stdout, _, _, _, _) => assertEquals(stdout.trim, "side effect")
+      case Evaluated(_, _, _, _, _, stdout, _, _, _, _, _) => assertEquals(stdout.trim, "side effect")
       case other                               => fail(s"unexpected: $other")
 
   test("re-evaluation shadows previous generation"):
     evaluator.eval("a", "val x = 100")
     evaluator.eval("b", "val y = x * 2\ny") match
-      case Evaluated(_, _, display, _, deps, _, _, _, _, _) =>
+      case Evaluated(_, _, display, _, deps, _, _, _, _, _, _) =>
         assertEquals(display, Some(DisplayValue.Atom("Int", "200")))
         assertEquals(deps, Vector("a"))
       case other => fail(s"unexpected: $other")
@@ -61,7 +61,7 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("collections of case classes render as tables"):
     evaluator.eval("t", "case class P(name: String, n: Int)\nSeq(P(\"a\", 1), P(\"b\", 2))") match
-      case Evaluated(_, _, Some(DisplayValue.Table(cols, rows, total)), _, _, _, _, _, _, _) =>
+      case Evaluated(_, _, Some(DisplayValue.Table(cols, rows, total)), _, _, _, _, _, _, _, _) =>
         assertEquals(cols.map(_.name), Vector("name", "n"))
         assertEquals(rows, Vector(Vector("a", "1"), Vector("b", "2")))
         assertEquals(total, 2)
@@ -95,7 +95,7 @@ class EvaluatorSuite extends munit.FunSuite:
       case e: Evaluated =>
         assertEquals(e.dependsOn, Vector("defs"))
         assertEquals(e.display, Some(DisplayValue.Atom("Int", "1")))
-        assertEquals(e.bindings.map(b => b.name -> b.tpe).toMap.get("shapes"), Some("List[Shape]"))
+        assertEquals(e.bindings.map(b => b.name -> b.tpe.short).toMap.get("shapes"), Some("List[Shape]"))
       case other => fail(s"unexpected: $other")
 
   test("named tuples render with their labels via compile-time derivation"):
@@ -264,3 +264,41 @@ class EvaluatorSuite extends munit.FunSuite:
         assertEquals(rows(119), Vector("1190", "1191", "1192"))
         assertEquals(items, Vector.empty)
       case other => fail(s"unexpected: $other")
+
+  test("binding types carry a structural syntax tree"):
+    evaluator.eval(
+      "ttree",
+      """case class Bar(n: Int)
+        |val vec = Vector(Bar(1))
+        |val mir = summon[scala.deriving.Mirror.Of[Bar]]
+        |val nt = Vector((x = 1, y = 2))
+        |""".stripMargin
+    ) match
+      case e: Evaluated =>
+        val byName = e.bindings.map(b => b.name -> b.tpe.tree.root).toMap
+        byName("vec") match
+          case TypeNode.Applied(TypeNode.Ref(tycon), args) =>
+            assertEquals(tycon, "Vector")
+            assertEquals(args, Vector(TypeNode.Ref("Bar")))
+          case other => fail(s"vec tree: $other")
+        byName("mir") match
+          case TypeNode.Refined(base, kinds, names, values) =>
+            assert(names.contains("MirroredElemTypes"), names)
+            assert(kinds.forall(_ == "type"), kinds)
+          case other => fail(s"mir tree: $other")
+        byName("nt") match
+          case TypeNode.Applied(_, Vector(TypeNode.NamedTupleOf(names, values))) =>
+            assertEquals(names, Vector("x", "y"))
+            assertEquals(values, Vector(TypeNode.Ref("Int"), TypeNode.Ref("Int")))
+          case other => fail(s"nt tree: $other")
+      case other => fail(s"unexpected: $other")
+
+  test("trailing-expression results carry their declared type"):
+    evaluator.eval("restype", "case class Box(n: Int)\nVector(Box(1), Box(2))") match
+      case e: Evaluated =>
+        assertEquals(e.resultType.map(_.short), Some("Vector[Box]"))
+        assert(e.resultType.exists(_.tree.nodes.nonEmpty))
+      case other => fail(s"unexpected: $other")
+    evaluator.eval("norestype", "val a = 1") match
+      case e: Evaluated => assertEquals(e.resultType, None)
+      case other        => fail(s"unexpected: $other")

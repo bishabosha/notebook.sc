@@ -43,3 +43,18 @@ class DirectiveDiagnosticsSuite extends munit.FunSuite:
     val diags = DirectiveDiagnostics.check(src, None, Some("something unrelated went wrong"))
     assertEquals(diags.count(_.severity == "error"), 1)
     assertEquals(src.substring(diags.head.from, diags.head.to), "org.x::y:1.0")
+
+class BspDiscoverySuite extends munit.FunSuite:
+
+  test("parses connection files, skipping malformed ones"):
+    val dir = java.nio.file.Files.createTempDirectory("bsp-test")
+    val bsp = java.nio.file.Files.createDirectories(dir.resolve(".bsp"))
+    java.nio.file.Files.writeString(
+      bsp.resolve("mill-bsp.json"),
+      """{"name":"mill-bsp","argv":["./mill","--bsp"],"millVersion":"1.1.8","bspVersion":"2.1.1","languages":["scala","java"]}"""
+    )
+    java.nio.file.Files.writeString(bsp.resolve("broken.json"), "{nope")
+    val conns = BspDiscovery.connections(dir)
+    assertEquals(conns.map(_.name), Seq("mill-bsp"))
+    assertEquals(conns.head.argv, List("./mill", "--bsp"))
+    assertEquals(BspDiscovery.connections(dir.resolve("missing")), Seq.empty)

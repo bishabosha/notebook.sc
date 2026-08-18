@@ -83,13 +83,14 @@ final class PcService(
     )
 
   def complete(req: CompletionRequest): CompletionResponse =
-    val (text, delta) = wrap(req.id, req.source)
+    val probe = probeOf(req.id, req.source)
     try
       val list = synchronized(pc)
-        .complete(offsetParams(req.id, text, req.offset + delta))
+        .complete(offsetParams(req.id, probe.text, probe.toProbe(req.offset)))
         .get(10, TimeUnit.SECONDS)
       CompletionResponse(
         list.getItems.asScala.iterator
+          .filterNot(i => Option(i.getLabel).exists(_.startsWith("__result")))
           .take(50)
           .map { item =>
             CompletionItem(
@@ -104,10 +105,10 @@ final class PcService(
     catch case NonFatal(_) => CompletionResponse(Vector.empty)
 
   def hover(req: HoverRequest): HoverResponse =
-    val (text, delta) = wrap(req.id, req.source)
+    val probe = probeOf(req.id, req.source)
     try
       val result = synchronized(pc)
-        .hover(offsetParams(req.id, text, req.offset + delta))
+        .hover(offsetParams(req.id, probe.text, probe.toProbe(req.offset)))
         .get(10, TimeUnit.SECONDS)
       HoverResponse(result.toScala.flatMap(_.signature().toScala))
     catch case NonFatal(_) => HoverResponse(None)
@@ -117,12 +118,12 @@ final class PcService(
     * Scala 3, so we run the real frontend — exact spans, same classpath.)
     */
   def diagnostics(req: DiagnosticsRequest): DiagnosticsResponse =
-    val (text, delta) = wrap(req.id, req.source)
+    val probe = probeOf(req.id, req.source)
     try
       val dir = Files.createTempDirectory("notebook-pc-diag")
       try
         val src = dir.resolve("probe.scala")
-        Files.writeString(src, text)
+        Files.writeString(src, probe.text)
         val classpath = synchronized(baseClasspath).mkString(java.io.File.pathSeparator)
         val args =
           Vector("-d", dir.toString, "-classpath", classpath, "-Ystop-after:typer")
@@ -152,10 +153,11 @@ final class PcService(
             }
 
         val items = raw
-          .filter((_, _, _, end) => end >= delta) // inlined-context diags belong to their own cells
+          // inlined-context diags belong to their own cells
+          .filter((_, _, _, end) => end >= probe.cellRegionStart)
           .map { (message, severity, start, end) =>
-            val from = (start - delta).max(0).min(req.source.length)
-            val to = (end - delta).max(from).min(req.source.length)
+            val from = probe.toCell(start)
+            val to = probe.toCell(end).max(from)
             Diag(from, to, severity, message)
           }
           .toVector
@@ -170,17 +172,62 @@ final class PcService(
 
   // --- internals ---
 
-  /** Wrap a cell source in the sources of its transitive dependencies (object
-    * members may forward-reference, so plain concatenation is enough for name
-    * resolution). Returns the wrapped text and the offset delta of the cell
-    * source within it.
+  /** The probe text plus bidirectional position mapping between cell and
+    * probe coordinates. The mapping is non-trivial because the trailing
+    * expression is rewritten to `val __result = (...)` exactly as the kernel
+    * compiles it — otherwise the probe would warn "a pure expression does
+    * nothing in statement position" for perfectly captured results.
     */
-  private def wrap(id: CellId, source: String): (String, Int) =
+  private final class Probe(
+      val text: String,
+      headerLen: Int,
+      rewrite: Option[(Int, Int)], // trailing-expression span in cell coords
+      cellLen: Int
+  ):
+    private val prefixLen = Probe.ResultPrefix.length
+    private val suffixLen = Probe.ResultSuffix.length
+
+    def toProbe(cellPos: Int): Int =
+      val p = cellPos.max(0).min(cellLen)
+      headerLen + (rewrite match
+        case None => p
+        case Some((start, end)) =>
+          if p < start then p
+          else if p <= end then p + prefixLen
+          else p + prefixLen + suffixLen
+      )
+
+    def toCell(probePos: Int): Int =
+      val q = probePos - headerLen
+      val mapped = rewrite match
+        case None => q
+        case Some((start, end)) =>
+          if q < start then q
+          else if q < start + prefixLen then start
+          else if q <= end + prefixLen then q - prefixLen
+          else if q <= end + prefixLen + suffixLen then end
+          else q - prefixLen - suffixLen
+      mapped.max(0).min(cellLen)
+
+    /** probe offset of the first cell character, for region filtering */
+    def cellRegionStart: Int = headerLen
+
+  private object Probe:
+    val ResultPrefix = "val __result = (\n"
+    val ResultSuffix = "\n)"
+
+  private def probeOf(id: CellId, source: String): Probe =
     val upstream = contextProvider(id)
     val sanitized = id.map(c => if c.isLetterOrDigit then c else '_')
     val header = s"object PcProbe_$sanitized {\n" +
       (if upstream.isEmpty then "" else upstream.mkString("", "\n", "\n"))
-    (header + source + "\n}\n", header.length)
+    val rewrite = LastExpr.span(source)
+    val body = rewrite match
+      case Some((start, end)) =>
+        source.substring(0, start) + Probe.ResultPrefix + source.substring(start, end) +
+          Probe.ResultSuffix + source.substring(end)
+      case None => source
+    Probe(header + body + "\n}\n", header.length, rewrite, source.length)
 
   private def insertTextOf(item: org.eclipse.lsp4j.CompletionItem): String =
     val fromEdit = Option(item.getTextEdit).flatMap { e =>

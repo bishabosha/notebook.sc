@@ -47,6 +47,49 @@ object ServerMain:
     val port = opts.getOrElse("port", "8080").toInt
     val filePath = Paths.get(opts.getOrElse("file", "workspace.scala")).toAbsolutePath
 
+    // --bsp <dir>: discover the build server, pick a module (via --module or an
+    // interactive prompt), and add its classpath to the workspace
+    val bspClasspath: Seq[Path] = opts.get("bsp") match
+      case None => Seq.empty
+      case Some(dirStr) =>
+        val dir = Paths.get(dirStr).toAbsolutePath.normalize
+        val conns = BspDiscovery.connections(dir)
+        if conns.isEmpty then
+          sys.error(s"no BSP connection files in $dir/.bsp — run your build tool's BSP setup first")
+        val conn = opts.get("bsp-server") match
+          case Some(name) =>
+            conns
+              .find(_.name == name)
+              .getOrElse(sys.error(s"no BSP server '$name'; found: ${conns.map(_.name).mkString(", ")}"))
+          case None =>
+            if conns.length > 1 then
+              println(s"[bsp] multiple servers found (${conns.map(_.name).mkString(", ")}); using '${conns.head.name}'")
+            conns.head
+        val session = BspDiscovery.connect(dir, conn)
+        try
+          val modules = session.modules()
+          if modules.isEmpty then sys.error("build server reported no Scala targets")
+          val selected = opts.get("module") match
+            case Some(name) =>
+              modules
+                .find(m => m.displayName == name || m.id.getUri.endsWith(name))
+                .getOrElse(
+                  sys.error(s"no module '$name'; available: ${modules.map(_.displayName).mkString(", ")}")
+                )
+            case None =>
+              println("[bsp] modules:")
+              modules.zipWithIndex.foreach((m, i) => println(f"  ${i + 1}%3d  ${m.displayName}"))
+              print(s"select module [1-${modules.length}]: ")
+              Console.flush()
+              val idx = Option(scala.io.StdIn.readLine()).flatMap(_.trim.toIntOption)
+                .getOrElse(sys.error("invalid selection"))
+              modules.lift(idx - 1).getOrElse(sys.error("selection out of range"))
+          println(s"[bsp] module ${selected.displayName}")
+          val cp = session.classpathOf(selected)
+          println(s"[bsp] classpath: ${cp.length} entries")
+          cp
+        finally session.close()
+
     val workspace = loadWorkspace(filePath)
 
     println(s"[server] workspace '${workspace.name}' (${workspace.cells.length} cells) from $filePath")
@@ -68,7 +111,9 @@ object ServerMain:
           status.depsError = Some(shortMessage(e))
           None
 
-    val depsClasspath = resolveDeps(depCoords).getOrElse(Seq.empty)
+    // the BSP module classpath rides along with directive-resolved deps, and
+    // survives toolchain reloads
+    val depsClasspath = resolveDeps(depCoords).getOrElse(Seq.empty) ++ bspClasspath
 
     /** `using scala` toolchain artifacts: (compiler jars, pc jars). */
     def resolveScalaToolchain(requested: Option[String]): (Option[Seq[Path]], Option[Seq[Path]]) =
@@ -173,7 +218,8 @@ object ServerMain:
           resolveDeps(coords) match
             case None => // failure surfaced via directive diagnostics; keep previous toolchain
               System.err.println("[server] keeping previous toolchain (dependency resolution failed)")
-            case Some(resolved) =>
+            case Some(resolved0) =>
+              val resolved = resolved0 ++ bspClasspath
               kernel.updateToolchain(resolved, compilerJars.getOrElse(Nil), options)
               pc.updateToolchain(pcBaseCp(compilerJars, resolved), pcJars, compilerJars, options, scalaV)
               println(s"[server] kernel restarted (scala ${scalaV.getOrElse("default")})")

@@ -26,7 +26,7 @@ object Main:
   /** Bumped on UI behavior fixes; check the browser console to confirm which
     * bundle is actually loaded.
     */
-  val BuildTag = "notebook-ui 2026-08-18 app-layout"
+  val BuildTag = "notebook-ui 2026-08-18 result-type"
 
   def main(args: Array[String]): Unit =
     dom.console.log(BuildTag)
@@ -222,8 +222,9 @@ object Main:
         states.get(cid) match
           case None => hint
           case Some(state) =>
-            val entry: Option[(String, String, DisplayValue)] =
-              if key == "__result" then state.display.map(dv => ("(result)", "", dv))
+            val entry: Option[(String, TypeInfo, DisplayValue)] =
+              if key == "__result" then
+                state.display.map(dv => ("(result)", state.resultType.getOrElse(TypeInfo.empty), dv))
               else state.bindings.find(_.name == key).map(b => (b.name, b.tpe, b.display))
             entry match
               case None => div(cls := "sidebar-hint", s"$key is not available — re-run $cid")
@@ -232,8 +233,20 @@ object Main:
                   div(
                     cls := "sidebar-head",
                     span(cls := "cellref", cid),
-                    code(name),
-                    if tpe.nonEmpty then span(cls := "tpe", tpe) else emptyNode
+                    code(name)
                   ),
+                  // the rich type always renders as its own row — the tree is
+                  // one line by default (refinement bodies fold to {…}), so
+                  // simple and huge types get uniform treatment
+                  if tpe.full.nonEmpty then
+                    div(
+                      cls := "type-section",
+                      div(
+                        cls := "type-full",
+                        if tpe.tree.nodes.nonEmpty then TypeView(tpe.tree)
+                        else span(cls := "ty-other", tpe.full)
+                      )
+                    )
+                  else emptyNode,
                   div(cls := "sidebar-body output", DisplayView(dv, slice = Some((cid, key))))
                 )

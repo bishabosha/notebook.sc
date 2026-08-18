@@ -124,9 +124,11 @@ object NotebookView:
     )
 
   private def outputEl(state: CellState): HtmlElement =
-    val entries: Vector[(String, String, String)] = // key, name, tpe
-      state.display.map(_ => ("__result", "(result)", "")).toVector ++
-        state.bindings.map(b => (b.name, b.name, b.tpe))
+    val entries: Vector[(String, String, String)] = // key, name, short type
+      state.display.map(_ =>
+        ("__result", "(result)", state.resultType.map(_.short).getOrElse(""))
+      ).toVector ++
+        state.bindings.map(b => (b.name, b.name, b.tpe.short))
     div(
       if state.stdout.nonEmpty then div(cls := "output stdout", pre(state.stdout)) else emptyNode,
       state.error.map(e => div(cls := "output error", e)).getOrElse(emptyNode),

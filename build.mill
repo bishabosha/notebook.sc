@@ -65,7 +65,8 @@ object server extends Common {
     mvn"com.softwaremill.sttp.tapir::tapir-netty-server-sync::${V.tapir}",
     mvn"com.softwaremill.sttp.tapir::tapir-files::${V.tapir}",
     mvn"org.scala-lang::scala3-presentation-compiler::${V.scala}",
-    mvn"io.get-coursier:interface:${V.coursierInterface}"
+    mvn"io.get-coursier:interface:${V.coursierInterface}",
+    mvn"ch.epfl.scala:bsp4j:2.1.1"
   )
   def mainClass = Some("notebook.server.ServerMain")
 
