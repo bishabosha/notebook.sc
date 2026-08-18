@@ -42,5 +42,7 @@ object KernelMain:
               case KernelRequest.Eval(id, source) => evaluator.eval(id, source)
               case KernelRequest.Invalidate(id)   => evaluator.invalidate(id); KernelResponse.Ack
               case KernelRequest.Reset            => evaluator.reset(); KernelResponse.Ack
+              case KernelRequest.FetchSlice(id, binding, offset, count) =>
+                evaluator.fetchSlice(id, binding, offset, count)
           catch case NonFatal(e) => KernelResponse.Crashed(s"bad request: $e")
         send(response)

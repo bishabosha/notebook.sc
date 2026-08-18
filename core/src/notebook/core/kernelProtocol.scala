@@ -23,6 +23,10 @@ object KernelProtocol:
     case Invalidate(id: CellId)
     /** Drop all state; next evals start from scratch. */
     case Reset
+    /** Read a slice of an evaluated binding's live value — on-demand display
+      * of data beyond the truncated preview. No re-evaluation happens.
+      */
+    case FetchSlice(id: CellId, binding: String, offset: Int, count: Int)
 
   enum KernelResponse:
     case Pong
@@ -45,6 +49,11 @@ object KernelProtocol:
         exports: Vector[String]
     )
     case EvalFailed(id: CellId, message: String, diagnostics: Vector[Diagnostic], stdout: String)
+    /** table-shaped values fill `rows` (headers come from the original
+      * display); other collections fill `items`
+      */
+    case Sliced(rows: Vector[Vector[String]], items: Vector[DisplayValue], total: Int)
+    case SliceError(message: String)
     case Crashed(message: String)
 
   private inline def config = CodecMakerConfig.withAllowRecursiveTypes(true)

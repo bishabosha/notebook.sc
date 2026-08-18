@@ -142,6 +142,17 @@ final class WorkspaceService(
         Right(RunResponse(orderedStates, dag.edges))
   }
 
+  /** Slice an evaluated binding's live value. Deliberately NOT synchronized on
+    * this service — the kernel client has its own lock, and a slice must not
+    * queue behind unrelated workspace mutations.
+    */
+  def slice(req: SliceRequest): Either[String, SliceResponse] =
+    kernel.request(KernelRequest.FetchSlice(req.id, req.binding, req.offset, req.count)) match
+      case KernelResponse.Sliced(rows, items, total) => Right(SliceResponse(rows, items, total))
+      case KernelResponse.SliceError(message)        => Left(message)
+      case KernelResponse.Crashed(message)           => Left(message)
+      case other                                     => Left(s"unexpected kernel response: $other")
+
   def save(): SaveResponse = synchronized {
     workspace = workspace.withEdges(dag.edges)
     Files.writeString(filePath, WorkspaceFormat.render(workspace), StandardCharsets.UTF_8)

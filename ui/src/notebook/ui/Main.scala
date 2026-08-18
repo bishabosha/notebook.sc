@@ -24,7 +24,7 @@ object Main:
   /** Bumped on UI behavior fixes; check the browser console to confirm which
     * bundle is actually loaded.
     */
-  val BuildTag = "notebook-ui 2026-08-18 dep-loading"
+  val BuildTag = "notebook-ui 2026-08-18 footer-consistent"
 
   def main(args: Array[String]): Unit =
     dom.console.log(BuildTag)

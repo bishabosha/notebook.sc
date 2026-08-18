@@ -68,6 +68,10 @@ final case class PingResponse(kernelAlive: Boolean)
 final case class DepCompleteRequest(input: String)
 final case class DepCompleteResponse(from: Int, completions: Vector[String])
 
+/** On-demand slice of an evaluated binding's live value ("show all rows"). */
+final case class SliceRequest(id: CellId, binding: String, offset: Int, count: Int)
+final case class SliceResponse(rows: Vector[Vector[String]], items: Vector[DisplayValue], total: Int)
+
 object Protocol:
   private inline def config = CodecMakerConfig.withAllowRecursiveTypes(true)
 
@@ -89,6 +93,8 @@ object Protocol:
   given pingResponseCodec: JsonValueCodec[PingResponse] = JsonCodecMaker.make(config)
   given depCompleteRequestCodec: JsonValueCodec[DepCompleteRequest] = JsonCodecMaker.make(config)
   given depCompleteResponseCodec: JsonValueCodec[DepCompleteResponse] = JsonCodecMaker.make(config)
+  given sliceRequestCodec: JsonValueCodec[SliceRequest] = JsonCodecMaker.make(config)
+  given sliceResponseCodec: JsonValueCodec[SliceResponse] = JsonCodecMaker.make(config)
 
 /** Typed HTTP API shared by the server (interpreter) and any client. */
 object Api:
@@ -128,6 +134,8 @@ object Api:
   given Schema[PingResponse] = Schema.derived
   given Schema[DepCompleteRequest] = Schema.derived
   given Schema[DepCompleteResponse] = Schema.derived
+  given Schema[SliceRequest] = Schema.derived
+  given Schema[SliceResponse] = Schema.derived
 
   private val base = endpoint.errorOut(stringBody).in("api")
 
@@ -166,3 +174,6 @@ object Api:
 
   val completeDep: PublicEndpoint[DepCompleteRequest, String, DepCompleteResponse, Any] =
     base.post.in("complete-dep").in(jsonBody[DepCompleteRequest]).out(jsonBody[DepCompleteResponse])
+
+  val slice: PublicEndpoint[SliceRequest, String, SliceResponse, Any] =
+    base.post.in("slice").in(jsonBody[SliceRequest]).out(jsonBody[SliceResponse])

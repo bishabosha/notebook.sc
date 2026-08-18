@@ -18,8 +18,10 @@ enum DisplayValue:
     */
   case Struct(tpe: String, names: Vector[String], values: Vector[DisplayValue])
 
-  /** A homogeneous collection that is not table-shaped. */
-  case Sequence(tpe: String, items: Vector[DisplayValue], truncated: Boolean)
+  /** A homogeneous collection that is not table-shaped. `total` is the full
+    * collection size when known (-1 otherwise); `items` may be a prefix.
+    */
+  case Sequence(tpe: String, items: Vector[DisplayValue], truncated: Boolean, total: Int = -1)
 
   /** Tabular data: collections of records, dataframes. */
   case Table(columns: Vector[TableColumn], rows: Vector[Vector[String]], totalRows: Int)

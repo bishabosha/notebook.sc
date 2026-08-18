@@ -94,6 +94,7 @@ object ServerMain:
         Right(DepCompleteResponse(from, completions))
       ),
       Api.ping.serverLogic[Identity](_ => Right(PingResponse(kernel.isAlive))),
+      Api.slice.serverLogic[Identity](r => service.slice(r)),
       Api.save.serverLogic[Identity](_ =>
         try Right(service.save())
         catch case NonFatal(e) => Left(s"save failed: $e")

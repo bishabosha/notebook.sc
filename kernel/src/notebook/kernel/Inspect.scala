@@ -31,7 +31,8 @@ trait LowPriorityValueDisplay:
         DisplayValue.Sequence(
           Render.typeName(coll),
           items.take(ValueDisplay.MaxItems).map(d.display),
-          truncated
+          truncated,
+          total = coll.size
         )
 
 object ValueDisplay extends LowPriorityValueDisplay:

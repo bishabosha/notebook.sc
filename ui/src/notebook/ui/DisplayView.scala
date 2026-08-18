@@ -1,20 +1,27 @@
 package notebook.ui
 
+import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
+import scala.util.{Failure, Success}
+
 import com.raquo.laminar.api.L.*
 
-import notebook.core.DisplayValue
+import notebook.core.*
 
-/** Renders the display schema tree; the UI knows nothing about the original JVM values. */
+/** Renders the display schema tree; the UI knows nothing about the original
+  * JVM values. `slice` — present only on a binding's top-level display —
+  * identifies the live kernel value backing this node, enabling on-demand
+  * "show all" expansion of truncated tables and sequences.
+  */
 object DisplayView:
 
-  def apply(dv: DisplayValue): HtmlElement = dv match
+  def apply(dv: DisplayValue, slice: Option[(CellId, String)] = None): HtmlElement = dv match
     case DisplayValue.Atom(tpe, repr) =>
       if repr.contains('\n') then pre(repr)
       else div(code(repr), span(styleAttr := "opacity:.55;margin-left:.6em;font-size:.8em", tpe))
 
     case DisplayValue.Struct(tpe, names, values) =>
       div(
-        div(styleAttr := "opacity:.55;font-size:.8em", tpe),
+        div(cls := "meta", tpe),
         table(
           tbody(
             names.zip(values).map((n, v) => tr(td(b(n)), td(apply(v))))
@@ -22,20 +29,54 @@ object DisplayView:
         )
       )
 
-    case DisplayValue.Sequence(tpe, items, truncated) =>
+    case DisplayValue.Sequence(tpe, items, truncated, total) =>
+      val itemsVar = Var(items)
+      val note =
+        if truncated && total > items.length then s"$tpe — showing first ${items.length} of $total"
+        else if truncated then s"$tpe — showing first ${items.length}"
+        else s"$tpe (${items.length})"
+      val noteVar = Var(note)
       div(
-        div(styleAttr := "opacity:.55;font-size:.8em", s"$tpe (${items.length}${if truncated then "+" else ""})"),
-        ul(styleAttr := "margin:.2em 0;padding-left:1.2em", items.map(i => li(apply(i))))
+        table(
+          tbody(
+            children <-- itemsVar.signal.map(
+              _.zipWithIndex.map((item, i) => tr(td(cls := "idx", i.toString), td(apply(item))))
+            )
+          )
+        ),
+        // status line at the bottom, mirroring the table view
+        div(
+          cls := "meta",
+          styleAttr := "padding-bottom:.35rem",
+          span(child.text <-- noteVar.signal),
+          expandControl(slice, truncated, total) { resp =>
+            if resp.items.nonEmpty then
+              itemsVar.set(resp.items)
+              noteVar.set(s"$tpe — all ${resp.items.length}")
+          }
+        )
       )
 
     case DisplayValue.Table(columns, rows, totalRows) =>
+      val rowsVar = Var(rows)
+      val truncated = totalRows > rows.length
+      val noteVar = Var(if truncated then s"showing ${rows.length} of $totalRows rows" else "")
       div(
         table(
           thead(tr(columns.map(c => th(c.name, title := c.tpe)))),
-          tbody(rows.map(r => tr(r.map(td(_)))))
+          tbody(children <-- rowsVar.signal.map(_.map(r => tr(r.map(td(_))))))
         ),
-        if totalRows > rows.length then
-          div(styleAttr := "opacity:.55;font-size:.8em", s"showing ${rows.length} of $totalRows rows")
+        if truncated then
+          div(
+            cls := "meta",
+            styleAttr := "padding-bottom:.35rem",
+            span(child.text <-- noteVar.signal),
+            expandControl(slice, truncated, totalRows) { resp =>
+              if resp.rows.nonEmpty then
+                rowsVar.set(resp.rows)
+                noteVar.set(s"all ${resp.rows.length} rows")
+            }
+          )
         else emptyNode
       )
 
@@ -43,3 +84,29 @@ object DisplayView:
 
     case DisplayValue.Failure(message, stack) =>
       div(cls := "error", pre((message +: stack).mkString("\n")))
+
+  /** A "show all N" button fetching the full value from the live kernel. */
+  private def expandControl(
+      slice: Option[(CellId, String)],
+      truncated: Boolean,
+      total: Int
+  )(onLoaded: SliceResponse => Unit): Node =
+    slice match
+      case Some((cellId, binding)) if truncated && total > 0 =>
+        val busyVar = Var(false)
+        button(
+          child.text <-- busyVar.signal.map(b => if b then "loading…" else s"show all $total"),
+          disabled <-- busyVar.signal,
+          onClick --> { _ =>
+            busyVar.set(true)
+            ApiClient.slice(cellId, binding, 0, total).onComplete {
+              case Success(resp) =>
+                busyVar.set(false)
+                onLoaded(resp)
+              case Failure(e) =>
+                busyVar.set(false)
+                Main.notify(s"could not load full data: ${e.getMessage}")
+            }
+          }
+        )
+      case _ => emptyNode

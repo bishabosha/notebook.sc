@@ -48,14 +48,30 @@
     .cell-body { padding: .6rem; }
     .status-Ok { color: var(--ok); } .status-Error { color: var(--err); }
     .status-Stale, .status-Cached { color: var(--stale); } .status-Running { color: var(--accent); }
-    .output { margin-top: .5rem; padding: .5rem .6rem; background: var(--panel);
-              border-radius: 6px; overflow-x: auto; font-size: .85rem; }
-    .output pre { margin: 0; font-family: "SF Mono", ui-monospace, Menlo, monospace; }
-    .output summary { cursor: pointer; }
+    .output { margin-top: .5rem; padding: 0; background: var(--panel);
+              border-radius: 6px; overflow: auto; max-height: 22rem; font-size: .85rem;
+              width: fit-content; max-width: 100%; }
+    .output pre { margin: 0; padding: .5rem .6rem;
+                  font-family: "SF Mono", ui-monospace, Menlo, monospace; }
+    .output .meta { padding: .35rem .6rem 0; opacity: .55; font-size: .8em; }
+    .output summary { cursor: pointer; padding: .3rem .6rem; line-height: 1.3rem; height: 1.9rem;
+                      position: sticky; top: 0; z-index: 3; background: var(--panel);
+                      border-bottom: 1px solid var(--line); }
+    /* inside a binding panel the table header stacks below the sticky summary */
+    details.output thead th { top: 1.9rem; }
     .output summary code { color: var(--accent); }
-    .output table { border-collapse: collapse; }
-    .output th, .output td { border: 1px solid var(--line); padding: .2rem .6rem;
+    .output.error { padding: .5rem .6rem; }
+    .output table { border-collapse: separate; border-spacing: 0; margin-top: .3rem; width: 100%; }
+    .output th, .output td { border: none; border-bottom: 1px solid var(--line);
+                             padding: .25rem .6rem; text-align: left;
                              font-family: "SF Mono", ui-monospace, Menlo, monospace; font-size: .8rem; }
+    .output thead th { position: sticky; top: 0; z-index: 2; background: var(--bg);
+                       font-weight: 600; font-size: .72rem; letter-spacing: .04em;
+                       text-transform: uppercase; color: var(--muted);
+                       border-bottom: 2px solid var(--accent); }
+    .output td.idx { opacity: .5; text-align: right; vertical-align: top; }
+    .output .meta { display: flex; gap: .6rem; align-items: center; }
+    .output .meta button { font-size: .7rem; padding: 0 .45rem; line-height: 1.2rem; }
     .error { color: var(--err); white-space: pre-wrap; }
     .stdout { color: var(--muted); white-space: pre-wrap; }
     .bindings { color: var(--muted); font-size: .8rem; margin-top: .3rem; }

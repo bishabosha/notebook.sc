@@ -56,6 +56,41 @@ final class Evaluator(depsClasspath: Seq[Path]):
     try evalImpl(id, source)
     catch case NonFatal(e) => KernelResponse.Crashed(s"kernel internal error: $e")
 
+  /** Read a slice of an evaluated binding's live value; no re-execution — the
+    * wrapper object is already initialized, this just re-reads its field.
+    */
+  def fetchSlice(id: CellId, binding: String, offset: Int, count: Int): KernelResponse =
+    try
+      units.get(id) match
+        case None => KernelResponse.SliceError(s"cell $id has not been evaluated in this session")
+        case Some(unit) =>
+          val cls = Class.forName(unit.objectName + "$", true, chainLoader)
+          val module = cls.getField("MODULE$").get(null)
+          cls.getDeclaredMethods.find(m => m.getName == binding && m.getParameterCount == 0) match
+            case None => KernelResponse.SliceError(s"no binding '$binding' in cell $id")
+            case Some(accessor) =>
+              val bounded = count.max(0).min(10_000)
+              accessor.invoke(module) match
+                case it: Iterable[?] => sliceOf(it.iterator, it.size, offset, bounded)
+                case arr: Array[?]   => sliceOf(arr.iterator, arr.length, offset, bounded)
+                case other =>
+                  KernelResponse.SliceError(s"'$binding' (${Render.typeName(other)}) is not sliceable")
+    catch case NonFatal(e) => KernelResponse.SliceError(s"slice failed: $e")
+
+  private def sliceOf(it: Iterator[Any], total: Int, offset: Int, count: Int): KernelResponse =
+    val elems = it.slice(offset.max(0), offset.max(0) + count).toVector
+    val tableShaped = elems.headOption match
+      case Some(head: Product) if head.productArity > 0 && !head.isInstanceOf[Iterable[?]] =>
+        val cls = head.getClass
+        elems.forall(_.getClass == cls)
+      case _ => false
+    if tableShaped then
+      val rows = elems.collect { case p: Product =>
+        p.productIterator.map(v => Render.truncate(String.valueOf(v))).toVector
+      }
+      KernelResponse.Sliced(rows, Vector.empty, total)
+    else KernelResponse.Sliced(Vector.empty, elems.map(Render.item), total)
+
   private def evalImpl(id: CellId, source: String): KernelResponse =
     val started = System.nanoTime()
     val scan = DepScan.scan(source).getOrElse(DepScan.emptyScan)

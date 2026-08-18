@@ -16,6 +16,9 @@ object Render:
 
   def apply(value: Any): DisplayValue = render(value, 0)
 
+  /** Render as a nested item (no top-level table collapsing of the value itself). */
+  def item(value: Any): DisplayValue = render(value, 1)
+
   private def render(value: Any, depth: Int): DisplayValue = value match
     case null => Atom("Null", "null")
     case v: ntdataframe.DataFrame[?] =>
@@ -54,7 +57,7 @@ object Render:
     val shown = items.take(MaxItems)
     asTable(shown, size).getOrElse {
       if depth >= MaxDepth then Atom(tpe, truncate(shown.mkString(", ")))
-      else Sequence(tpe, shown.map(render(_, depth + 1)), truncated)
+      else Sequence(tpe, shown.map(render(_, depth + 1)), truncated, total = size)
     }
 
   /** A collection whose elements are same-shaped records becomes a table. */
@@ -90,6 +93,8 @@ object Render:
     else
       val n = v.getClass.getName
       n.stripSuffix("$").replace('$', '.') match
+        // Vector's runtime depth classes (Vector0..Vector6) are an implementation detail
+        case s if s.matches("""scala\.collection\.immutable\.Vector\d""") => "Vector"
         case s if s.startsWith("scala.collection.immutable.") => s.stripPrefix("scala.collection.immutable.")
         case s if s.startsWith("java.lang.") =>
           val short = s.stripPrefix("java.lang.")

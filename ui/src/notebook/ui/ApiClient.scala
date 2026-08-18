@@ -30,6 +30,8 @@ object ApiClient:
   def ping(): Future[PingResponse] = get[PingResponse]("/api/ping") // deliberately unqueued
   def completeDep(input: String): Future[DepCompleteResponse] =
     post[DepCompleteRequest, DepCompleteResponse]("/api/complete-dep", DepCompleteRequest(input))
+  def slice(id: CellId, binding: String, offset: Int, count: Int): Future[SliceResponse] =
+    post[SliceRequest, SliceResponse]("/api/slice", SliceRequest(id, binding, offset, count))
   def updateCell(id: CellId, source: String): Future[WorkspaceView] =
     enqueue(() => post[UpdateCellRequest, WorkspaceView]("/api/cell/update", UpdateCellRequest(id, source)))
   def addCell(after: Option[CellId], kind: CellKind): Future[WorkspaceView] =

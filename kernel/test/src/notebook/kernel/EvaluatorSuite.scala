@@ -141,7 +141,7 @@ class EvaluatorSuite extends munit.FunSuite:
         val byName = e.bindings.map(b => b.name -> b.display).toMap
         // Vector[Vector[(x: Int, y: Int)]] -> sequence of labelled tables
         byName("grid") match
-          case DisplayValue.Sequence(_, items, _) =>
+          case DisplayValue.Sequence(_, items, _, _) =>
             assertEquals(items.length, 2)
             items.foreach {
               case DisplayValue.Table(cols, rows, _) =>
@@ -160,3 +160,36 @@ class EvaluatorSuite extends munit.FunSuite:
               case other => fail(s"pt not a labelled struct: $other")
           case other => fail(s"mix not a struct: $other")
       case other => fail(s"unexpected: $other")
+
+  test("truncated sequences report the full size"):
+    evaluator.eval("longseq", "val many = (1 to 250).toVector") match
+      case e: Evaluated =>
+        e.bindings.head.display match
+          case DisplayValue.Sequence(_, items, truncated, total) =>
+            assertEquals(items.length, 100)
+            assert(truncated)
+            assertEquals(total, 250)
+          case other => fail(s"not a sequence: $other")
+      case other => fail(s"unexpected: $other")
+
+  test("fetchSlice reads full data from the live value without re-evaluation"):
+    evaluator.eval("sliceme", "val rows = Vector.tabulate(300)(i => (n = i, sq = i * i))\nval nums = (1 to 300).toList")
+    // table-shaped: raw rows, order matching the display's columns
+    evaluator.fetchSlice("sliceme", "rows", 0, 300) match
+      case Sliced(rows, items, total) =>
+        assertEquals(total, 300)
+        assertEquals(rows.length, 300)
+        assertEquals(rows(299), Vector("299", (299 * 299).toString))
+        assertEquals(items, Vector.empty)
+      case other => fail(s"unexpected: $other")
+    // non-table collection: rendered items
+    evaluator.fetchSlice("sliceme", "nums", 100, 50) match
+      case Sliced(rows, items, total) =>
+        assertEquals(total, 300)
+        assertEquals(items.length, 50)
+        assertEquals(items.head, DisplayValue.Atom("Int", "101"))
+      case other => fail(s"unexpected: $other")
+    // unknown binding is a clean error
+    evaluator.fetchSlice("sliceme", "nope", 0, 10) match
+      case SliceError(msg) => assert(msg.contains("nope"), msg)
+      case other           => fail(s"unexpected: $other")

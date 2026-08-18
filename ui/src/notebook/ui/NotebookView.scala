@@ -127,18 +127,20 @@ object NotebookView:
     div(
       if state.stdout.nonEmpty then div(cls := "output stdout", pre(state.stdout)) else emptyNode,
       state.error.map(e => div(cls := "output error", e)).getOrElse(emptyNode),
-      state.display.map(dv => div(cls := "output", DisplayView(dv))).getOrElse(emptyNode),
-      state.bindings.map(bindingEl),
+      state.display
+        .map(dv => div(cls := "output", DisplayView(dv, slice = Some((state.id, "__result")))))
+        .getOrElse(emptyNode),
+      state.bindings.map(b => bindingEl(state.id, b)),
       if state.defines.nonEmpty then
         div(cls := "bindings", state.defines.mkString("also defines  ", ", ", ""))
       else emptyNode
     )
 
   /** Every tracked binding gets its own expandable value visualiser. */
-  private def bindingEl(b: BindingInfo): HtmlElement =
+  private def bindingEl(cellId: CellId, b: BindingInfo): HtmlElement =
     detailsTag(
       cls := "output",
       htmlAttr("open", com.raquo.laminar.codecs.BooleanAsAttrPresenceCodec) := true,
       summaryTag(code(s"${b.name}: ${b.tpe}")),
-      DisplayView(b.display)
+      DisplayView(b.display, slice = Some((cellId, b.name)))
     )
