@@ -199,3 +199,33 @@ class EvaluatorSuite extends munit.FunSuite:
       case e: Evaluated =>
         assertEquals(e.bindings.map(_.name), Vector("zebra", "apple", "mango"))
       case other => fail(s"unexpected: $other")
+
+  test("Array and IArray of named tuples keep their labels"):
+    evaluator.eval(
+      "arrays",
+      """val arr = Array((x = 1, y = 2), (x = 3, y = 4))
+        |val iarr = IArray((x = 5, y = 6))
+        |val emptyIarr = IArray.empty[(x: Int, y: Int)]
+        |val nestedArr = Array(Vector((x = 7, y = 8)))
+        |""".stripMargin
+    ) match
+      case e: Evaluated =>
+        val byName = e.bindings.map(b => b.name -> b.display).toMap
+        for name <- Vector("arr", "iarr", "emptyIarr") do
+          byName(name) match
+            case DisplayValue.Table(cols, _, _) =>
+              assertEquals(cols.map(_.name), Vector("x", "y"), name)
+            case other => fail(s"$name not a labelled table: $other")
+        byName("arr") match
+          case DisplayValue.Table(_, rows, total) =>
+            assertEquals(rows, Vector(Vector("1", "2"), Vector("3", "4")))
+            assertEquals(total, 2)
+          case other => fail(s"unexpected: $other")
+        // recursion through Array works too
+        byName("nestedArr") match
+          case DisplayValue.Sequence("Array", items, _, 1) =>
+            items.head match
+              case DisplayValue.Table(cols, _, _) => assertEquals(cols.map(_.name), Vector("x", "y"))
+              case other                          => fail(s"inner not labelled: $other")
+          case other => fail(s"nestedArr not a derived sequence: $other")
+      case other => fail(s"unexpected: $other")

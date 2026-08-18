@@ -26,14 +26,17 @@ trait LowPriorityValueDisplay:
   inline given nested[A, C[X] <: Iterable[X]](using d: ValueDisplay[A]): ValueDisplay[C[A]] =
     new ValueDisplay[C[A]]:
       def display(coll: C[A]): DisplayValue =
-        val items = coll.iterator.take(ValueDisplay.MaxItems + 1).toVector
-        val truncated = items.length > ValueDisplay.MaxItems
-        DisplayValue.Sequence(
-          Render.typeName(coll),
-          items.take(ValueDisplay.MaxItems).map(d.display),
-          truncated,
-          total = coll.size
-        )
+        ValueDisplay.derivedSequence(Render.typeName(coll), coll.iterator, coll.size, d)
+
+  inline given nestedArray[A](using d: ValueDisplay[A]): ValueDisplay[Array[A]] =
+    new ValueDisplay[Array[A]]:
+      def display(arr: Array[A]): DisplayValue =
+        ValueDisplay.derivedSequence("Array", arr.iterator, arr.length, d)
+
+  inline given nestedIArray[A](using d: ValueDisplay[A]): ValueDisplay[IArray[A]] =
+    new ValueDisplay[IArray[A]]:
+      def display(arr: IArray[A]): DisplayValue =
+        ValueDisplay.derivedSequence("IArray", arr.iterator, arr.length, d)
 
 object ValueDisplay extends LowPriorityValueDisplay:
 
@@ -61,6 +64,37 @@ object ValueDisplay extends LowPriorityValueDisplay:
           labels.indices.map(i => labels(i) -> renderers(i)(values(i))).toVector
         )
 
+  /** Table for any labelled-record collection: `labels` are compile-time
+    * named-tuple names; rows come from the runtime tuples (schema available
+    * even for empty collections).
+    */
+  private[kernel] def namedTupleTable(
+      labels: Vector[String],
+      it: Iterator[Any],
+      total: Int
+  ): DisplayValue =
+    val sample = it.take(MaxRows).map(_.asInstanceOf[Product].productIterator.toVector).toVector
+    val columns = labels.zipWithIndex.map { (l, i) =>
+      TableColumn(l, sample.headOption.map(row => Render.typeName(row(i))).getOrElse(""))
+    }
+    val rows = sample.map(_.map(v => Render.truncate(String.valueOf(v))))
+    DisplayValue.Table(columns, rows, total)
+
+  private[kernel] def derivedSequence(
+      tpe: String,
+      it: Iterator[Any],
+      total: Int,
+      d: ValueDisplay[?]
+  ): DisplayValue =
+    val items = it.take(MaxItems + 1).toVector
+    val truncated = items.length > MaxItems
+    DisplayValue.Sequence(
+      tpe,
+      items.take(MaxItems).map(v => d.asInstanceOf[ValueDisplay[Any]].display(v)),
+      truncated,
+      total = total
+    )
+
   /** A collection of named tuples is a table with labelled columns — even when
     * empty, since the schema comes from the type. Takes precedence over
     * [[LowPriorityValueDisplay.nested]] for this shape.
@@ -70,12 +104,20 @@ object ValueDisplay extends LowPriorityValueDisplay:
     val labels = constValueTuple[N].toList.map(_.toString).toVector
     new ValueDisplay[C[NamedTuple[N, V]]]:
       def display(coll: C[NamedTuple[N, V]]): DisplayValue =
-        val sample = coll.iterator.take(MaxRows).map(_.toTuple.productIterator.toVector).toVector
-        val columns = labels.zipWithIndex.map { (l, i) =>
-          TableColumn(l, sample.headOption.map(row => Render.typeName(row(i))).getOrElse(""))
-        }
-        val rows = sample.map(_.map(v => Render.truncate(String.valueOf(v))))
-        DisplayValue.Table(columns, rows, coll.size)
+        namedTupleTable(labels, coll.iterator, coll.size)
+
+  /** Arrays are not Iterable, so they get their own labelled-table instances. */
+  inline given namedTupleArray[N <: Tuple, V <: Tuple]: ValueDisplay[Array[NamedTuple[N, V]]] =
+    val labels = constValueTuple[N].toList.map(_.toString).toVector
+    new ValueDisplay[Array[NamedTuple[N, V]]]:
+      def display(arr: Array[NamedTuple[N, V]]): DisplayValue =
+        namedTupleTable(labels, arr.iterator, arr.length)
+
+  inline given namedTupleIArray[N <: Tuple, V <: Tuple]: ValueDisplay[IArray[NamedTuple[N, V]]] =
+    val labels = constValueTuple[N].toList.map(_.toString).toVector
+    new ValueDisplay[IArray[NamedTuple[N, V]]]:
+      def display(arr: IArray[NamedTuple[N, V]]): DisplayValue =
+        namedTupleTable(labels, arr.iterator, arr.length)
 
 object Inspect:
   /** Resolved at cell compile time: a derived [[ValueDisplay]] if one exists
