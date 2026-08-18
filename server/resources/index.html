@@ -18,7 +18,9 @@
     * { box-sizing: border-box; }
     body { margin: 0; background: var(--bg); color: var(--fg);
            font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-    #app { max-width: 60rem; margin: 0 auto; padding: 1rem; }
+    #app { max-width: 96rem; margin: 0 auto; padding: 1rem; height: 100vh; }
+    #app > div { height: 100%; }
+    .workspace { height: 100%; display: flex; flex-direction: column; min-height: 0; }
     textarea { width: 100%; font: 13px/1.5 "SF Mono", ui-monospace, Menlo, monospace;
                background: var(--panel); color: var(--fg); border: 1px solid var(--line);
                border-radius: 6px; padding: .6rem; resize: vertical; }
@@ -53,25 +55,47 @@
               width: fit-content; max-width: 100%; }
     .output pre { margin: 0; padding: .5rem .6rem;
                   font-family: "SF Mono", ui-monospace, Menlo, monospace; }
-    .output .meta { padding: .35rem .6rem 0; opacity: .55; font-size: .8em; }
-    .output summary { cursor: pointer; padding: .3rem .6rem; line-height: 1.3rem; height: 1.9rem;
-                      position: sticky; top: 0; z-index: 3; background: var(--panel);
-                      border-bottom: 1px solid var(--line); }
-    /* inside a binding panel the table header stacks below the sticky summary */
-    details.output thead th { top: 1.9rem; }
-    .output summary code { color: var(--accent); }
+    .output .meta { padding: .35rem .6rem 0; color: var(--muted); font-size: .8em; }
+    .layout { display: flex; gap: 1rem; flex: 1 1 0; min-height: 0; }
+    .main { flex: 1 1 0; min-width: 0; overflow-y: auto; height: 100%; padding-right: .25rem; }
+    .sidebar { flex: none; width: 27rem; height: 100%; overflow: auto;
+               border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+    .sidebar-hint { padding: 1rem; color: var(--muted); font-size: .85rem; }
+    .sidebar-head { display: flex; gap: .5rem; align-items: baseline; padding: .45rem .7rem;
+                    position: sticky; top: 0; z-index: 4; background: var(--panel);
+                    border-bottom: 1px solid var(--line); white-space: nowrap;
+                    overflow: hidden; text-overflow: ellipsis; }
+    .sidebar-head .cellref { color: var(--muted); font-size: .75rem; }
+    .sidebar-head code { color: var(--accent); }
+    .sidebar-head .tpe { opacity: .55; font-size: .78rem;
+                         font-family: "SF Mono", ui-monospace, Menlo, monospace; }
+    .sidebar thead th { top: 2.35rem; }
+    .sidebar .output, .sidebar-body > div { max-height: none; }
+    .sidebar-body.output { margin: 0; width: auto; max-width: none; border-radius: 0; overflow: visible; }
+    .cell-vars { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .5rem; }
+    .var-chip { border: 1px solid var(--line); border-radius: 999px; padding: .05rem .6rem;
+                cursor: pointer; font-size: .78rem; background: var(--panel); }
+    .var-chip:hover { border-color: var(--accent); }
+    .var-chip.selected { border-color: var(--accent); background: var(--bg); }
+    .var-chip code { color: var(--accent); }
+    .var-chip .tpe { opacity: .55; margin-left: .35rem;
+                     font-family: "SF Mono", ui-monospace, Menlo, monospace; font-size: .72rem; }
     .output.error { padding: .5rem .6rem; }
     .output table { border-collapse: separate; border-spacing: 0; margin-top: .3rem; width: 100%; }
     .output th, .output td { border: none; border-bottom: 1px solid var(--line);
                              padding: .25rem .6rem; text-align: left;
                              font-family: "SF Mono", ui-monospace, Menlo, monospace; font-size: .8rem; }
     .output thead th { position: sticky; top: 0; z-index: 2; background: var(--bg);
-                       font-weight: 600; font-size: .72rem; letter-spacing: .04em;
-                       text-transform: uppercase; color: var(--muted);
-                       border-bottom: 2px solid var(--accent); }
+                       font-weight: 600; font-size: .76rem; letter-spacing: .02em;
+                       color: var(--muted); border-bottom: 2px solid var(--accent); }
     .output td.idx { opacity: .5; text-align: right; vertical-align: top; }
+    .output > .atom, .inspector-view > .atom { padding: .4rem .6rem; }
     .output .meta { display: flex; gap: .6rem; align-items: center; }
     .output .meta button { font-size: .7rem; padding: 0 .45rem; line-height: 1.2rem; }
+    /* table/sequence footers pin to the bottom of the scrollport, so the
+       "show all" control is reachable without scrolling through the rows */
+    .output table + .meta, .sidebar-body table + .meta { position: sticky; bottom: 0; z-index: 2;
+      background: var(--panel); padding-bottom: .35rem; }
     .error { color: var(--err); white-space: pre-wrap; }
     .stdout { color: var(--muted); white-space: pre-wrap; }
     .bindings { color: var(--muted); font-size: .8rem; margin-top: .3rem; }

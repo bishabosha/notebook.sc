@@ -58,7 +58,7 @@ object NotebookView:
       // so evaluation can never race ahead of (or miss) pending edits
       val sources = dirtySources()
       Main.beginRun(cell.id, sources)
-      Main.applyRun(ApiClient.run(cell.id, sources), sources)
+      Main.applyRun(ApiClient.run(cell.id, sources), sources, focus = Some(cell.id))
 
     def pushSource(source: String): Unit =
       // silent persistence: fold locally, ignore the response — a truthful
@@ -124,23 +124,27 @@ object NotebookView:
     )
 
   private def outputEl(state: CellState): HtmlElement =
+    val entries: Vector[(String, String, String)] = // key, name, tpe
+      state.display.map(_ => ("__result", "(result)", "")).toVector ++
+        state.bindings.map(b => (b.name, b.name, b.tpe))
     div(
       if state.stdout.nonEmpty then div(cls := "output stdout", pre(state.stdout)) else emptyNode,
       state.error.map(e => div(cls := "output error", e)).getOrElse(emptyNode),
-      state.display
-        .map(dv => div(cls := "output", DisplayView(dv, slice = Some((state.id, "__result")))))
-        .getOrElse(emptyNode),
-      state.bindings.map(b => bindingEl(state.id, b)),
+      if entries.nonEmpty then
+        div(
+          cls := "cell-vars",
+          entries.map { (key, name, tpe) =>
+            div(
+              cls := "var-chip",
+              cls("selected") <-- Main.inspectVar.signal.map(_.contains((state.id, key))),
+              onClick --> (_ => Main.inspectVar.set(Some((state.id, key)))),
+              code(name),
+              if tpe.nonEmpty then span(cls := "tpe", tpe) else emptyNode
+            )
+          }
+        )
+      else emptyNode,
       if state.defines.nonEmpty then
         div(cls := "bindings", state.defines.mkString("also defines  ", ", ", ""))
       else emptyNode
-    )
-
-  /** Every tracked binding gets its own expandable value visualiser. */
-  private def bindingEl(cellId: CellId, b: BindingInfo): HtmlElement =
-    detailsTag(
-      cls := "output",
-      htmlAttr("open", com.raquo.laminar.codecs.BooleanAsAttrPresenceCodec) := true,
-      summaryTag(code(s"${b.name}: ${b.tpe}")),
-      DisplayView(b.display, slice = Some((cellId, b.name)))
     )

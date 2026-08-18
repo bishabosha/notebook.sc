@@ -18,13 +18,15 @@ object Main:
   val viewVar: Var[Option[WorkspaceView]] = Var(None)
   val layoutVar: Var[LayoutMode] = Var(LayoutMode.Notebook)
   val statusVar: Var[String] = Var("")
+  /** globally selected variable shown in the sidebar inspector: (cell, binding key) */
+  val inspectVar: Var[Option[(CellId, String)]] = Var(None)
   /** heartbeat: "ok" | "kernel-dead" | "down" | "unknown" */
   val healthVar: Var[String] = Var("unknown")
 
   /** Bumped on UI behavior fixes; check the browser console to confirm which
     * bundle is actually loaded.
     */
-  val BuildTag = "notebook-ui 2026-08-18 footer-consistent"
+  val BuildTag = "notebook-ui 2026-08-18 app-layout"
 
   def main(args: Array[String]): Unit =
     dom.console.log(BuildTag)
@@ -101,7 +103,11 @@ object Main:
     * the request, folded into the local workspace so rebuilt editors show the
     * text the run actually used.
     */
-  def applyRun(f: Future[RunResponse], sent: Vector[CellSource] = Vector.empty): Unit =
+  def applyRun(
+      f: Future[RunResponse],
+      sent: Vector[CellSource] = Vector.empty,
+      focus: Option[CellId] = None
+  ): Unit =
     f.onComplete {
       case Success(r) =>
         // text typed while the run was in flight must survive the rebuild:
@@ -112,6 +118,13 @@ object Main:
           val ws = liveNow.foldLeft(ws0)((w, kv) => w.updateCell(kv._1, kv._2))
           v.copy(workspace = ws.withEdges(r.edges), states = r.states)
         })
+        // focus the run cell's first value in the sidebar inspector
+        for
+          cid <- focus
+          state <- r.states.find(_.id == cid)
+          key <- (if state.display.isDefined then Some("__result") else None)
+            .orElse(state.bindings.headOption.map(_.name))
+        do inspectVar.set(Some((cid, key)))
       case Failure(e) => notify(s"run failed: ${e.getMessage}")
     }
 
@@ -138,6 +151,7 @@ object Main:
   private def workspaceEl(view: WorkspaceView): HtmlElement =
     val states = view.states.map(s => s.id -> s).toMap
     div(
+      cls := "workspace",
       div(
         cls := "toolbar",
         h1(view.workspace.name),
@@ -177,8 +191,49 @@ object Main:
           }
         )
       ),
-      child <-- layoutVar.signal.map {
-        case LayoutMode.Notebook => NotebookView(view, states)
-        case LayoutMode.Graph    => GraphView(view, states)
-      }
+      div(
+        cls := "layout",
+        div(
+          cls := "main",
+          child <-- layoutVar.signal.map {
+            case LayoutMode.Notebook => NotebookView(view, states)
+            case LayoutMode.Graph    => GraphView(view, states)
+          }
+        ),
+        div(
+          cls := "sidebar",
+          child <-- inspectVar.signal.map(sel => sidebarContent(view, states, sel))
+        )
+      )
     )
+
+  /** Sidebar inspector: renders the globally selected variable from current
+    * state (so it refreshes automatically when cells re-run).
+    */
+  private def sidebarContent(
+      view: WorkspaceView,
+      states: Map[CellId, CellState],
+      sel: Option[(CellId, String)]
+  ): HtmlElement =
+    val hint = div(cls := "sidebar-hint", "run a cell or click a variable to inspect it")
+    sel match
+      case None => hint
+      case Some((cid, key)) =>
+        states.get(cid) match
+          case None => hint
+          case Some(state) =>
+            val entry: Option[(String, String, DisplayValue)] =
+              if key == "__result" then state.display.map(dv => ("(result)", "", dv))
+              else state.bindings.find(_.name == key).map(b => (b.name, b.tpe, b.display))
+            entry match
+              case None => div(cls := "sidebar-hint", s"$key is not available — re-run $cid")
+              case Some((name, tpe, dv)) =>
+                div(
+                  div(
+                    cls := "sidebar-head",
+                    span(cls := "cellref", cid),
+                    code(name),
+                    if tpe.nonEmpty then span(cls := "tpe", tpe) else emptyNode
+                  ),
+                  div(cls := "sidebar-body output", DisplayView(dv, slice = Some((cid, key))))
+                )

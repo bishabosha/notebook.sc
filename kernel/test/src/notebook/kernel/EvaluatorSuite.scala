@@ -193,3 +193,9 @@ class EvaluatorSuite extends munit.FunSuite:
     evaluator.fetchSlice("sliceme", "nope", 0, 10) match
       case SliceError(msg) => assert(msg.contains("nope"), msg)
       case other           => fail(s"unexpected: $other")
+
+  test("bindings come back in definition order"):
+    evaluator.eval("order", "val zebra = 1\nval apple = 2\nval mango = 3") match
+      case e: Evaluated =>
+        assertEquals(e.bindings.map(_.name), Vector("zebra", "apple", "mango"))
+      case other => fail(s"unexpected: $other")

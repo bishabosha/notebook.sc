@@ -207,7 +207,15 @@ final class Evaluator(depsClasspath: Seq[Path]):
           BindingInfo(m.getName, tpe, display)
 
         val (resultAccessor, namedAccessors) = accessors.partition(_.getName == "__result")
-        val bindings = namedAccessors.map(bindingOf)
+        // definition order: TASTy traversal is source order; fall back to the
+        // parser's val order when TASTy inspection failed
+        val rank =
+          val names =
+            if members.exports.nonEmpty then members.exports.map(_.name) else scan.valNames
+          names.zipWithIndex.toMap
+        val bindings = namedAccessors
+          .map(bindingOf)
+          .sortBy(b => rank.getOrElse(b.name, Int.MaxValue))
         val display = resultAccessor.headOption.map(m =>
           capturedDisplays.getOrElse("__result", Render(m.invoke(module)))
         )

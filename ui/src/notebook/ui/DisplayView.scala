@@ -17,7 +17,12 @@ object DisplayView:
   def apply(dv: DisplayValue, slice: Option[(CellId, String)] = None): HtmlElement = dv match
     case DisplayValue.Atom(tpe, repr) =>
       if repr.contains('\n') then pre(repr)
-      else div(code(repr), span(styleAttr := "opacity:.55;margin-left:.6em;font-size:.8em", tpe))
+      else
+        div(
+          cls := "atom",
+          code(repr),
+          span(styleAttr := "opacity:.55;margin-left:.6em;font-size:.8em", tpe)
+        )
 
     case DisplayValue.Struct(tpe, names, values) =>
       div(
@@ -40,7 +45,7 @@ object DisplayView:
         table(
           tbody(
             children <-- itemsVar.signal.map(
-              _.zipWithIndex.map((item, i) => tr(td(cls := "idx", i.toString), td(apply(item))))
+              _.zipWithIndex.map((item, i) => tr(td(cls := "idx", i.toString), td(seqItem(item))))
             )
           )
         ),
@@ -85,6 +90,11 @@ object DisplayView:
     case DisplayValue.Failure(message, stack) =>
       div(cls := "error", pre((message +: stack).mkString("\n")))
 
+  /** Sequence rows render atoms bare — the caption already names the type. */
+  private def seqItem(dv: DisplayValue): HtmlElement = dv match
+    case DisplayValue.Atom(_, repr) if !repr.contains('\n') => code(repr)
+    case other                                              => apply(other)
+
   /** A "show all N" button fetching the full value from the live kernel. */
   private def expandControl(
       slice: Option[(CellId, String)],
@@ -94,7 +104,9 @@ object DisplayView:
     slice match
       case Some((cellId, binding)) if truncated && total > 0 =>
         val busyVar = Var(false)
+        val doneVar = Var(false)
         button(
+          display <-- doneVar.signal.map(d => if d then "none" else ""),
           child.text <-- busyVar.signal.map(b => if b then "loading…" else s"show all $total"),
           disabled <-- busyVar.signal,
           onClick --> { _ =>
@@ -102,6 +114,7 @@ object DisplayView:
             ApiClient.slice(cellId, binding, 0, total).onComplete {
               case Success(resp) =>
                 busyVar.set(false)
+                doneVar.set(true)
                 onLoaded(resp)
               case Failure(e) =>
                 busyVar.set(false)
