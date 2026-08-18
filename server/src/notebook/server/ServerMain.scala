@@ -5,13 +5,18 @@ import java.nio.file.{Files, Path, Paths}
 
 import scala.util.control.NonFatal
 
+import com.github.plokhotnyuk.jsoniter_scala.core.readFromString
+
+import ox.flow.Flow
+import sttp.capabilities.WebSockets
 import sttp.shared.Identity
 import sttp.tapir.*
 import sttp.tapir.files.*
 import sttp.tapir.server.ServerEndpoint
-import sttp.tapir.server.netty.sync.NettySyncServer
+import sttp.tapir.server.netty.sync.{NettySyncServer, OxStreams}
 
 import notebook.core.*
+import notebook.core.Protocol.wsCommandCodec
 
 /** Local entrypoint: `./mill server.run [--port 8080] [--file workspace.scala]`
   * hosts the web UI and the typed API around one workspace file.
@@ -43,6 +48,7 @@ object ServerMain:
         throw RuntimeException(s"$what timed out after ${seconds}s (repository unreachable?)")
 
   def main(args: Array[String]): Unit =
+    val serverStartMs = System.currentTimeMillis
     val opts = parseArgs(args)
     val port = opts.getOrElse("port", "8080").toInt
     val filePath = Paths.get(opts.getOrElse("file", "workspace.scala")).toAbsolutePath
@@ -227,7 +233,9 @@ object ServerMain:
           case NonFatal(e) =>
             System.err.println(s"[server] toolchain resolution failed (keeping previous): $e")
 
-    val service = WorkspaceService(filePath, kernel, pc, workspace, onToolchainChanged)
+    val hub = EventHub()
+    kernel.onStdout = (id, chunk) => hub.publish(WsEvent.CellStdout(id, chunk))
+    val service = WorkspaceService(filePath, kernel, pc, workspace, onToolchainChanged, hub.publish)
     // cross-cell context for completions/hover/diagnostics comes from sources
     // + the persisted DAG, so it works before anything has been evaluated
     pc.contextProvider = service.upstreamSources
@@ -255,13 +263,50 @@ object ServerMain:
         val (from, completions) = DepResolver.completeDep(r.input, ScalaVersion)
         Right(DepCompleteResponse(from, completions))
       ),
-      Api.ping.serverLogic[Identity](_ => Right(PingResponse(kernel.isAlive))),
+      Api.ping.serverLogic[Identity](_ => Right(PingResponse(kernel.isAlive, serverStartMs))),
       Api.slice.serverLogic[Identity](r => service.slice(r)),
+      Api.cancel.serverLogic[Identity](r => Right(CancelResponse(service.cancel(r.id)))),
+      Api.restartKernel.serverLogic[Identity](_ =>
+        try Right(service.restartKernel())
+        catch case NonFatal(e) => Left(s"restart failed: $e")
+      ),
       Api.save.serverLogic[Identity](_ =>
         try Right(service.save())
         catch case NonFatal(e) => Left(s"save failed: $e")
       )
     )
+
+    // server-push channel: every event the hub publishes streams to each
+    // connected client. Incoming frames are urgent commands (cancel, kernel
+    // restart) — they ride the socket because a browser may queue such a POST
+    // behind the very run it interrupts on a shared HTTP connection. A client
+    // disconnect completes the incoming flow, which tears down the outgoing
+    // side (propagateDoneLeft) and unsubscribes.
+    val events: ServerEndpoint[OxStreams & WebSockets, Identity] =
+      endpoint.get
+        .in("api" / "events")
+        .out(
+          webSocketBody[String, CodecFormat.TextPlain, String, CodecFormat.TextPlain](OxStreams)
+        )
+        .serverLogicSuccess[Identity] { _ => (in: Flow[String]) =>
+          val commands = in
+            .map { text =>
+              try
+                readFromString[WsCommand](text) match
+                  case WsCommand.CancelCell(id) => service.cancel(id)
+                  case WsCommand.RestartKernel  => service.restartKernel()
+              catch case NonFatal(_) => () // unknown command: ignore
+              ()
+            }
+            .drain()
+          val out = Flow.usingEmit[String] { emit =>
+            val q = hub.subscribe()
+            try
+              while true do emit(q.take())
+            finally hub.unsubscribe(q)
+          }
+          commands.merge(out, propagateDoneLeft = true)
+        }
 
     val indexHtml = readResource("/index.html")
     val index = endpoint.get
@@ -281,7 +326,7 @@ object ServerMain:
       sttp.tapir.server.netty.NettyConfig.default.requestTimeout(15.minutes)
     NettySyncServer(nettyConfig)
       .port(port)
-      .addEndpoints(api ++ static :+ index)
+      .addEndpoints((api ++ static :+ index :+ events): List[ServerEndpoint[OxStreams & WebSockets, Identity]])
       .startAndWait()
 
   private def loadWorkspace(filePath: Path): Workspace =

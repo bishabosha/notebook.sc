@@ -1,0 +1,35 @@
+package notebook.core
+
+import com.github.plokhotnyuk.jsoniter_scala.core.{readFromString, writeToString}
+
+import notebook.core.Protocol.wsEventCodec
+
+class WsEventSuite extends munit.FunSuite:
+
+  private def roundtrip(e: WsEvent): Unit =
+    assertEquals(readFromString[WsEvent](writeToString(e)), e)
+
+  test("every event kind roundtrips through JSON") {
+    roundtrip(WsEvent.CellStarted("c1"))
+    roundtrip(WsEvent.CellStdout("c1", "line 1\nline 2\n"))
+    roundtrip(WsEvent.KernelRestarted)
+  }
+
+  test("CellUpdated roundtrips with a full state (display, type tree)") {
+    val tree = TypeTree.fromNode(
+      TypeNode.Applied(TypeNode.Ref("Vector"), Vector(TypeNode.Ref("Int")))
+    )
+    val state = CellState(
+      id = "c2",
+      status = CellStatus.Ok,
+      hash = "abc",
+      display = Some(DisplayValue.Sequence("Vector[Int]", Vector(DisplayValue.Atom("Int", "1")), false, 1)),
+      bindings = Vector(BindingInfo("xs", TypeInfo("Vector[Int]", "Vector[Int]", tree), DisplayValue.Atom("Int", "1"))),
+      stdout = "hi\n",
+      error = None,
+      durationMs = 12L,
+      defines = Vector("Foo"),
+      resultType = Some(TypeInfo("Int", "Int"))
+    )
+    roundtrip(WsEvent.CellUpdated(state))
+  }

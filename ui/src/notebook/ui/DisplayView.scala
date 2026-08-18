@@ -106,6 +106,7 @@ object DisplayView:
         val busyVar = Var(false)
         val doneVar = Var(false)
         button(
+          Main.keepFocus,
           display <-- doneVar.signal.map(d => if d then "none" else ""),
           child.text <-- busyVar.signal.map(b => if b then "loading…" else s"show all $total"),
           disabled <-- busyVar.signal,

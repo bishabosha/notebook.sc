@@ -32,6 +32,12 @@ object ApiClient:
     post[DepCompleteRequest, DepCompleteResponse]("/api/complete-dep", DepCompleteRequest(input))
   def slice(id: CellId, binding: String, offset: Int, count: Int): Future[SliceResponse] =
     post[SliceRequest, SliceResponse]("/api/slice", SliceRequest(id, binding, offset, count))
+  /** Unqueued: a cancel must overtake the in-flight run it is cancelling. */
+  def cancel(id: CellId): Future[CancelResponse] =
+    post[CancelRequest, CancelResponse]("/api/cancel", CancelRequest(id))
+  /** Unqueued: force-restart must work while a run is stuck. */
+  def restartKernel(): Future[WorkspaceView] =
+    postEmpty[WorkspaceView]("/api/kernel/restart")
   def updateCell(id: CellId, source: String): Future[WorkspaceView] =
     enqueue(() => post[UpdateCellRequest, WorkspaceView]("/api/cell/update", UpdateCellRequest(id, source)))
   def addCell(after: Option[CellId], kind: CellKind): Future[WorkspaceView] =

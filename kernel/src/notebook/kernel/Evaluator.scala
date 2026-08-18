@@ -84,8 +84,12 @@ final class Evaluator(
     units -= id
     globalBindings = globalBindings.filterNot((_, owner) => owner == id)
 
-  def eval(id: CellId, source: String): KernelResponse =
-    try evalImpl(id, source)
+  /** `onStdout` receives pieces of the cell's stdout as they are printed —
+    * used to stream output while the evaluation is still running. The full
+    * aggregated stdout is still returned in the response.
+    */
+  def eval(id: CellId, source: String, onStdout: String => Unit = _ => ()): KernelResponse =
+    try evalImpl(id, source, onStdout)
     catch case NonFatal(e) => KernelResponse.Crashed(s"kernel internal error: $e")
 
   /** Read a slice of an evaluated binding's live value; no re-execution — the
@@ -126,7 +130,7 @@ final class Evaluator(
         case Some(grid) => KernelResponse.Sliced(grid.rows, Vector.empty, total)
         case None       => KernelResponse.Sliced(Vector.empty, elems.map(Render.item), total)
 
-  private def evalImpl(id: CellId, source: String): KernelResponse =
+  private def evalImpl(id: CellId, source: String, onStdout: String => Unit): KernelResponse =
     val started = System.nanoTime()
     val scan = DepScan.scan(source).getOrElse(DepScan.emptyScan)
 
@@ -210,7 +214,7 @@ final class Evaluator(
       return KernelResponse.EvalFailed(id, "compilation failed", compileErrors, "")
 
     val loader = URLClassLoader(Array(outDir.toUri.toURL), chainLoader)
-    val (initResult, stdout) = captureOutput {
+    val (initResult, stdout) = captureOutput(onStdout) {
       try
         val cls = Class.forName(objectName + "$", true, loader)
         val module = cls.getField("MODULE$").get(null)
@@ -310,15 +314,43 @@ final class Evaluator(
           exports, resultType
         )
 
-  private def captureOutput[A](body: => A): (A, String) =
+  private def captureOutput[A](onChunk: String => Unit)(body: => A): (A, String) =
     val buf = ByteArrayOutputStream()
-    val capture = PrintStream(buf, true, "UTF-8")
+    // forward complete lines (and oversized partials) as they are written, so
+    // output streams while the cell is still running; `buf` keeps everything
+    // for the response
+    val forwarding = new java.io.OutputStream:
+      private val pending = ByteArrayOutputStream()
+      private def emit(): Unit =
+        if pending.size > 0 then
+          val chunk = pending.toString(StandardCharsets.UTF_8)
+          pending.reset()
+          try onChunk(chunk)
+          catch case NonFatal(_) => ()
+      override def write(b: Int): Unit = synchronized {
+        buf.write(b)
+        pending.write(b)
+        if b == '\n' || b == '\r' || pending.size >= 8192 then emit()
+      }
+      override def write(bs: Array[Byte], off: Int, len: Int): Unit = synchronized {
+        buf.write(bs, off, len)
+        pending.write(bs, off, len)
+        var hasBreak = false
+        var i = off
+        while !hasBreak && i < off + len do
+          if bs(i) == '\n' || bs(i) == '\r' then hasBreak = true
+          i += 1
+        if hasBreak || pending.size >= 8192 then emit()
+      }
+      override def flush(): Unit = synchronized(emit())
+    val capture = PrintStream(forwarding, true, "UTF-8")
     val oldOut = System.out
     val oldErr = System.err
     System.setOut(capture)
     System.setErr(capture)
     try
       val result = Console.withOut(capture)(Console.withErr(capture)(body))
+      capture.flush()
       (result, buf.toString(StandardCharsets.UTF_8))
     finally
       System.setOut(oldOut)

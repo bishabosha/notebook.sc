@@ -24,7 +24,9 @@ final class WorkspaceService(
     /** re-resolve + restart kernel/pc for a new toolchain: (dependency
       * coordinates, `using scala` version, `using options` flags)
       */
-    onToolchainChanged: (Vector[String], Option[String], Vector[String]) => Unit = (_, _, _) => ()
+    onToolchainChanged: (Vector[String], Option[String], Vector[String]) => Unit = (_, _, _) => (),
+    /** server-push sink: cell lifecycle events stream to connected clients */
+    publish: WsEvent => Unit = _ => ()
 ):
 
   private var workspace: Workspace = initial
@@ -32,6 +34,14 @@ final class WorkspaceService(
   private var states: Map[CellId, CellState] = Map.empty
   // cells evaluated successfully in the current kernel session
   private var sessionOk: Set[CellId] = Set.empty
+  // --- cancellation bookkeeping, written outside the service lock ---
+  // cell the kernel is evaluating right now (kernel-side interrupt target)
+  @volatile private var currentEval: Option[CellId] = None
+  // is a run in flight? (scopes pendingCancels to the current run)
+  @volatile private var runActive = false
+  // cancels for cells the cascade has not reached yet: honored by failing the
+  // cell as "cancelled" instead of evaluating it
+  private val pendingCancels = java.util.concurrent.ConcurrentHashMap.newKeySet[CellId]()
   private var toolchain: (Vector[String], Option[String], Vector[String]) =
     toolchainOf(initial.cells)
 
@@ -122,6 +132,14 @@ final class WorkspaceService(
     * re-evaluated after; dependents of a failed cell are marked stale.
     */
   def run(id: CellId, sources: Vector[CellSource] = Vector.empty): Either[String, RunResponse] = synchronized {
+    runActive = true
+    try runImpl(id, sources)
+    finally
+      runActive = false
+      pendingCancels.clear() // cancels are scoped to the run they interrupt
+  }
+
+  private def runImpl(id: CellId, sources: Vector[CellSource]): Either[String, RunResponse] = {
     // apply the client's current editor contents first, atomically with the
     // evaluation — a run can never race ahead of the edits it includes
     sources.foreach(s => applySource(s.id, s.source))
@@ -180,6 +198,39 @@ final class WorkspaceService(
       case KernelResponse.Crashed(message)           => Left(message)
       case other                                     => Left(s"unexpected kernel response: $other")
 
+  /** Cancel the evaluation of `id`. NOT synchronized — the lock is held by
+    * the very run being cancelled. Two cases: if the kernel is on `id` right
+    * now, it gets an interrupt; if the run's cascade has not reached `id` yet
+    * (an upstream is still evaluating), the cancel is recorded and honored
+    * when `id`'s turn comes — without this, the kernel's interrupt would
+    * target the wrong cell and be (correctly) ignored. Code that swallows
+    * interrupts needs [[restartKernel]].
+    */
+  def cancel(id: CellId): Boolean =
+    if !runActive then kernel.cancel(id) // outside a run only a direct interrupt can apply
+    else
+      pendingCancels.add(id)
+      // and always forward the interrupt: if the kernel is on this very cell
+      // it lands; a mismatched id is ignored kernel-side, so racing the
+      // cascade is harmless
+      kernel.cancel(id)
+      true
+
+  /** Kill and respawn the kernel — the escalation when an interrupt is
+    * ignored. Works mid-run: destroying the process fails the in-flight
+    * evaluation, which ends the run and frees this service's lock; only then
+    * is the post-restart bookkeeping applied (all session bindings are gone,
+    * so every evaluated cell drops to stale).
+    */
+  def restartKernel(): WorkspaceView =
+    kernel.forceRestart() // deliberately before synchronized: see above
+    synchronized {
+      sessionOk = Set.empty
+      workspace.cells.foreach(c => markStale(c.id))
+      publish(WsEvent.KernelRestarted)
+      view
+    }
+
   def save(): SaveResponse = synchronized {
     workspace = workspace.withEdges(dag.edges)
     Files.writeString(filePath, WorkspaceFormat.render(workspace), StandardCharsets.UTF_8)
@@ -201,24 +252,42 @@ final class WorkspaceService(
     case None       => false
     case Some(cell) => evalCell(cell)
 
+  private def setState(s: CellState): Unit =
+    states = states.updated(s.id, s)
+    publish(WsEvent.CellUpdated(s))
+
   private def evalCell(cell: Cell): Boolean =
     val cid = cell.id
     val hash = currentHashes.getOrElse(cid, "")
     cell.kind match
       case CellKind.Text =>
-        states = states.updated(
-          cid,
+        setState(
           CellState(cid, CellStatus.Ok, hash, Some(DisplayValue.Markup(cell.source)), Vector.empty, "", None, 0L)
         )
         sessionOk += cid
         true
       case CellKind.Code =>
-        kernel.request(KernelRequest.Eval(cid, cell.source)) match
+        // a cancel that arrived while an upstream was evaluating: fail this
+        // cell without running it (the kernel never saw it, so no interrupt
+        // could have applied)
+        if pendingCancels.remove(cid) then
+          setState(CellState(cid, CellStatus.Error, hash, None, Vector.empty, "", Some("cancelled"), 0L))
+          sessionOk -= cid
+          return false
+        // flip to Running first so push clients (and late GET /workspace) see
+        // the in-flight cell; previous output stays visible until the result
+        val prev = states.getOrElse(cid, CellState.idle(cid, hash))
+        setState(prev.copy(status = CellStatus.Running, hash = hash))
+        publish(WsEvent.CellStarted(cid))
+        currentEval = Some(cid)
+        val response =
+          try kernel.request(KernelRequest.Eval(cid, cell.source))
+          finally currentEval = None
+        response match
           case ev: KernelResponse.Evaluated =>
             dag = dag.withDependencies(cid, ev.dependsOn.toSet)
             val valNames = ev.bindings.map(_.name).toSet
-            states = states.updated(
-              cid,
+            setState(
               CellState(
                 cid, CellStatus.Ok, hash, ev.display, ev.bindings, ev.stdout, None, ev.durationMs,
                 defines = ev.exports.filterNot(valNames),
@@ -232,15 +301,13 @@ final class WorkspaceService(
               .map(d => if d.line > 0 then s"line ${d.line}: ${d.message}" else d.message)
               .mkString("\n")
             val error = if detail.isEmpty then message else s"$message\n$detail"
-            states = states.updated(
-              cid,
+            setState(
               CellState(cid, CellStatus.Error, hash, None, Vector.empty, stdout, Some(error), 0L)
             )
             sessionOk -= cid
             false
           case KernelResponse.Crashed(message) =>
-            states = states.updated(
-              cid,
+            setState(
               CellState(cid, CellStatus.Error, hash, None, Vector.empty, "", Some(message), 0L)
             )
             sessionOk = Set.empty // kernel restarted; session bindings are gone
@@ -252,7 +319,7 @@ final class WorkspaceService(
       val status = s.status match
         case CellStatus.Ok | CellStatus.Cached => CellStatus.Stale
         case other                             => other
-      states = states.updated(cid, s.copy(status = status))
+      if status != s.status then setState(s.copy(status = status))
     }
 
   /** If the workspace's `//> using` toolchain (deps, scala version, options)

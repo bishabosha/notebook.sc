@@ -30,6 +30,16 @@ object NotebookView:
           liveEditors.get(c.id).map(_.apply()).filter(_ != c.source).map(CellSource(c.id, _))
         }
 
+  /** Push every dirty editor buffer to the server (enqueued, so anything
+    * enqueued right after — e.g. a save — sees them applied). Needed because
+    * action buttons no longer blur the editor.
+    */
+  private[ui] def syncDirty(): Unit =
+    dirtySources().foreach { s =>
+      Main.foldSource(s.id, s.source)
+      ApiClient.updateCell(s.id, s.source) // enqueued; response discarded
+    }
+
   def apply(view: WorkspaceView, states: Map[CellId, CellState]): HtmlElement =
     val order = view.workspace.layouts.notebook
     val ordered =
@@ -46,19 +56,26 @@ object NotebookView:
   private def insertBar(after: Option[CellId]): HtmlElement =
     div(
       cls := "insert-bar",
-      button("+ code", onClick --> (_ => Main.refresh(ApiClient.addCell(after, CellKind.Code)))),
-      button("+ text", onClick --> (_ => Main.refresh(ApiClient.addCell(after, CellKind.Text))))
+      button("+ code", Main.keepFocus, onClick --> (_ => Main.refresh(ApiClient.addCell(after, CellKind.Code)))),
+      button("+ text", Main.keepFocus, onClick --> (_ => Main.refresh(ApiClient.addCell(after, CellKind.Text))))
     )
 
   private def cellEl(cell: Cell, state: Option[CellState]): HtmlElement =
     val sourceVar = Var(cell.source)
 
     def runCell(): Unit =
-      // one atomic request: every dirty editor's source travels with the run,
-      // so evaluation can never race ahead of (or miss) pending edits
-      val sources = dirtySources()
-      Main.beginRun(cell.id, sources)
-      Main.applyRun(ApiClient.run(cell.id, sources), sources, focus = Some(cell.id))
+      // ignore run requests while this cell already evaluates: the FIFO chain
+      // would queue a duplicate run that re-runs the cell the moment a cancel
+      // kills the current one — making cancellation look broken
+      val alreadyRunning = Main.viewVar
+        .now()
+        .exists(_.states.exists(s => s.id == cell.id && s.status == CellStatus.Running))
+      if !alreadyRunning then
+        // one atomic request: every dirty editor's source travels with the run,
+        // so evaluation can never race ahead of (or miss) pending edits
+        val sources = dirtySources()
+        Main.beginRun(cell.id, sources)
+        Main.applyRun(ApiClient.run(cell.id, sources), sources, focus = Some(cell.id))
 
     def pushSource(source: String): Unit =
       // silent persistence: fold locally, ignore the response — a truthful
@@ -67,17 +84,41 @@ object NotebookView:
         Main.foldSource(cell.id, source)
         ApiClient.updateCell(cell.id, source) // enqueued; response discarded
 
+    def cancelCell(): Unit =
+      // the interrupt itself travels over the WebSocket (immune to HTTP
+      // connection queuing); the POST below is belt-and-braces plus the
+      // response that drives the escalation toast
+      Events.send(WsCommand.CancelCell(cell.id))
+      ApiClient.cancel(cell.id).onComplete {
+        case scala.util.Success(r) if !r.delivered =>
+          Main.notify("nothing to cancel — the kernel is not evaluating")
+        case scala.util.Failure(e) => Main.notify(s"cancel failed: ${e.getMessage}")
+        case _ =>
+          // interrupt delivered; if the code ignores it, point at the escalation
+          scala.scalajs.js.timers.setTimeout(5000) {
+            if Main.runningVar.now().contains(cell.id) then
+              Main.notify(s"${cell.id} is still running — it ignores interrupts; use ⟳ kernel to force-stop")
+          }
+      }
+
     val status = state.map(_.status).getOrElse(CellStatus.Idle)
+    // elapsed ticker: only rendered while this cell is in runningVar
+    val elapsedSig = Main.runningVar.signal.combineWith(Main.nowVar.signal).map { (running, now) =>
+      running.get(cell.id).map(start => f"${((now - start) / 1000).max(0)}%.1fs").getOrElse("")
+    }
     div(
       cls := "cell",
       div(
         cls := "cell-head",
         span(cell.id),
         span(cls := s"status-$status", status.toString),
-        state.map(s => span(s"${s.durationMs}ms")).getOrElse(emptyNode),
+        if status == CellStatus.Running then
+          span(cls := "elapsed", child.text <-- elapsedSig)
+        else state.map(s => span(s"${s.durationMs}ms")).getOrElse(emptyNode),
         span(styleAttr := "margin-left:auto"),
-        button("run", onClick --> (_ => runCell())),
-        button("✕", onClick --> (_ => Main.refresh(ApiClient.removeCell(cell.id))))
+        if status == CellStatus.Running then button("cancel", Main.keepFocus, onClick --> (_ => cancelCell()))
+        else button("run", Main.keepFocus, onClick --> (_ => runCell())),
+        button("✕", Main.keepFocus, onClick --> (_ => Main.refresh(ApiClient.removeCell(cell.id))))
       ),
       div(
         cls := "cell-body",
@@ -85,8 +126,25 @@ object NotebookView:
           case CellKind.Code => codeEditor(cell, sourceVar, runCell, pushSource)
           case CellKind.Text => textEditor(cell, sourceVar, pushSource)
         ,
+        liveStdoutEl(cell.id),
         state.map(outputEl).getOrElse(emptyNode)
       )
+    )
+
+  /** Streamed stdout of a running cell, updating chunk by chunk and pinned to
+    * the latest output. Hidden once the final state (with full stdout)
+    * arrives.
+    */
+  private def liveStdoutEl(id: CellId): HtmlElement =
+    val textSig = Main.liveOutVar.signal.map(_.getOrElse(id, ""))
+    div(
+      cls := "output stdout stdout-live",
+      display <-- textSig.map(t => if t.isEmpty then "none" else "block"),
+      pre(child.text <-- textSig),
+      inContext { el =>
+        // follow the tail as chunks arrive
+        textSig --> (_ => el.ref.scrollTop = el.ref.scrollHeight.toDouble)
+      }
     )
 
   private def codeEditor(
@@ -138,6 +196,7 @@ object NotebookView:
           entries.map { (key, name, tpe) =>
             div(
               cls := "var-chip",
+              Main.keepFocus,
               cls("selected") <-- Main.inspectVar.signal.map(_.contains((state.id, key))),
               onClick --> (_ => Main.inspectVar.set(Some((state.id, key)))),
               code(name),

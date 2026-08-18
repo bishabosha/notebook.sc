@@ -3,8 +3,11 @@ package notebook.server
 import java.io.{BufferedReader, InputStreamReader, PrintWriter}
 import java.nio.file.Path
 
+import scala.util.control.NonFatal
+
 import com.github.plokhotnyuk.jsoniter_scala.core.{readFromString, writeToString}
 
+import notebook.core.CellId
 import notebook.core.KernelProtocol.{*, given}
 
 /** Supervises the kernel subprocess and multiplexes requests over its stdio.
@@ -46,18 +49,54 @@ final class KernelClient(
     writer = PrintWriter(process.getOutputStream, true)
     reader = BufferedReader(InputStreamReader(process.getInputStream, "UTF-8"))
 
+  /** Streamed stdout listener: invoked (from the requesting thread) for every
+    * StdoutChunk the kernel emits while an Eval is in flight.
+    */
+  @volatile var onStdout: (CellId, String) => Unit = (_, _) => ()
+
+  // protocol writes go through their own lock so `cancel` can slip a line to
+  // the kernel while `request` holds the main lock blocked on the reply
+  private val writeLock = Object()
+  private def sendLine(req: KernelRequest): Unit =
+    writeLock.synchronized(writer.println(writeToString(req)))
+
   def request(req: KernelRequest): KernelResponse = synchronized {
     if !process.isAlive then restart()
-    writer.println(writeToString(req))
-    reader.readLine() match
-      case null => KernelResponse.Crashed("kernel process exited")
-      case line => readFromString[KernelResponse](line)
+    sendLine(req)
+    var result: KernelResponse = null
+    while result == null do
+      reader.readLine() match
+        case null => result = KernelResponse.Crashed("kernel process exited")
+        case line =>
+          readFromString[KernelResponse](line) match
+            case KernelResponse.StdoutChunk(id, chunk) =>
+              try onStdout(id, chunk)
+              catch case NonFatal(_) => ()
+            case other => result = other
+    result
   }
+
+  /** Interrupt the in-flight evaluation of `id`. Deliberately NOT under the
+    * request lock — that lock is held by the very run this is cancelling.
+    */
+  def cancel(id: CellId): Boolean =
+    val alive = process != null && process.isAlive
+    if alive then sendLine(KernelRequest.Cancel(id))
+    alive
 
   def restart(): Unit = synchronized {
     close()
     start()
   }
+
+  /** Kill the kernel even while a request is in flight (code that ignores
+    * interrupts): destroying the process EOFs the blocked reader, which
+    * returns Crashed and releases the request lock; the synchronized restart
+    * then brings up a fresh kernel.
+    */
+  def forceRestart(): Unit =
+    if process != null then process.destroy()
+    restart()
 
   /** Swap the toolchain (deps, custom compiler, scalac flags) and restart the
     * kernel with it. The session's bindings are lost — callers must treat all

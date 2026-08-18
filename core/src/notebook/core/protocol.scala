@@ -123,7 +123,11 @@ final case class DiagnosticsResponse(items: Vector[Diag])
 
 final case class SaveResponse(path: String, cachedOutputs: Int)
 
-final case class PingResponse(kernelAlive: Boolean)
+/** `serverStartMs` identifies the server instance: when it changes mid-session
+  * the server was restarted, and an open tab may be running a stale UI bundle
+  * — the UI prompts a reload instead of silently reconnecting.
+  */
+final case class PingResponse(kernelAlive: Boolean, serverStartMs: Long = 0L)
 
 /** Coursier-backed dependency coordinate completion for `//> using dep`.
   * `input` is the partial coordinate; `from` is the index within it that the
@@ -135,6 +139,37 @@ final case class DepCompleteResponse(from: Int, completions: Vector[String])
 /** On-demand slice of an evaluated binding's live value ("show all rows"). */
 final case class SliceRequest(id: CellId, binding: String, offset: Int, count: Int)
 final case class SliceResponse(rows: Vector[Vector[String]], items: Vector[DisplayValue], total: Int)
+
+/** Interrupt the running evaluation of a cell. `delivered` reports whether a
+  * live kernel received the interrupt — code that ignores interruption keeps
+  * running, in which case restarting the kernel is the remaining escalation.
+  */
+final case class CancelRequest(id: CellId)
+final case class CancelResponse(delivered: Boolean)
+
+/** Server-push events, streamed to every client over the `/api/events`
+  * WebSocket. The request/response API stays authoritative — these exist so
+  * progress (running markers, stdout, per-cell results during a cascade) is
+  * visible while a run is still in flight.
+  */
+enum WsEvent:
+  case CellStarted(id: CellId)
+  /** A piece of a running cell's stdout, forwarded as soon as it is printed. */
+  case CellStdout(id: CellId, chunk: String)
+  /** A cell reached a new evaluation state (finished, failed, went stale). */
+  case CellUpdated(state: CellState)
+  /** The kernel was restarted: all session bindings are gone. */
+  case KernelRestarted
+
+/** Client→server commands over the events WebSocket. This lane exists because
+  * urgent requests must never wait behind the work they interrupt: a browser
+  * may queue a cancel POST on the same HTTP connection as the in-flight run,
+  * where it is only processed once the run completes — the socket cannot be
+  * blocked that way.
+  */
+enum WsCommand:
+  case CancelCell(id: CellId)
+  case RestartKernel
 
 object Protocol:
   private inline def config = CodecMakerConfig.withAllowRecursiveTypes(true)
@@ -159,6 +194,10 @@ object Protocol:
   given depCompleteResponseCodec: JsonValueCodec[DepCompleteResponse] = JsonCodecMaker.make(config)
   given sliceRequestCodec: JsonValueCodec[SliceRequest] = JsonCodecMaker.make(config)
   given sliceResponseCodec: JsonValueCodec[SliceResponse] = JsonCodecMaker.make(config)
+  given cancelRequestCodec: JsonValueCodec[CancelRequest] = JsonCodecMaker.make(config)
+  given cancelResponseCodec: JsonValueCodec[CancelResponse] = JsonCodecMaker.make(config)
+  given wsEventCodec: JsonValueCodec[WsEvent] = JsonCodecMaker.make(config)
+  given wsCommandCodec: JsonValueCodec[WsCommand] = JsonCodecMaker.make(config)
 
 /** Typed HTTP API shared by the server (interpreter) and any client. */
 object Api:
@@ -202,6 +241,8 @@ object Api:
   given Schema[DepCompleteResponse] = Schema.derived
   given Schema[SliceRequest] = Schema.derived
   given Schema[SliceResponse] = Schema.derived
+  given Schema[CancelRequest] = Schema.derived
+  given Schema[CancelResponse] = Schema.derived
 
   private val base = endpoint.errorOut(stringBody).in("api")
 
@@ -243,3 +284,9 @@ object Api:
 
   val slice: PublicEndpoint[SliceRequest, String, SliceResponse, Any] =
     base.post.in("slice").in(jsonBody[SliceRequest]).out(jsonBody[SliceResponse])
+
+  val cancel: PublicEndpoint[CancelRequest, String, CancelResponse, Any] =
+    base.post.in("cancel").in(jsonBody[CancelRequest]).out(jsonBody[CancelResponse])
+
+  val restartKernel: PublicEndpoint[Unit, String, WorkspaceView, Any] =
+    base.post.in("kernel" / "restart").out(jsonBody[WorkspaceView])

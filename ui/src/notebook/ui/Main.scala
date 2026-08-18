@@ -22,23 +22,84 @@ object Main:
   val inspectVar: Var[Option[(CellId, String)]] = Var(None)
   /** heartbeat: "ok" | "kernel-dead" | "down" | "unknown" */
   val healthVar: Var[String] = Var("unknown")
+  /** cells currently evaluating, with their start time (for the elapsed timer) */
+  val runningVar: Var[Map[CellId, Double]] = Var(Map.empty)
+  /** streamed stdout of running cells, accumulated chunk by chunk */
+  val liveOutVar: Var[Map[CellId, String]] = Var(Map.empty)
+  /** coarse clock driving elapsed displays; ticks only while something runs */
+  val nowVar: Var[Double] = Var(0)
 
   /** Bumped on UI behavior fixes; check the browser console to confirm which
     * bundle is actually loaded.
     */
-  val BuildTag = "notebook-ui 2026-08-18 result-type"
+  val BuildTag = "notebook-ui 2026-08-18 ws-cancel"
 
   def main(args: Array[String]): Unit =
     dom.console.log(BuildTag)
     renderOnDomContentLoaded(dom.document.getElementById("app"), app)
     refresh(ApiClient.workspace())
     startHeartbeat()
+    Events.start()
+    timers.setInterval(250) {
+      if runningVar.now().nonEmpty then nowVar.set(scala.scalajs.js.Date.now())
+    }
+
+  /** Apply one server-push event. Status changes fold into the shared view
+    * (so cascades paint cell by cell); the high-frequency stdout chunks stay
+    * in [[liveOutVar]], which only the streaming pane subscribes to.
+    */
+  def handleEvent(event: WsEvent): Unit = event match
+    case WsEvent.CellStarted(id) =>
+      runningVar.update(_ + (id -> scala.scalajs.js.Date.now()))
+      nowVar.set(scala.scalajs.js.Date.now())
+      liveOutVar.update(_ - id)
+      updateStates(s => if s.id == id then s.copy(status = CellStatus.Running) else s)
+    case WsEvent.CellStdout(id, chunk) =>
+      liveOutVar.update { m =>
+        val next = m.getOrElse(id, "") + chunk
+        // keep the tail: enough context to follow progress without an
+        // unbounded DOM text node
+        m + (id -> (if next.length > 200_000 then next.takeRight(150_000) else next))
+      }
+    case WsEvent.CellUpdated(state) =>
+      if state.status != CellStatus.Running then
+        runningVar.update(_ - state.id)
+        liveOutVar.update(_ - state.id)
+      updateStates(s => if s.id == state.id then state else s)
+    case WsEvent.KernelRestarted =>
+      runningVar.set(Map.empty)
+      liveOutVar.set(Map.empty)
+      notify("kernel restarted — session cleared, evaluated cells are stale")
+
+  /** Rebuild the view with transformed states, preserving what's being typed:
+    * live editor buffers are folded into the workspace exactly like
+    * [[applyRun]] does, so a rebuild mid-run never drops keystrokes.
+    */
+  private def updateStates(f: CellState => CellState): Unit =
+    val liveNow = NotebookView.liveDocs()
+    viewVar.update(_.map { v =>
+      val ws = liveNow.foldLeft(v.workspace)((w, kv) => w.updateCell(kv._1, kv._2))
+      v.copy(workspace = ws, states = v.states.map(f))
+    })
 
   def refresh(f: Future[WorkspaceView]): Unit =
     f.onComplete {
-      case Success(v) => viewVar.set(Some(v))
+      case Success(v) =>
+        // every repaint folds live editor buffers over the server snapshot,
+        // so a refresh can never wipe text that hasn't been pushed yet
+        val liveNow = NotebookView.liveDocs()
+        val ws = liveNow.foldLeft(v.workspace)((w, kv) => w.updateCell(kv._1, kv._2))
+        viewVar.set(Some(v.copy(workspace = ws)))
       case Failure(e) => notify(s"error: ${e.getMessage}")
     }
+
+  /** Action buttons steal focus on mousedown, which blurs the editor, whose
+    * silent push rebuilds the DOM mid-click — and the mouseup then lands on a
+    * different node, so the click never fires (a cancel that "does nothing").
+    * Applying this to a button keeps focus where it is; the click proceeds on
+    * the same node and the editor's cursor survives.
+    */
+  val keepFocus: Modifier[HtmlElement] = onMouseDown --> (_.preventDefault())
 
   /** Show a message in the toast area; auto-dismisses unless replaced. */
   private var notifySeq = 0
@@ -56,10 +117,23 @@ object Main:
     * sends no pulses and re-checks the moment it becomes visible again.
     */
   private def startHeartbeat(): Unit =
+    // detect a server restart under an open tab: the heartbeat and WebSocket
+    // reconnect so transparently that a tab can keep running a stale JS
+    // bundle against a newer server without any visible symptom
+    var knownServerStart: Option[Double] = None
     def pulse(): Unit =
       if !dom.document.hidden then
         ApiClient.ping().onComplete {
-          case Success(p) => healthVar.set(if p.kernelAlive then "ok" else "kernel-dead")
+          case Success(p) =>
+            healthVar.set(if p.kernelAlive then "ok" else "kernel-dead")
+            if p.serverStartMs != 0L then
+              val start = p.serverStartMs.toDouble
+              knownServerStart match
+                case None => knownServerStart = Some(start)
+                case Some(prev) if prev != start =>
+                  knownServerStart = Some(start)
+                  notify("server restarted — reload the page so the UI matches (copy unsaved edits first)")
+                case _ => ()
           case Failure(_) => healthVar.set("down")
         }
     pulse()
@@ -72,7 +146,10 @@ object Main:
     * Used by silent blur-pushes so their responses never repaint the UI.
     */
   def foldSource(id: CellId, source: String): Unit =
-    viewVar.update(_.map(foldSourceInto(_, id, source)))
+    // only rebuild when the text actually differs — a no-op blur must not
+    // repaint (a mid-click rebuild swallows the very click being made)
+    val changed = viewVar.now().exists(_.workspace.cell(id).exists(_.source != source))
+    if changed then viewVar.update(_.map(foldSourceInto(_, id, source)))
 
   private def foldSourceInto(v: WorkspaceView, id: CellId, source: String): WorkspaceView =
     val changed = v.workspace.cell(id).exists(_.source != source)
@@ -110,6 +187,10 @@ object Main:
   ): Unit =
     f.onComplete {
       case Success(r) =>
+        // the response is the authoritative end of the run: no cell is still
+        // evaluating, even if a push event got dropped along the way
+        runningVar.set(Map.empty)
+        liveOutVar.set(Map.empty)
         // text typed while the run was in flight must survive the rebuild:
         // live editor buffers win over both the sent sources and the snapshot
         val liveNow = NotebookView.liveDocs()
@@ -125,7 +206,12 @@ object Main:
           key <- (if state.display.isDefined then Some("__result") else None)
             .orElse(state.bindings.headOption.map(_.name))
         do inspectVar.set(Some((cid, key)))
-      case Failure(e) => notify(s"run failed: ${e.getMessage}")
+      case Failure(e) =>
+        notify(s"run failed: ${e.getMessage}")
+        // the local Running marker must not outlive a failed request — a cell
+        // stuck at Running would refuse further run attempts
+        runningVar.set(Map.empty)
+        updateStates(s => if s.status == CellStatus.Running then s.copy(status = CellStatus.Stale) else s)
     }
 
   def app: HtmlElement =
@@ -148,6 +234,22 @@ object Main:
       button("✕", onClick --> (_ => dismissNotification()))
     )
 
+  // scroll positions survive full rebuilds (every run repaints the tree; a
+  // cell at the bottom must not jump out of view when it's run)
+  private var mainScroll: Double = 0
+  private var sidebarScroll: Double = 0
+
+  private def preserveScroll(save: Double => Unit, restore: () => Double): Seq[Modifier[HtmlElement]] =
+    Seq(
+      inContext(el => onScroll --> (_ => save(el.ref.scrollTop))),
+      onMountCallback { ctx =>
+        val el = ctx.thisNode.ref
+        el.scrollTop = restore()
+        // once more after layout settles (editors size themselves on mount)
+        dom.window.requestAnimationFrame(_ => el.scrollTop = restore())
+      }
+    )
+
   private def workspaceEl(view: WorkspaceView): HtmlElement =
     val states = view.states.map(s => s.id -> s).toMap
     div(
@@ -167,27 +269,51 @@ object Main:
         ),
         button(
           "notebook",
+          keepFocus,
           onClick --> (_ => layoutVar.set(LayoutMode.Notebook))
         ),
         button(
           "graph",
+          keepFocus,
           onClick --> (_ => layoutVar.set(LayoutMode.Graph))
         ),
         button(
           "+ code",
+          keepFocus,
           onClick --> (_ => refresh(ApiClient.addCell(view.workspace.cells.lastOption.map(_.id), CellKind.Code)))
         ),
         button(
           "+ text",
+          keepFocus,
           onClick --> (_ => refresh(ApiClient.addCell(view.workspace.cells.lastOption.map(_.id), CellKind.Text)))
         ),
         button(
           "save",
+          keepFocus,
           onClick --> { _ =>
+            // buttons no longer blur the editor, so unsaved buffers must be
+            // pushed explicitly before the (queued) save persists them
+            NotebookView.syncDirty()
             ApiClient.save().onComplete {
               case Success(r) => notify(s"saved ${r.path} (${r.cachedOutputs} cached)")
               case Failure(e) => notify(s"save failed: ${e.getMessage}")
             }
+          }
+        ),
+        button(
+          "⟳ kernel",
+          keepFocus,
+          title := "force-restart the kernel — stops stuck evaluations; session bindings are lost and evaluated cells become stale",
+          onClick --> { _ =>
+            notify("restarting kernel…")
+            // over the WebSocket when possible: an HTTP restart can queue
+            // behind the very stuck run it is meant to kill. State updates
+            // arrive as events (CellUpdated staleness + KernelRestarted).
+            if !Events.send(WsCommand.RestartKernel) then
+              ApiClient.restartKernel().onComplete {
+                case Success(v) => refresh(Future.successful(v)); notify("kernel restarted")
+                case Failure(e) => notify(s"kernel restart failed: ${e.getMessage}")
+              }
           }
         )
       ),
@@ -195,6 +321,7 @@ object Main:
         cls := "layout",
         div(
           cls := "main",
+          preserveScroll(mainScroll = _, () => mainScroll),
           child <-- layoutVar.signal.map {
             case LayoutMode.Notebook => NotebookView(view, states)
             case LayoutMode.Graph    => GraphView(view, states)
@@ -202,6 +329,7 @@ object Main:
         ),
         div(
           cls := "sidebar",
+          preserveScroll(sidebarScroll = _, () => sidebarScroll),
           child <-- inspectVar.signal.map(sel => sidebarContent(view, states, sel))
         )
       )

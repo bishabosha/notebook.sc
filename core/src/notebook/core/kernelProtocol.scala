@@ -27,10 +27,21 @@ object KernelProtocol:
       * of data beyond the truncated preview. No re-evaluation happens.
       */
     case FetchSlice(id: CellId, binding: String, offset: Int, count: Int)
+    /** Interrupt the in-flight evaluation of `id` (ignored if that cell is not
+      * the one evaluating). A notification: no response of its own — the
+      * pending Eval still gets exactly one reply, failed with "cancelled" if
+      * the interrupt landed.
+      */
+    case Cancel(id: CellId)
 
   enum KernelResponse:
     case Pong
     case Ack
+    /** Streamed while an Eval is in flight: a piece of the cell's stdout, sent
+      * as soon as it is printed. The final Evaluated/EvalFailed still carries
+      * the full aggregated stdout (for the cache).
+      */
+    case StdoutChunk(id: CellId, chunk: String)
     case Evaluated(
         id: CellId,
         bindings: Vector[BindingInfo],
