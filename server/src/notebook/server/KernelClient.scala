@@ -56,5 +56,7 @@ final class KernelClient(kernelClasspath: String, initialDeps: Seq[Path]):
     restart()
   }
 
+  def isAlive: Boolean = synchronized(process != null && process.isAlive)
+
   def close(): Unit =
     if process != null && process.isAlive then process.destroy()

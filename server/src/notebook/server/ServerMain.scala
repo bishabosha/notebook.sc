@@ -86,6 +86,7 @@ object ServerMain:
       Api.complete.serverLogic[Identity](r => Right(pc.complete(r))),
       Api.hover.serverLogic[Identity](r => Right(pc.hover(r))),
       Api.diagnostics.serverLogic[Identity](r => Right(pc.diagnostics(r))),
+      Api.ping.serverLogic[Identity](_ => Right(PingResponse(kernel.isAlive))),
       Api.save.serverLogic[Identity](_ =>
         try Right(service.save())
         catch case NonFatal(e) => Left(s"save failed: $e")

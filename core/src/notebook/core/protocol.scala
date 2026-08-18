@@ -59,6 +59,8 @@ final case class DiagnosticsResponse(items: Vector[Diag])
 
 final case class SaveResponse(path: String, cachedOutputs: Int)
 
+final case class PingResponse(kernelAlive: Boolean)
+
 object Protocol:
   private inline def config = CodecMakerConfig.withAllowRecursiveTypes(true)
 
@@ -77,6 +79,7 @@ object Protocol:
   given diagnosticsRequestCodec: JsonValueCodec[DiagnosticsRequest] = JsonCodecMaker.make(config)
   given diagnosticsResponseCodec: JsonValueCodec[DiagnosticsResponse] = JsonCodecMaker.make(config)
   given saveResponseCodec: JsonValueCodec[SaveResponse] = JsonCodecMaker.make(config)
+  given pingResponseCodec: JsonValueCodec[PingResponse] = JsonCodecMaker.make(config)
 
 /** Typed HTTP API shared by the server (interpreter) and any client. */
 object Api:
@@ -113,6 +116,7 @@ object Api:
   given Schema[Diag] = Schema.derived
   given Schema[DiagnosticsResponse] = Schema.derived
   given Schema[SaveResponse] = Schema.derived
+  given Schema[PingResponse] = Schema.derived
 
   private val base = endpoint.errorOut(stringBody).in("api")
 
@@ -145,3 +149,6 @@ object Api:
 
   val save: PublicEndpoint[Unit, String, SaveResponse, Any] =
     base.post.in("save").out(jsonBody[SaveResponse])
+
+  val ping: PublicEndpoint[Unit, String, PingResponse, Any] =
+    base.get.in("ping").out(jsonBody[PingResponse])

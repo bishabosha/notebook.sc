@@ -2,6 +2,7 @@ package notebook.ui
 
 import scala.concurrent.Future
 import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
+import scala.scalajs.js.timers
 import scala.util.{Failure, Success}
 
 import com.raquo.laminar.api.L.*
@@ -17,22 +18,51 @@ object Main:
   val viewVar: Var[Option[WorkspaceView]] = Var(None)
   val layoutVar: Var[LayoutMode] = Var(LayoutMode.Notebook)
   val statusVar: Var[String] = Var("")
+  /** heartbeat: "ok" | "kernel-dead" | "down" | "unknown" */
+  val healthVar: Var[String] = Var("unknown")
 
   /** Bumped on UI behavior fixes; check the browser console to confirm which
     * bundle is actually loaded.
     */
-  val BuildTag = "notebook-ui 2026-08-17 silent-blur"
+  val BuildTag = "notebook-ui 2026-08-18 heartbeat"
 
   def main(args: Array[String]): Unit =
     dom.console.log(BuildTag)
     renderOnDomContentLoaded(dom.document.getElementById("app"), app)
     refresh(ApiClient.workspace())
+    startHeartbeat()
 
   def refresh(f: Future[WorkspaceView]): Unit =
     f.onComplete {
       case Success(v) => viewVar.set(Some(v))
-      case Failure(e) => statusVar.set(s"error: ${e.getMessage}")
+      case Failure(e) => notify(s"error: ${e.getMessage}")
     }
+
+  /** Show a message in the toast area; auto-dismisses unless replaced. */
+  private var notifySeq = 0
+  def notify(message: String): Unit =
+    statusVar.set(message)
+    notifySeq += 1
+    val seq = notifySeq
+    timers.setTimeout(8000) { if notifySeq == seq then statusVar.set("") }
+
+  def dismissNotification(): Unit =
+    notifySeq += 1
+    statusVar.set("")
+
+  /** Poll backend health — but only while the window is visible; a hidden tab
+    * sends no pulses and re-checks the moment it becomes visible again.
+    */
+  private def startHeartbeat(): Unit =
+    def pulse(): Unit =
+      if !dom.document.hidden then
+        ApiClient.ping().onComplete {
+          case Success(p) => healthVar.set(if p.kernelAlive then "ok" else "kernel-dead")
+          case Failure(_) => healthVar.set("down")
+        }
+    pulse()
+    timers.setInterval(5000)(pulse())
+    dom.document.addEventListener("visibilitychange", _ => if !dom.document.hidden then pulse())
 
   /** Locally record an edited source without touching the server snapshot:
     * the workspace text updates, and the edited cell plus its transitive
@@ -71,8 +101,7 @@ object Main:
           val ws = sent.foldLeft(v.workspace)((w, s) => w.updateCell(s.id, s.source))
           v.copy(workspace = ws.withEdges(r.edges), states = r.states)
         })
-        statusVar.set("")
-      case Failure(e) => statusVar.set(s"run failed: ${e.getMessage}")
+      case Failure(e) => notify(s"run failed: ${e.getMessage}")
     }
 
   def app: HtmlElement =
@@ -80,7 +109,19 @@ object Main:
       child <-- viewVar.signal.map {
         case None       => div("loading…")
         case Some(view) => workspaceEl(view)
-      }
+      },
+      toastEl
+    )
+
+  /** Dismissible notification in its own fixed-position area, so messages
+    * never reflow the toolbar.
+    */
+  private def toastEl: HtmlElement =
+    div(
+      cls := "toast",
+      display <-- statusVar.signal.map(m => if m.isEmpty then "none" else "flex"),
+      span(child.text <-- statusVar.signal),
+      button("✕", onClick --> (_ => dismissNotification()))
     )
 
   private def workspaceEl(view: WorkspaceView): HtmlElement =
@@ -89,7 +130,16 @@ object Main:
       div(
         cls := "toolbar",
         h1(view.workspace.name),
-        span(child.text <-- statusVar.signal),
+        span(
+          cls := "heartbeat",
+          cls <-- healthVar.signal.map(h => s"hb-$h"),
+          title <-- healthVar.signal.map {
+            case "ok"          => "connected; kernel alive"
+            case "kernel-dead" => "server connected; kernel not running"
+            case "down"        => "backend unreachable"
+            case _             => "checking…"
+          }
+        ),
         button(
           "notebook",
           onClick --> (_ => layoutVar.set(LayoutMode.Notebook))
@@ -110,8 +160,8 @@ object Main:
           "save",
           onClick --> { _ =>
             ApiClient.save().onComplete {
-              case Success(r) => statusVar.set(s"saved ${r.path} (${r.cachedOutputs} cached)")
-              case Failure(e) => statusVar.set(s"save failed: ${e.getMessage}")
+              case Success(r) => notify(s"saved ${r.path} (${r.cachedOutputs} cached)")
+              case Failure(e) => notify(s"save failed: ${e.getMessage}")
             }
           }
         )
