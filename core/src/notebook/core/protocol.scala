@@ -83,7 +83,12 @@ final case class CellState(
     /** non-value definitions the cell exports (classes, defs, givens, ...) */
     defines: Vector[String] = Vector.empty,
     /** declared type of the trailing-expression result */
-    resultType: Option[TypeInfo] = None
+    resultType: Option[TypeInfo] = None,
+    /** server-side timing breakdown of `durationMs` (RPC latency excluded):
+      * compile phase and execution phase, in milliseconds
+      */
+    compileMs: Long = 0L,
+    execMs: Long = 0L
 )
 
 object CellState:

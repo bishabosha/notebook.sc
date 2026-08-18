@@ -191,6 +191,7 @@ final class Evaluator(
         ++ scalacOptions
         ++ Vector("-color:never", srcFile.toString)
 
+    val compileStarted = System.nanoTime()
     val compileErrors: Vector[KernelProtocol.Diagnostic] = bridge match
       case Some(b) =>
         val (hasErrors, diags) = b.compile(args.toArray)
@@ -210,10 +211,13 @@ final class Evaluator(
         if reporter.hasErrors then reporter.collected.toVector.map(d => Diagnostic0(d, headerLines))
         else Vector.empty
 
+    val compileMs = (System.nanoTime() - compileStarted) / 1_000_000
+
     if compileErrors.nonEmpty then
       return KernelResponse.EvalFailed(id, "compilation failed", compileErrors, "")
 
     val loader = URLClassLoader(Array(outDir.toUri.toURL), chainLoader)
+    val execStarted = System.nanoTime()
     val (initResult, stdout) = captureOutput(onStdout) {
       try
         val cls = Class.forName(objectName + "$", true, loader)
@@ -223,6 +227,8 @@ final class Evaluator(
         case e: ExceptionInInitializerError => Left(Option(e.getCause).getOrElse(e))
         case NonFatal(e)                    => Left(e)
     }
+
+    val execMs = (System.nanoTime() - execStarted) / 1_000_000
 
     initResult match
       case Left(e) =>
@@ -311,7 +317,7 @@ final class Evaluator(
         val durationMs = (System.nanoTime() - started) / 1_000_000
         KernelResponse.Evaluated(
           id, bindings, display, used, dependsOn, stdout, durationMs, objectName, outDir.toString,
-          exports, resultType
+          exports, resultType, compileMs, execMs
         )
 
   private def captureOutput[A](onChunk: String => Unit)(body: => A): (A, String) =

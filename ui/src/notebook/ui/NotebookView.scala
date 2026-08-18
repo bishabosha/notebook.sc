@@ -114,7 +114,7 @@ object NotebookView:
         span(cls := s"status-$status", status.toString),
         if status == CellStatus.Running then
           span(cls := "elapsed", child.text <-- elapsedSig)
-        else state.map(s => span(s"${s.durationMs}ms")).getOrElse(emptyNode),
+        else state.filter(_.durationMs > 0).map(durationEl).getOrElse(emptyNode),
         span(styleAttr := "margin-left:auto"),
         if status == CellStatus.Running then button("cancel", Main.keepFocus, onClick --> (_ => cancelCell()))
         else button("run", Main.keepFocus, onClick --> (_ => runCell())),
@@ -130,6 +130,25 @@ object NotebookView:
         state.map(outputEl).getOrElse(emptyNode)
       )
     )
+
+  private def fmtMs(ms: Long): String =
+    if ms < 1000 then s"${ms}ms" else f"${ms / 1000.0}%.1fs"
+
+  /** Kernel-side eval duration with its compile/run breakdown — measured on
+    * the server, so RPC and queue latency are excluded. Older cached states
+    * carry no breakdown; they show the total only.
+    */
+  private def durationEl(state: CellState): HtmlElement =
+    val total = span(fmtMs(state.durationMs))
+    if state.compileMs > 0 || state.execMs > 0 then
+      span(
+        total,
+        span(
+          cls := "duration-split",
+          s" (compile ${fmtMs(state.compileMs)} · run ${fmtMs(state.execMs)})"
+        )
+      )
+    else total
 
   /** Streamed stdout of a running cell, updating chunk by chunk and pinned to
     * the latest output. Hidden once the final state (with full stdout)

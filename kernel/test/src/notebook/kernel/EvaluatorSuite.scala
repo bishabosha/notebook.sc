@@ -11,7 +11,7 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("evaluates a cell and reports its bindings"):
     evaluator.eval("a", "val x = 21\nval greeting = \"hello\"") match
-      case Evaluated(id, bindings, display, used, deps, stdout, _, _, _, _, _) =>
+      case Evaluated(id, bindings, display, used, deps, stdout, _, _, _, _, _, _, _) =>
         assertEquals(id, "a")
         assertEquals(bindings.map(_.name).sorted, Vector("greeting", "x"))
         assertEquals(bindings.map(b => b.name -> b.tpe.short).toMap, Map("x" -> "Int", "greeting" -> "String"))
@@ -20,7 +20,7 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("binding types come from TASTy, not erased signatures"):
     evaluator.eval("types", "case class Rec(label: String, n: Int)\nval recs = Vector(Rec(\"a\", 1))\nval pairs = Map(1 -> List(\"x\"))") match
-      case Evaluated(_, bindings, _, _, _, _, _, _, _, _, _) =>
+      case Evaluated(_, bindings, _, _, _, _, _, _, _, _, _, _, _) =>
         val types = bindings.map(b => b.name -> b.tpe.short).toMap
         assertEquals(types.get("recs"), Some("Vector[Rec]"))
         assertEquals(types.get("pairs"), Some("Map[Int, List[String]]"))
@@ -28,7 +28,7 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("dependent cell sees upstream bindings and reports the edge"):
     evaluator.eval("b", "val y = x * 2\ny") match
-      case Evaluated(_, bindings, display, used, deps, _, _, _, _, _, _) =>
+      case Evaluated(_, bindings, display, used, deps, _, _, _, _, _, _, _, _) =>
         assertEquals(deps, Vector("a"))
         assert(used.contains("x"))
         assertEquals(display, Some(DisplayValue.Atom("Int", "42")))
@@ -36,13 +36,13 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("stdout is captured, not leaked"):
     evaluator.eval("c", """println("side effect")""") match
-      case Evaluated(_, _, _, _, _, stdout, _, _, _, _, _) => assertEquals(stdout.trim, "side effect")
+      case Evaluated(_, _, _, _, _, stdout, _, _, _, _, _, _, _) => assertEquals(stdout.trim, "side effect")
       case other                               => fail(s"unexpected: $other")
 
   test("re-evaluation shadows previous generation"):
     evaluator.eval("a", "val x = 100")
     evaluator.eval("b", "val y = x * 2\ny") match
-      case Evaluated(_, _, display, _, deps, _, _, _, _, _, _) =>
+      case Evaluated(_, _, display, _, deps, _, _, _, _, _, _, _, _) =>
         assertEquals(display, Some(DisplayValue.Atom("Int", "200")))
         assertEquals(deps, Vector("a"))
       case other => fail(s"unexpected: $other")
@@ -61,7 +61,7 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("collections of case classes render as tables"):
     evaluator.eval("t", "case class P(name: String, n: Int)\nSeq(P(\"a\", 1), P(\"b\", 2))") match
-      case Evaluated(_, _, Some(DisplayValue.Table(cols, rows, total)), _, _, _, _, _, _, _, _) =>
+      case Evaluated(_, _, Some(DisplayValue.Table(cols, rows, total)), _, _, _, _, _, _, _, _, _, _) =>
         assertEquals(cols.map(_.name), Vector("name", "n"))
         assertEquals(rows, Vector(Vector("a", "1"), Vector("b", "2")))
         assertEquals(total, 2)
@@ -302,3 +302,14 @@ class EvaluatorSuite extends munit.FunSuite:
     evaluator.eval("norestype", "val a = 1") match
       case e: Evaluated => assertEquals(e.resultType, None)
       case other        => fail(s"unexpected: $other")
+
+  test("reports a compile/exec timing breakdown within the total duration"):
+    evaluator.eval("timing", "val slow = { Thread.sleep(150); 1 }") match
+      case ev: notebook.core.KernelProtocol.KernelResponse.Evaluated =>
+        assert(ev.compileMs > 0, s"compileMs=${ev.compileMs}")
+        assert(ev.execMs >= 150, s"execMs=${ev.execMs} should include the 150ms sleep")
+        assert(
+          ev.compileMs + ev.execMs <= ev.durationMs,
+          s"compile ${ev.compileMs} + exec ${ev.execMs} must fit in total ${ev.durationMs}"
+        )
+      case other => fail(s"unexpected: $other")

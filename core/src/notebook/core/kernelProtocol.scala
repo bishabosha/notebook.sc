@@ -59,7 +59,11 @@ object KernelProtocol:
           */
         exports: Vector[String],
         /** declared type of the trailing-expression result, when present */
-        resultType: Option[TypeInfo] = None
+        resultType: Option[TypeInfo] = None,
+        /** kernel-side compile time — network/queue latency excluded */
+        compileMs: Long = 0L,
+        /** kernel-side execution (class-init) time */
+        execMs: Long = 0L
     )
     case EvalFailed(id: CellId, message: String, diagnostics: Vector[Diagnostic], stdout: String)
     /** table-shaped values fill `rows` (headers come from the original

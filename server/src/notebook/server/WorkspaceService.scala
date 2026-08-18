@@ -291,7 +291,9 @@ final class WorkspaceService(
               CellState(
                 cid, CellStatus.Ok, hash, ev.display, ev.bindings, ev.stdout, None, ev.durationMs,
                 defines = ev.exports.filterNot(valNames),
-                resultType = ev.resultType
+                resultType = ev.resultType,
+                compileMs = ev.compileMs,
+                execMs = ev.execMs
               )
             )
             sessionOk += cid
