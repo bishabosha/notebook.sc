@@ -27,6 +27,10 @@ object KernelMain:
         case Nil                        => Nil
 
     val protocolOut = PrintStream(java.io.FileOutputStream(java.io.FileDescriptor.out), true, "UTF-8")
+    // stdout IS the protocol channel: anything else printing to it (compiler
+    // internals, libraries) would corrupt framing. Route strays to stderr —
+    // cell output is captured separately per evaluation by Evaluator.
+    System.setOut(System.err)
     val stdin = BufferedReader(InputStreamReader(System.in, "UTF-8"))
     val evaluator = Evaluator(deps, compiler, opts.result())
     KernelLoop(stdin, protocolOut, evaluator).run()

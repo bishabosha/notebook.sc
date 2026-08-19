@@ -68,11 +68,15 @@ final class KernelClient(
       reader.readLine() match
         case null => result = KernelResponse.Crashed("kernel process exited")
         case line =>
-          readFromString[KernelResponse](line) match
-            case KernelResponse.StdoutChunk(id, chunk) =>
+          // a line that isn't protocol JSON is stray output that escaped the
+          // kernel's stdout hygiene — log it and keep waiting for the reply
+          scala.util.Try(readFromString[KernelResponse](line)).toOption match
+            case Some(KernelResponse.StdoutChunk(id, chunk)) =>
               try onStdout(id, chunk)
               catch case NonFatal(_) => ()
-            case other => result = other
+            case Some(other) => result = other
+            case None =>
+              System.err.println(s"[server] ignoring kernel protocol noise: ${line.take(200)}")
     result
   }
 

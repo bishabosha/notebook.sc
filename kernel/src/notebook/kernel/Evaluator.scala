@@ -9,7 +9,6 @@ import java.nio.file.{Files, Path}
 import scala.collection.mutable
 import scala.util.control.NonFatal
 
-import dotty.tools.dotc.Driver
 import dotty.tools.dotc.core.Contexts.Context
 import dotty.tools.dotc.reporting.{Diagnostic, Reporter}
 import dotty.tools.dotc.interfaces
@@ -74,11 +73,24 @@ final class Evaluator(
   // binding name -> cell that most recently defined it
   private var globalBindings = Map.empty[String, CellId]
 
+  /** REPL-style incremental compilation for the default toolchain: earlier
+    * generations resolve from the retained symbol table, so only the first
+    * compile of a session is cold. (The custom-compiler bridge stays
+    * per-invocation.)
+    */
+  private val resident = ResidentScalac()
+
+  /** Drop the resident compiler's retained state — called after a cancelled
+    * evaluation, whose interrupt may have landed mid-compile.
+    */
+  def discardCompilerState(): Unit = resident.discard()
+
   def reset(): Unit =
     chainLoader = depsLoader
     units = Map.empty
     outDirs = Vector.empty
     globalBindings = Map.empty
+    resident.discard()
 
   def invalidate(id: CellId): Unit =
     units -= id
@@ -177,16 +189,23 @@ final class Evaluator(
       val n = p.substring(p.lastIndexOf(java.io.File.separatorChar) + 1)
       n.startsWith("scala3-library") || n.startsWith("scala-library")
     val kernelCp = System.getProperty("java.class.path").split(java.io.File.pathSeparator).toSeq
+    // full classpath (with generation outDirs): TASTy inspection and the
+    // bridge compiler need it — they have no resident symbol table
     val classpathEntries =
       bridge.map(_.libraryJars.map(_.toString)).getOrElse(Nil)
         ++ (if bridge.isDefined then kernelCp.filterNot(isStdlibJar) else kernelCp)
         ++ (depsClasspath ++ outDirs).map(_.toString)
     val classpath = classpathEntries.mkString(java.io.File.pathSeparator)
+    // resident classpath: CONSTANT across evaluations (no outDirs) — earlier
+    // generations resolve from the retained symbol table, and a constant
+    // classpath is what allows the platform's scan to be reused at all
+    val residentClasspath =
+      (kernelCp ++ depsClasspath.map(_.toString)).mkString(java.io.File.pathSeparator)
 
     // -experimental: cells may use experimental features, and the kernel's own
     // classes (Inspect, dataframe-nt) referenced by the wrapper carry the flag
-    val args =
-      Vector("-d", outDir.toString, "-classpath", classpath)
+    def argsWith(cp: String) =
+      Vector("-d", outDir.toString, "-classpath", cp)
         ++ (if supportsExperimentalFlag then Vector("-experimental") else Vector.empty)
         ++ scalacOptions
         ++ Vector("-color:never", srcFile.toString)
@@ -194,7 +213,7 @@ final class Evaluator(
     val compileStarted = System.nanoTime()
     val compileErrors: Vector[KernelProtocol.Diagnostic] = bridge match
       case Some(b) =>
-        val (hasErrors, diags) = b.compile(args.toArray)
+        val (hasErrors, diags) = b.compile(argsWith(classpath).toArray)
         if hasErrors then
           diags.map(d =>
             KernelProtocol.Diagnostic(
@@ -207,7 +226,7 @@ final class Evaluator(
         else Vector.empty
       case None =>
         val reporter = new CollectingReporter
-        Driver().process(args.toArray, reporter)
+        resident.compile(argsWith(residentClasspath).toArray, reporter)
         if reporter.hasErrors then reporter.collected.toVector.map(d => Diagnostic0(d, headerLines))
         else Vector.empty
 

@@ -113,3 +113,18 @@ class KernelLoopSuite extends munit.FunSuite:
       assert(terminal.isInstanceOf[KernelResponse.Evaluated])
     finally h.close()
   }
+
+  test("consecutive evaluations succeed on the shared eval thread (resident compiler)") {
+    // regression: with a fresh thread per eval, dotc's ContextBase asserted
+    // "illegal multithreaded access" on every second evaluation
+    val h = Harness()
+    try
+      val timings = (1 to 3).map { i =>
+        h.send(KernelRequest.Eval(s"t$i", s"val n$i = $i"))
+        h.awaitTerminal() match
+          case (_, ev: KernelResponse.Evaluated) => ev.compileMs
+          case (_, other)                        => fail(s"eval $i failed: $other")
+      }
+      assert(timings(2) <= timings(0), s"warm compile ${timings(2)}ms vs cold ${timings(0)}ms")
+    finally h.close()
+  }

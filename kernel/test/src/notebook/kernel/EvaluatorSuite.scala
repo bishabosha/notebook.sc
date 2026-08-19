@@ -313,3 +313,17 @@ class EvaluatorSuite extends munit.FunSuite:
           s"compile ${ev.compileMs} + exec ${ev.execMs} must fit in total ${ev.durationMs}"
         )
       case other => fail(s"unexpected: $other")
+
+  test("resident compiler: warm compiles are far cheaper than the session's first"):
+    val fresh = Evaluator(Nil) // own instance: this test must own the cold compile
+    def compileMsOf(id: String, src: String): Long = fresh.eval(id, src) match
+      case e: notebook.core.KernelProtocol.KernelResponse.Evaluated => e.compileMs
+      case other                                                    => fail(s"unexpected: $other")
+    val cold = compileMsOf("w0", "val a0 = 1")
+    // chained references also prove cross-generation resolution comes from the
+    // retained symbol table (generation outDirs are not on the classpath)
+    val warm = (1 to 3).map(i => compileMsOf(s"w$i", s"val a$i = a${i - 1} + 1"))
+    assert(
+      warm.min <= cold / 4,
+      s"warm compiles $warm vs cold $cold — resident context not being reused?"
+    )
