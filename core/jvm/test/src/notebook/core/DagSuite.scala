@@ -89,12 +89,13 @@ class WorkspaceFormatSuite extends munit.FunSuite:
 
   test("round-trips through scala-object-notation"):
     val text = WorkspaceFormat.render(ws)
-    assert(text.contains("val Workspace"), text)
     assertEquals(WorkspaceFormat.parse(text), Right(ws))
 
-  test("rendered file is plain scala source"):
+  test("rendered file is a bare expression, no binding"):
     val text = WorkspaceFormat.render(ws)
-    assert(text.startsWith("package workspace"), text)
+    assert(text.startsWith("("), text)
+    assert(!text.contains("val Workspace"), text)
+    assert(!text.contains("package"), text)
 
 class WorkspaceEditSuite extends munit.FunSuite:
 

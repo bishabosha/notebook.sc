@@ -34,7 +34,7 @@ ui      Scala.js       Laminar app: notebook layout, draggable node-graph layout
 Development (Mill wires the kernel classpath and linked UI assets via `forkEnv`):
 
 ```
-./mill server.run [--port 8080] [--file demo/demo.workspace.scala]
+./mill server.run [--port 8080] [--file demo/demo.notebook.sc]
 ```
 
 Standalone (one self-contained jar — server, kernel, and UI resources; the kernel
@@ -42,7 +42,7 @@ subprocess is spawned from the jar itself):
 
 ```
 ./mill dist.assembly
-java -jar out/dist/assembly.dest/out.jar [--port 8080] [--file my.workspace.scala]
+java -jar out/dist/assembly.dest/out.jar [--port 8080] [--file my.notebook.sc]
 ```
 
 then open http://localhost:8080. `NOTEBOOK_KERNEL_CLASSPATH` / `NOTEBOOK_UI_ASSETS` /
@@ -81,9 +81,9 @@ match `./mill`-grade errors exactly.
 
 ## Workspace format
 
-A workspace exports to a vanilla `.scala` file holding one
-`val Workspace = (...)` declaration in
-[scala-object-notation](https://github.com/bishabosha/scala-object-notation) — diffable,
+A workspace exports to a `<name>.notebook.sc` file whose entire contents are one
+[scala-object-notation](https://github.com/bishabosha/scala-object-notation)
+expression (no binding, no package) — diffable,
 parseable, and it records the DAG. Cell outputs are cached in a sidecar
 `<file>.cache/` directory keyed by content hash (cell source + transitive dependency
 hashes), so reopening a workspace shows cached results without a kernel, and any

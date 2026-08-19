@@ -18,7 +18,7 @@ import sttp.tapir.server.netty.sync.{NettySyncServer, OxStreams}
 import notebook.core.*
 import notebook.core.Protocol.wsCommandCodec
 
-/** Local entrypoint: `./mill server.run [--port 8080] [--file workspace.scala]`
+/** Local entrypoint: `./mill server.run [--port 8080] [--file workspace.notebook.sc]`
   * hosts the web UI and the typed API around one workspace file.
   */
 object ServerMain:
@@ -51,7 +51,9 @@ object ServerMain:
     val serverStartMs = System.currentTimeMillis
     val opts = parseArgs(args)
     val port = opts.getOrElse("port", "8080").toInt
-    val filePath = Paths.get(opts.getOrElse("file", "workspace.scala")).toAbsolutePath
+    val filePath = Paths.get(opts.getOrElse("file", "workspace" + WorkspaceFormat.Suffix)).toAbsolutePath
+    if !filePath.getFileName.toString.endsWith(WorkspaceFormat.Suffix) then
+      sys.error(s"workspace file must end in ${WorkspaceFormat.Suffix}: $filePath")
 
     // --bsp <dir>: discover the build server, pick a module (via --module or an
     // interactive prompt), and add its classpath to the workspace
@@ -337,7 +339,7 @@ object ServerMain:
     else defaultWorkspace(filePath)
 
   private def defaultWorkspace(filePath: Path): Workspace =
-    val name = filePath.getFileName.toString.stripSuffix(".workspace.scala").stripSuffix(".scala")
+    val name = filePath.getFileName.toString.stripSuffix(WorkspaceFormat.Suffix)
     Workspace(
       name = name,
       cells = Vector(

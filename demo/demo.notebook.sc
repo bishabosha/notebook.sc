@@ -1,5 +1,4 @@
-package workspace
-val Workspace = (
+(
   name = "demo",
   cells = Vector(
     (
