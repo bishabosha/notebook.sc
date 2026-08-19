@@ -67,6 +67,40 @@ class EvaluatorSuite extends munit.FunSuite:
         assertEquals(total, 2)
       case other => fail(s"unexpected: $other")
 
+  test("dataframes render as tables and page through fetchSlice"):
+    evaluator.eval(
+      "df",
+      """case class Person(name: String, age: Int)
+        |val people = (1 to 60).toList.map(i => Person(s"p$i", i))
+        |val frame = ntdataframe.DataFrame.from(people)
+        |frame""".stripMargin
+    ) match
+      case Evaluated(_, _, Some(DisplayValue.Table(cols, rows, total)), _, _, _, _, _, _, _, _, _, _) =>
+        assertEquals(cols.map(_.name), Vector("name", "age"))
+        assertEquals(total, 60)
+        assertEquals(rows.length, 50)
+        assertEquals(rows.head, Vector("p1", "1"))
+      case other => fail(s"unexpected: $other")
+    evaluator.fetchSlice("df", "frame", 50, 100) match
+      case Sliced(rows, _, total) =>
+        assertEquals(total, 60)
+        assertEquals(rows.length, 10)
+        assertEquals(rows.head, Vector("p51", "51"))
+      case other => fail(s"unexpected: $other")
+
+  test("Html-wrapped strings display as foreign html"):
+    evaluator.eval("html", """notebook.kernel.Html("<h1>chart</h1>")""") match
+      case Evaluated(_, _, display, _, _, _, _, _, _, _, _, _, _) =>
+        assertEquals(display, Some(DisplayValue.Html("<h1>chart</h1>")))
+      case other => fail(s"unexpected: $other")
+
+  test("Html renders foreign even without static type information"):
+    evaluator.eval("htmlDyn", """val page: Any = notebook.kernel.Html("<p>x</p>")
+                                |page""".stripMargin) match
+      case Evaluated(_, _, display, _, _, _, _, _, _, _, _, _, _) =>
+        assertEquals(display, Some(DisplayValue.Html("<p>x</p>")))
+      case other => fail(s"unexpected: $other")
+
   test("type definitions, methods and givens are visible in other cells"):
     evaluator.eval(
       "defs",

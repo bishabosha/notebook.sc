@@ -29,6 +29,13 @@ enum DisplayValue:
   /** Rendered text/markdown, e.g. for text cells or println output. */
   case Markup(text: String)
 
+  /** Foreign, self-contained HTML (library-emitted pages, e.g. chart reports).
+    * The escape hatch of the display vocabulary: frontends must quarantine it
+    * (sandboxed iframe, no same-origin), and it is excluded from slicing and
+    * inspection. Prefer the semantic cases wherever they can express the value.
+    */
+  case Html(page: String)
+
   /** An evaluation failure. */
   case Failure(message: String, stack: Vector[String])
 

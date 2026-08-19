@@ -185,7 +185,13 @@ object ServerMain:
         )
       )
     val kernel =
-      KernelClient(kernelClasspath, depsClasspath, initialCompilerJars.getOrElse(Nil), initialOpts)
+      KernelClient(
+        kernelClasspath,
+        depsClasspath,
+        initialCompilerJars.getOrElse(Nil),
+        initialOpts,
+        workDir = Option(filePath.getParent)
+      )
     sys.addShutdownHook(kernel.close())
 
     // include the kernel's classpath: cell TASTy references kernel classes

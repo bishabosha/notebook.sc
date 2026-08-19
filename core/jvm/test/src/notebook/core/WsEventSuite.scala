@@ -33,3 +33,18 @@ class WsEventSuite extends munit.FunSuite:
     )
     roundtrip(WsEvent.CellUpdated(state))
   }
+
+  test("foreign html displays roundtrip verbatim") {
+    val page = """<!doctype html><html><body><script>let x = "a\"b";</script></body></html>"""
+    val state = CellState(
+      id = "c3",
+      status = CellStatus.Ok,
+      hash = "def",
+      display = Some(DisplayValue.Html(page)),
+      bindings = Vector.empty,
+      stdout = "",
+      error = None,
+      durationMs = 1L
+    )
+    roundtrip(WsEvent.CellUpdated(state))
+  }

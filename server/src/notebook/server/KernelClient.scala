@@ -18,7 +18,8 @@ final class KernelClient(
     kernelClasspath: String,
     initialDeps: Seq[Path],
     initialCompiler: Seq[Path] = Nil,
-    initialOptions: Seq[String] = Nil
+    initialOptions: Seq[String] = Nil,
+    workDir: Option[Path] = None
 ):
 
   private var depsClasspath: Seq[Path] = initialDeps
@@ -44,6 +45,9 @@ final class KernelClient(
        else Seq.empty) ++
       scalacOptions.flatMap(o => Seq("--opt", o))
     val builder = ProcessBuilder(args*)
+    // cells resolve relative paths against the workspace file's directory, so
+    // project-adjacent workspaces read the project's data files naturally
+    workDir.foreach(d => builder.directory(d.toFile))
     builder.redirectError(ProcessBuilder.Redirect.INHERIT) // kernel logs -> server stderr
     process = builder.start()
     writer = PrintWriter(process.getOutputStream, true)

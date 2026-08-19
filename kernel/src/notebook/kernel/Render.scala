@@ -23,8 +23,10 @@ object Render:
   private def render(value: Any, depth: Int): DisplayValue = value match
     case null => Atom("Null", "null")
     case v: ntdataframe.DataFrame[?] =>
-      // DataFrame internals are private; reuse its own tabular pretty-printer.
-      Atom("ntdataframe.DataFrame", ntdataframe.DataFrame.showDF(v, MaxRows))
+      val columns = v.columnNames.zip(v.columnTypeNames).map(TableColumn(_, _)).toVector
+      val rows = v.rowStrings(0, MaxRows).map(_.toVector).toVector
+      Table(columns, rows, v.len)
+    case notebook.kernel.Html(page) => DisplayValue.Html(page)
     case v: String  => Atom("String", v)
     case v: Char    => Atom("Char", v.toString)
     case v: Boolean => Atom("Boolean", v.toString)

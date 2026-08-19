@@ -4,6 +4,7 @@ import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
 import scala.util.{Failure, Success}
 
 import com.raquo.laminar.api.L.*
+import com.raquo.laminar.codecs.StringAsIsCodec
 
 import notebook.core.*
 
@@ -86,6 +87,19 @@ object DisplayView:
       )
 
     case DisplayValue.Markup(text) => div(cls := "markup", text)
+
+    // foreign HTML is quarantined: no same-origin (scripts run against an
+    // opaque origin, so they cannot touch the workspace UI or its API), and
+    // visually marked so it never passes as native output
+    case DisplayValue.Html(page) =>
+      div(
+        cls := "html-output",
+        iframe(
+          htmlAttr("sandbox", StringAsIsCodec) := "allow-scripts",
+          htmlAttr("srcdoc", StringAsIsCodec) := page
+        ),
+        div(cls := "meta", "sandboxed html")
+      )
 
     case DisplayValue.Failure(message, stack) =>
       div(cls := "error", pre((message +: stack).mkString("\n")))

@@ -119,6 +119,10 @@ final class Evaluator(
             case Some(accessor) =>
               val bounded = count.max(0).min(10_000)
               accessor.invoke(module) match
+                case df: ntdataframe.DataFrame[?] =>
+                  val from = offset.max(0)
+                  val rows = df.rowStrings(from, from + bounded).map(_.toVector).toVector
+                  KernelResponse.Sliced(rows, Vector.empty, df.len)
                 case it: Iterable[?] => sliceOf(it.iterator, it.size, offset, bounded)
                 case arr: Array[?]   => sliceOf(arr.iterator, arr.length, offset, bounded)
                 case other =>

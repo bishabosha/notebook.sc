@@ -11,7 +11,6 @@ object V {
   val laminar = "17.2.1"
   val scalajsDom = "2.8.1"
   val scon = "0.4.3"
-  val dataframe = "0.1.6-SNAPSHOT"
   val coursierInterface = "1.0.28"
   val munit = "1.3.5"
 }
@@ -44,15 +43,19 @@ object core extends Module {
   }
 }
 
+/** Vendored dataframe-nt sources (see dataframe/README.md): improvements are
+  * made here and flowed back upstream.
+  */
+object dataframe extends Common {
+  object test extends CommonTests
+}
+
 /** Kernel subprocess: embeds the Scala 3 compiler, evaluates cells, tracks bindings. */
 object kernel extends Common {
-  def moduleDeps = Seq(core.jvm)
-  // -experimental: dataframe-nt 0.1.6 is built with experimental named tuples (Scala 3.6)
-  def scalacOptions = super.scalacOptions() ++ Seq("-experimental")
+  def moduleDeps = Seq(core.jvm, dataframe)
   def mvnDeps = Seq(
     mvn"org.scala-lang::scala3-compiler::${V.scala}",
-    mvn"org.scala-lang::scala3-tasty-inspector::${V.scala}",
-    mvn"io.github.bishabosha::dataframe-nt::${V.dataframe}"
+    mvn"org.scala-lang::scala3-tasty-inspector::${V.scala}"
   )
   def mainClass = Some("notebook.kernel.KernelMain")
   object test extends CommonTests
