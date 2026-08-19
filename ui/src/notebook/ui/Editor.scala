@@ -31,6 +31,19 @@ object Editor:
 
   final class Handle(private[Editor] val view: js.Dynamic):
     def source: String = view.state.doc.toString.asInstanceOf[String]
+    def hasFocus: Boolean = view.hasFocus.asInstanceOf[Boolean]
+    /** Replace the whole document (external change, e.g. from the server). */
+    def setSource(text: String): Unit =
+      if source != text then
+        view.dispatch(
+          js.Dynamic.literal(
+            changes = js.Dynamic.literal(
+              from = 0,
+              to = view.state.doc.length,
+              insert = text
+            )
+          )
+        )
     def destroy(): Unit = view.destroy()
 
   def create(

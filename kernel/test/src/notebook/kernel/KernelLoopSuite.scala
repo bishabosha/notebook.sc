@@ -128,3 +128,26 @@ class KernelLoopSuite extends munit.FunSuite:
       assert(timings(2) <= timings(0), s"warm compile ${timings(2)}ms vs cold ${timings(0)}ms")
     finally h.close()
   }
+
+  test("a dependent cell still compiles after an unrelated cell was cancelled") {
+    val h = Harness()
+    try
+      h.send(KernelRequest.Eval("up", "val upstream = 5"))
+      assert(h.awaitTerminal()._2.isInstanceOf[KernelResponse.Evaluated])
+      // cancel an unrelated sleeping cell (discards the resident compiler base)
+      h.send(KernelRequest.Eval("slow", "println(\"zzz\")\nThread.sleep(600_000)\nval never = 1"))
+      var sawZzz = false
+      while !sawZzz do
+        h.next() match
+          case KernelResponse.StdoutChunk(_, chunk) => sawZzz = chunk.contains("zzz")
+          case other                                => fail(s"unexpected: $other")
+      h.send(KernelRequest.Cancel("slow"))
+      h.awaitTerminal() // EvalFailed(cancelled)
+      // the dependent of the UNTOUCHED upstream must still evaluate
+      h.send(KernelRequest.Eval("down", "val dependent = upstream + 1"))
+      h.awaitTerminal()._2 match
+        case ev: KernelResponse.Evaluated =>
+          assert(ev.dependsOn.contains("up"), s"dependsOn=${ev.dependsOn}")
+        case other => fail(s"dependent cell failed after cancel: $other")
+    finally h.close()
+  }

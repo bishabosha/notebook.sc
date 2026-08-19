@@ -32,7 +32,7 @@ object Main:
   /** Bumped on UI behavior fixes; check the browser console to confirm which
     * bundle is actually loaded.
     */
-  val BuildTag = "notebook-ui 2026-08-18 timing-split"
+  val BuildTag = "notebook-ui 2026-08-19 stable-cells"
 
   def main(args: Array[String]): Unit =
     dom.console.log(BuildTag)
@@ -214,11 +214,26 @@ object Main:
         updateStates(s => if s.status == CellStatus.Running then s.copy(status = CellStatus.Stale) else s)
     }
 
+  /** The workspace view as a total signal; only sampled once a view exists
+    * (the shell is swapped in on the first Some), so the fallback is never
+    * user-visible.
+    */
+  private val viewSig: Signal[WorkspaceView] =
+    viewVar.signal.map(
+      _.getOrElse(
+        WorkspaceView(Workspace("", Vector.empty, Vector.empty, Layouts(Vector.empty, Vector.empty)), Vector.empty)
+      )
+    )
+
   def app: HtmlElement =
     div(
-      child <-- viewVar.signal.map {
-        case None       => div("loading…")
-        case Some(view) => workspaceEl(view)
+      // the shell is built exactly ONCE: cell DOM (and above all the
+      // CodeMirror editors) must survive state changes — a full rebuild per
+      // update re-created every editor, which re-fired every linter, turning
+      // each run into a page-load's worth of presentation-compiler traffic
+      child <-- viewVar.signal.map(_.isDefined).distinct.map {
+        case false => div("loading…")
+        case true  => workspaceShell
       },
       toastEl
     )
@@ -250,13 +265,12 @@ object Main:
       }
     )
 
-  private def workspaceEl(view: WorkspaceView): HtmlElement =
-    val states = view.states.map(s => s.id -> s).toMap
+  private lazy val workspaceShell: HtmlElement =
     div(
       cls := "workspace",
       div(
         cls := "toolbar",
-        h1(view.workspace.name),
+        h1(child.text <-- viewSig.map(_.workspace.name)),
         span(
           cls := "heartbeat",
           cls <-- healthVar.signal.map(h => s"hb-$h"),
@@ -280,12 +294,12 @@ object Main:
         button(
           "+ code",
           keepFocus,
-          onClick --> (_ => refresh(ApiClient.addCell(view.workspace.cells.lastOption.map(_.id), CellKind.Code)))
+          onClick --> (_ => refresh(ApiClient.addCell(lastCellId(), CellKind.Code)))
         ),
         button(
           "+ text",
           keepFocus,
-          onClick --> (_ => refresh(ApiClient.addCell(view.workspace.cells.lastOption.map(_.id), CellKind.Text)))
+          onClick --> (_ => refresh(ApiClient.addCell(lastCellId(), CellKind.Text)))
         ),
         button(
           "save",
@@ -323,17 +337,28 @@ object Main:
           cls := "main",
           preserveScroll(mainScroll = _, () => mainScroll),
           child <-- layoutVar.signal.map {
-            case LayoutMode.Notebook => NotebookView(view, states)
-            case LayoutMode.Graph    => GraphView(view, states)
+            case LayoutMode.Notebook => notebookEl // stable: editors survive
+            case LayoutMode.Graph    => graphEl
           }
         ),
         div(
           cls := "sidebar",
           preserveScroll(sidebarScroll = _, () => sidebarScroll),
-          child <-- inspectVar.signal.map(sel => sidebarContent(view, states, sel))
+          child <-- inspectVar.signal.combineWith(viewSig).map { (sel, v) =>
+            sidebarContent(v, v.states.map(s => s.id -> s).toMap, sel)
+          }
         )
       )
     )
+
+  private def lastCellId(): Option[CellId] =
+    viewVar.now().flatMap(_.workspace.cells.lastOption).map(_.id)
+
+  // both created once; the graph re-renders per view change (cheap SVG), the
+  // notebook keys per-cell DOM by id so nothing is rebuilt needlessly
+  private lazy val notebookEl: HtmlElement = NotebookView.live(viewSig)
+  private lazy val graphEl: HtmlElement =
+    div(child <-- viewSig.map(v => GraphView(v, v.states.map(s => s.id -> s).toMap)))
 
   /** Sidebar inspector: renders the globally selected variable from current
     * state (so it refreshes automatically when cells re-run).

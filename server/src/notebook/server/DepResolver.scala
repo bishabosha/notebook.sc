@@ -34,6 +34,15 @@ object DepResolver:
         .asScala
         .toSeq
         .map(_.toPath)
+        // the kernel's own (newer) stdlib is canonical; a dependency's
+        // transitive scala3-library/scala-library must not ride along — two
+        // stdlibs on one classpath breaks TASTy reading and pollutes every
+        // compile with "package scala contains object and package with same
+        // name: caps"
+        .filterNot { p =>
+          val n = p.getFileName.toString
+          n.startsWith("scala3-library_3-") || n.startsWith("scala-library-")
+        }
 
   /** Index-backed coordinate completion (the machinery behind `cs
     * complete-dep`): org prefixes, artifact names — with `_3`/platform

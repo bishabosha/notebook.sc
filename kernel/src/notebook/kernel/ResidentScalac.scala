@@ -11,11 +11,13 @@ import dotty.tools.dotc.reporting.Reporter
   * only the first input pays the cold-start cost.
   *
   * Consequences of the shared symbol table:
-  *   - generation objects compiled earlier resolve in later compiles without
-  *     ever putting their output directories on the classpath, exactly like
-  *     earlier REPL lines — so the classpath stays constant, which is also
-  *     what lets the platform's classpath scan be reused (it is created once
-  *     per ContextBase from the first compile's `-classpath`);
+  *   - the platform's classpath scan is created once per ContextBase, from
+  *     the FIRST compile's `-classpath`; later classpath changes are ignored.
+  *     Callers therefore pass the full growing classpath (generation output
+  *     dirs included) every time: entries present at base creation resolve
+  *     from classfiles/TASTy, anything newer resolves from the retained
+  *     symbol table — and a base rebuilt after [[discard]] snapshots
+  *     everything compiled so far;
   *   - re-compiling an existing name is safe: dotc denotations are versioned
   *     by run, and a new run's definition supersedes the old one.
   *

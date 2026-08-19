@@ -40,16 +40,26 @@ object NotebookView:
       ApiClient.updateCell(s.id, s.source) // enqueued; response discarded
     }
 
-  def apply(view: WorkspaceView, states: Map[CellId, CellState]): HtmlElement =
-    val order = view.workspace.layouts.notebook
-    val ordered =
-      order.flatMap(view.workspace.cell) ++
-        view.workspace.cells.filterNot(c => order.contains(c.id))
+  /** Keyed, signal-driven notebook: each cell's DOM is built once per id and
+    * kept alive across state changes. This is what makes runs cheap — a full
+    * rebuild re-created every CodeMirror editor, and every recreated editor
+    * re-fired its linter (a presentation-compiler compile per cell, per
+    * repaint).
+    */
+  def live(viewSig: Signal[WorkspaceView]): HtmlElement =
+    val cellsSig: Signal[Vector[Cell]] = viewSig.map { v =>
+      val order = v.workspace.layouts.notebook
+      order.flatMap(v.workspace.cell) ++ v.workspace.cells.filterNot(c => order.contains(c.id))
+    }
     div(
       insertBar(after = None),
-      ordered.map(cell =>
-        Seq(cellEl(cell, states.get(cell.id)), insertBar(after = Some(cell.id)))
-      )
+      children <-- cellsSig.split(_.id) { (id, initial, cellSig) =>
+        val stateSig = viewSig.map(_.states.find(_.id == id)).distinct
+        div(
+          cellEl(id, initial, cellSig, stateSig),
+          insertBar(after = Some(id))
+        )
+      }
     )
 
   /** Slim divider offering to insert a cell at this position (visible on hover). */
@@ -60,8 +70,13 @@ object NotebookView:
       button("+ text", Main.keepFocus, onClick --> (_ => Main.refresh(ApiClient.addCell(after, CellKind.Text))))
     )
 
-  private def cellEl(cell: Cell, state: Option[CellState]): HtmlElement =
-    val sourceVar = Var(cell.source)
+  private def cellEl(
+      id: CellId,
+      initial: Cell,
+      cellSig: Signal[Cell],
+      stateSig: Signal[Option[CellState]]
+  ): HtmlElement =
+    val sourceVar = Var(initial.source)
 
     def runCell(): Unit =
       // ignore run requests while this cell already evaluates: the FIFO chain
@@ -69,65 +84,76 @@ object NotebookView:
       // kills the current one — making cancellation look broken
       val alreadyRunning = Main.viewVar
         .now()
-        .exists(_.states.exists(s => s.id == cell.id && s.status == CellStatus.Running))
+        .exists(_.states.exists(s => s.id == id && s.status == CellStatus.Running))
       if !alreadyRunning then
         // one atomic request: every dirty editor's source travels with the run,
         // so evaluation can never race ahead of (or miss) pending edits
         val sources = dirtySources()
-        Main.beginRun(cell.id, sources)
-        Main.applyRun(ApiClient.run(cell.id, sources), sources, focus = Some(cell.id))
+        Main.beginRun(id, sources)
+        Main.applyRun(ApiClient.run(id, sources), sources, focus = Some(id))
 
     def pushSource(source: String): Unit =
       // silent persistence: fold locally, ignore the response — a truthful
-      // but mid-flight "stale" snapshot must never repaint over a run
-      if source != cell.source then
-        Main.foldSource(cell.id, source)
-        ApiClient.updateCell(cell.id, source) // enqueued; response discarded
+      // but mid-flight "stale" snapshot must never repaint over a run.
+      // Compare against the CURRENT workspace text, not a mount-time snapshot.
+      val serverSource = Main.viewVar.now().flatMap(_.workspace.cell(id)).map(_.source)
+      if !serverSource.contains(source) then
+        Main.foldSource(id, source)
+        ApiClient.updateCell(id, source) // enqueued; response discarded
 
     def cancelCell(): Unit =
       // the interrupt itself travels over the WebSocket (immune to HTTP
       // connection queuing); the POST below is belt-and-braces plus the
       // response that drives the escalation toast
-      Events.send(WsCommand.CancelCell(cell.id))
-      ApiClient.cancel(cell.id).onComplete {
+      Events.send(WsCommand.CancelCell(id))
+      ApiClient.cancel(id).onComplete {
         case scala.util.Success(r) if !r.delivered =>
           Main.notify("nothing to cancel — the kernel is not evaluating")
         case scala.util.Failure(e) => Main.notify(s"cancel failed: ${e.getMessage}")
         case _ =>
           // interrupt delivered; if the code ignores it, point at the escalation
           scala.scalajs.js.timers.setTimeout(5000) {
-            if Main.runningVar.now().contains(cell.id) then
-              Main.notify(s"${cell.id} is still running — it ignores interrupts; use ⟳ kernel to force-stop")
+            if Main.runningVar.now().contains(id) then
+              Main.notify(s"$id is still running — it ignores interrupts; use ⟳ kernel to force-stop")
           }
       }
 
-    val status = state.map(_.status).getOrElse(CellStatus.Idle)
+    val statusSig: Signal[CellStatus] =
+      stateSig.map(_.map(_.status).getOrElse(CellStatus.Idle)).distinct
     // elapsed ticker: only rendered while this cell is in runningVar
     val elapsedSig = Main.runningVar.signal.combineWith(Main.nowVar.signal).map { (running, now) =>
-      running.get(cell.id).map(start => f"${((now - start) / 1000).max(0)}%.1fs").getOrElse("")
+      running.get(id).map(start => f"${((now - start) / 1000).max(0)}%.1fs").getOrElse("")
     }
     div(
       cls := "cell",
       div(
         cls := "cell-head",
-        span(cell.id),
-        span(cls := s"status-$status", status.toString),
-        if status == CellStatus.Running then
-          span(cls := "elapsed", child.text <-- elapsedSig)
-        else state.filter(_.durationMs > 0).map(durationEl).getOrElse(emptyNode),
+        span(id),
+        span(
+          cls <-- statusSig.map(s => s"status-$s"),
+          child.text <-- statusSig.map(_.toString)
+        ),
+        child <-- statusSig.combineWith(stateSig).map { (status, state) =>
+          if status == CellStatus.Running then
+            span(cls := "elapsed", child.text <-- elapsedSig)
+          else state.filter(_.durationMs > 0).map(durationEl).getOrElse(emptyNode)
+        },
         span(styleAttr := "margin-left:auto"),
-        if status == CellStatus.Running then button("cancel", Main.keepFocus, onClick --> (_ => cancelCell()))
-        else button("run", Main.keepFocus, onClick --> (_ => runCell())),
-        button("✕", Main.keepFocus, onClick --> (_ => Main.refresh(ApiClient.removeCell(cell.id))))
+        child <-- statusSig.map { status =>
+          if status == CellStatus.Running then
+            button("cancel", Main.keepFocus, onClick --> (_ => cancelCell()))
+          else button("run", Main.keepFocus, onClick --> (_ => runCell()))
+        },
+        button("✕", Main.keepFocus, onClick --> (_ => Main.refresh(ApiClient.removeCell(id))))
       ),
       div(
         cls := "cell-body",
-        cell.kind match
-          case CellKind.Code => codeEditor(cell, sourceVar, runCell, pushSource)
-          case CellKind.Text => textEditor(cell, sourceVar, pushSource)
+        initial.kind match
+          case CellKind.Code => codeEditor(id, sourceVar, cellSig, runCell, pushSource)
+          case CellKind.Text => textEditor(id, initial, sourceVar, cellSig, pushSource)
         ,
-        liveStdoutEl(cell.id),
-        state.map(outputEl).getOrElse(emptyNode)
+        liveStdoutEl(id),
+        child <-- stateSig.map(_.map(outputEl).getOrElse(emptyNode))
       )
     )
 
@@ -167,8 +193,9 @@ object NotebookView:
     )
 
   private def codeEditor(
-      cell: Cell,
+      id: CellId,
       sourceVar: Var[String],
+      cellSig: Signal[Cell],
       runCell: () => Unit,
       pushSource: String => Unit
   ): HtmlElement =
@@ -177,27 +204,50 @@ object NotebookView:
       cls := "cell-editor",
       onMountUnmountCallback(
         mount = ctx =>
-          val h = Editor.create(ctx.thisNode.ref, cell.id, sourceVar.now(), sourceVar, runCell, pushSource)
+          val h = Editor.create(ctx.thisNode.ref, id, sourceVar.now(), sourceVar, runCell, pushSource)
           handle = Some(h)
-          liveEditors = liveEditors.updated(cell.id, () => h.source)
+          liveEditors = liveEditors.updated(id, () => h.source)
         ,
         unmount = _ =>
-          liveEditors -= cell.id
+          liveEditors -= id
           handle.foreach(_.destroy())
           handle = None
-      )
+      ),
+      // the editor outlives repaints, so external source changes (another
+      // client, a server-side rewrite) update the doc in place — never while
+      // the user is typing in it
+      cellSig.map(_.source).distinct --> { src =>
+        handle.foreach { h =>
+          if !h.hasFocus && h.source != src then
+            h.setSource(src)
+            sourceVar.set(src)
+        }
+      }
     )
 
-  private def textEditor(cell: Cell, sourceVar: Var[String], pushSource: String => Unit): HtmlElement =
+  private def textEditor(
+      id: CellId,
+      initial: Cell,
+      sourceVar: Var[String],
+      cellSig: Signal[Cell],
+      pushSource: String => Unit
+  ): HtmlElement =
     textArea(
-      rows := math.max(3, cell.source.linesIterator.length + 1),
-      defaultValue := cell.source,
+      rows := math.max(3, initial.source.linesIterator.length + 1),
+      defaultValue := initial.source,
       onInput.mapToValue --> sourceVar,
       onBlur.mapToValue --> (v => pushSource(v)),
       onMountUnmountCallback(
-        mount = _ => liveEditors = liveEditors.updated(cell.id, () => sourceVar.now()),
-        unmount = _ => liveEditors -= cell.id
-      )
+        mount = _ => liveEditors = liveEditors.updated(id, () => sourceVar.now()),
+        unmount = _ => liveEditors -= id
+      ),
+      inContext { el =>
+        cellSig.map(_.source).distinct --> { src =>
+          if org.scalajs.dom.document.activeElement != el.ref && el.ref.value != src then
+            el.ref.value = src
+            sourceVar.set(src)
+        }
+      }
     )
 
   private def outputEl(state: CellState): HtmlElement =

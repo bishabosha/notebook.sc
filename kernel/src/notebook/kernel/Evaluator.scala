@@ -189,18 +189,18 @@ final class Evaluator(
       val n = p.substring(p.lastIndexOf(java.io.File.separatorChar) + 1)
       n.startsWith("scala3-library") || n.startsWith("scala-library")
     val kernelCp = System.getProperty("java.class.path").split(java.io.File.pathSeparator).toSeq
-    // full classpath (with generation outDirs): TASTy inspection and the
-    // bridge compiler need it — they have no resident symbol table
+    // full classpath including generation outDirs. The resident compiler's
+    // platform snapshots the classpath at each base's FIRST compile and
+    // ignores later changes — which is exactly right: generations older than
+    // the base resolve from their classfiles/TASTy, generations compiled in
+    // the base resolve from its retained symbol table. Without the outDirs, a
+    // discarded base (cancellation, crash) lost every earlier generation:
+    // "Not found: Cell_x_N" until the upstream cell was re-evaluated.
     val classpathEntries =
       bridge.map(_.libraryJars.map(_.toString)).getOrElse(Nil)
         ++ (if bridge.isDefined then kernelCp.filterNot(isStdlibJar) else kernelCp)
         ++ (depsClasspath ++ outDirs).map(_.toString)
     val classpath = classpathEntries.mkString(java.io.File.pathSeparator)
-    // resident classpath: CONSTANT across evaluations (no outDirs) — earlier
-    // generations resolve from the retained symbol table, and a constant
-    // classpath is what allows the platform's scan to be reused at all
-    val residentClasspath =
-      (kernelCp ++ depsClasspath.map(_.toString)).mkString(java.io.File.pathSeparator)
 
     // -experimental: cells may use experimental features, and the kernel's own
     // classes (Inspect, dataframe-nt) referenced by the wrapper carry the flag
@@ -226,7 +226,7 @@ final class Evaluator(
         else Vector.empty
       case None =>
         val reporter = new CollectingReporter
-        resident.compile(argsWith(residentClasspath).toArray, reporter)
+        resident.compile(argsWith(classpath).toArray, reporter)
         if reporter.hasErrors then reporter.collected.toVector.map(d => Diagnostic0(d, headerLines))
         else Vector.empty
 

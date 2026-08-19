@@ -327,3 +327,16 @@ class EvaluatorSuite extends munit.FunSuite:
       warm.min <= cold / 4,
       s"warm compiles $warm vs cold $cold — resident context not being reused?"
     )
+
+  test("earlier generations survive a compiler-state discard (post-cancel bug)"):
+    val fresh = Evaluator(Nil)
+    def ok(id: String, src: String): Unit = fresh.eval(id, src) match
+      case _: notebook.core.KernelProtocol.KernelResponse.Evaluated => ()
+      case other => fail(s"eval $id failed: $other")
+    ok("g1", "val base = 10")
+    ok("g2", "val doubled = base * 2")
+    // a cancellation mid-compile discards the resident base — cells compiled
+    // before the discard must still resolve (from their classfiles) afterwards
+    fresh.discardCompilerState()
+    ok("g3", "val proof = base + doubled") // upstream from BEFORE the discard
+    ok("g4", "val chained = proof + 1") // and mixing pre- and post-discard
