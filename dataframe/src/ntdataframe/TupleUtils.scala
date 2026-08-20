@@ -112,3 +112,26 @@ object TupleUtils:
     (Ns1, Vs1) match
       case (N *: ns, v *: vs) => Some[v]
       case (_ *: ns, _ *: vs) => FilterName0[N, ns, vs]
+
+  type ReplaceName[Ns <: Tuple, N1, N2] <: Tuple = Ns match
+    case N1 *: rest => N2 *: rest
+    case h *: rest  => h *: ReplaceName[rest, N1, N2]
+
+  /** Schema of `T` with column `N1` renamed to `N2` (values unchanged). */
+  type RenameCol[T, N1 <: String, N2 <: String] =
+    NamedTuple[
+      ReplaceName[Names[NamedTuple.From[T]], N1, N2],
+      DropNames[NamedTuple.From[T]]
+    ]
+
+  type DropName[Ns <: Tuple, N] <: Tuple = Ns match
+    case N *: rest => rest
+    case h *: rest => h *: DropName[rest, N]
+
+  /** The non-key columns `U` contributes to a join on key `K`, in `U`'s order. */
+  type JoinCols[U, K <: String] =
+    FilterNames[DropName[Names[NamedTuple.From[U]], K], U]
+
+  /** Result schema of joining `T` with `U` on shared key column `K`. */
+  type JoinResult[T, U, K <: String] =
+    NamedTuple.Concat[NamedTuple.From[T], JoinCols[U, K]]

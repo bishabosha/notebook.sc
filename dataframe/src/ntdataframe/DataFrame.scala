@@ -639,8 +639,29 @@ object DataFrame:
       ps: ParsersOf[NamedTuple.From[T]],
       ts: TagsOf[NamedTuple.From[T]]
   ): DataFrame[T] =
-    readCSVCore(
-      src,
+    readCSV[T](src, CSVFormat.default)
+
+  def readCSV[T](
+      src: IterableOnce[String],
+      fmt: CSVFormat
+  )(using
+      ps: ParsersOf[NamedTuple.From[T]],
+      ts: TagsOf[NamedTuple.From[T]]
+  ): DataFrame[T] =
+    readCSV[T](CSV.document(src, ts.names.toSeq, fmt))
+
+  /** Decode the typed columns out of a structurally parsed document (see
+    * [[CSV.document]]) — the path for files whose prelude/footer metadata the
+    * caller also wants.
+    */
+  def readCSV[T](
+      doc: CSVDocument
+  )(using
+      ps: ParsersOf[NamedTuple.From[T]],
+      ts: TagsOf[NamedTuple.From[T]]
+  ): DataFrame[T] =
+    decodeDocument(
+      doc,
       Some(ts.names),
       [T] => ps.parsers(_).asInstanceOf[DFCSVParser[T]],
       [T] => ts.shows(_).asInstanceOf[DFShow[T]],
@@ -653,17 +674,40 @@ object DataFrame:
       ps: ParsersOf[NamedTuple.From[T]],
       ts: TagsOf[NamedTuple.From[T]]
   ): DataFrame[T] =
+    readCSV[T](path, CSVFormat.default)
+
+  def readCSV[T](
+      path: String,
+      fmt: CSVFormat
+  )(using
+      ps: ParsersOf[NamedTuple.From[T]],
+      ts: TagsOf[NamedTuple.From[T]]
+  ): DataFrame[T] =
     import scala.jdk.CollectionConverters.given
     import java.nio.file.{Paths, Files}
     val s = Files.lines(Paths.get(path))
-    try readCSV[T](s.iterator().asScala)
+    try readCSV[T](s.iterator().asScala, fmt)
     finally s.close()
 
   def readAnyCSV(
       src: IterableOnce[String]
   ): DataFrame[Any] =
-    readCSVCore(
-      src,
+    readAnyCSV(src, CSVFormat.default)
+
+  def readAnyCSV(
+      src: IterableOnce[String],
+      fmt: CSVFormat
+  ): DataFrame[Any] =
+    val all = CSV.parseAll(src, fmt)
+    if all.isEmpty then return DataFrame(IArray.empty, 0, IArray.empty)
+    readAnyCSV(CSV.documentAt(all, 0, fmt))
+
+  /** All columns as strings from a structurally parsed document — the
+    * exploration path for files whose schema is not yet known.
+    */
+  def readAnyCSV(doc: CSVDocument): DataFrame[Any] =
+    decodeDocument(
+      doc,
       None,
       [T] => _ => summon[DFCSVParser[String]].asInstanceOf[DFCSVParser[T]],
       [T] => _ => summon[DFShow[String]].asInstanceOf[DFShow[T]],
@@ -679,8 +723,8 @@ object DataFrame:
     try readAnyCSV(s.iterator().asScala)
     finally s.close()
 
-  private def readCSVCore[T](
-      src: IterableOnce[String],
+  private def decodeDocument[T](
+      doc: CSVDocument,
       ns: Option[IArray[String]],
       ps: [T] => Int => DFCSVParser[T],
       show: [T] => Int => DFShow[T],
@@ -688,14 +732,10 @@ object DataFrame:
   ): DataFrame[T] =
     import scala.collection.mutable
 
-    val it = src.iterator
-    if !it.hasNext then return DataFrame(IArray.empty, 0, IArray.empty)
-
-    // Parse header with quote awareness
-    val header = parseCSVLine(it.next())
+    val header = doc.header
     val colIdxs: IArray[Int] = ns match
       case Some(names) =>
-        val idxLookup = header.zipWithIndex.toMap
+        val idxLookup = header.map(_.trim).zipWithIndex.toMap
         assert(
           names.forall(idxLookup.contains),
           s"missing columns in CSV: ${names.filterNot(idxLookup.contains)}"
@@ -703,7 +743,7 @@ object DataFrame:
         names.map(idxLookup(_))
       case None =>
         IArray.from(header.indices)
-    val colNames = colIdxs.map(header)
+    val colNames = colIdxs.map(i => header(i).trim)
 
     var len = 0
     val dBufs = IArray.from(
@@ -714,13 +754,11 @@ object DataFrame:
       )
     )
 
-    while it.hasNext do
-      val s = it.next()
+    for row <- doc.rows do
       len += 1
-      val row = parseCSVLine(s)
       require(
         row.length == header.length,
-        s"Row has ${row.length} cells, expected ${header.length}"
+        s"Row has ${row.length} cells, expected ${header.length}: ${row.mkString("|")}"
       )
       val selectedCells = colIdxs.map(row(_))
       loop(selectedCells) { (cell, i) =>
@@ -739,49 +777,7 @@ object DataFrame:
     )
     val data = dBufs.map[AnyRef](_.result())
     DataFrame(cBuf.result(), len, data)
-  end readCSVCore
-
-  /** Parse a CSV line respecting quoted cells that may contain commas
-    */
-  private def parseCSVLine(line: String): IArray[String] =
-    import scala.collection.mutable
-    val cells = IArray.newBuilder[String]
-    var i = 0
-    val len = line.length
-    var currentCell = StringBuilder()
-    var insideQuotes = false
-
-    while i < len do
-      val c = line(i)
-
-      if c == '"' then
-        // Check if this is an escaped quote (double quote inside a quoted section)
-        if insideQuotes && i + 1 < len && line(i + 1) == '"' then
-          currentCell += '"'
-          i += 2 // Skip both quote chars
-        else
-          // Toggle quote mode
-          insideQuotes = !insideQuotes
-          i += 1
-        end if
-      else if c == ',' && !insideQuotes then
-        // End of cell
-        cells += currentCell.result()
-        currentCell = StringBuilder()
-        i += 1
-      else
-        // Regular character
-        currentCell += c
-        i += 1
-      end if
-    end while
-
-    // Add the last cell
-    cells += currentCell.result()
-
-    // Convert to IArray
-    cells.result()
-  end parseCSVLine
+  end decodeDocument
 end DataFrame
 
 class DataFrame[T](
@@ -972,6 +968,159 @@ class DataFrame[T](
             dBuf += newArr
     }
     DataFrame(cols.map(_.copy(isDense = true)), n, dBuf.result())
+
+  /** Rows deduplicated on a key column, keeping first occurrences in order. */
+  def distinctOn[F <: DataFrame.ColExpr](
+      f: DataFrame.Ref[T] ?=> F
+  )[Col <: String: {DataFrame.ColName[F], SubName[T]}]: DataFrame[T] =
+    distinctRaw(IArray(f(using DataFrame.Ref[T]()).name))
+
+  /** Rows deduplicated on a two-column key, keeping first occurrences in order. */
+  def distinctOn[F1 <: DataFrame.ColExpr, F2 <: DataFrame.ColExpr](
+      f1: DataFrame.Ref[T] ?=> F1,
+      f2: DataFrame.Ref[T] ?=> F2
+  )[
+      L1 <: String: {DataFrame.ColName[F1], SubName[T]},
+      L2 <: String: {DataFrame.ColName[F2], SubName[T]}
+  ]: DataFrame[T] =
+    val ref = DataFrame.Ref[T]()
+    distinctRaw(IArray(f1(using ref).name, f2(using ref).name))
+
+  /** Rows deduplicated on a three-column key, keeping first occurrences in order. */
+  def distinctOn[F1 <: DataFrame.ColExpr, F2 <: DataFrame.ColExpr, F3 <: DataFrame.ColExpr](
+      f1: DataFrame.Ref[T] ?=> F1,
+      f2: DataFrame.Ref[T] ?=> F2,
+      f3: DataFrame.Ref[T] ?=> F3
+  )[
+      L1 <: String: {DataFrame.ColName[F1], SubName[T]},
+      L2 <: String: {DataFrame.ColName[F2], SubName[T]},
+      L3 <: String: {DataFrame.ColName[F3], SubName[T]}
+  ]: DataFrame[T] =
+    val ref = DataFrame.Ref[T]()
+    distinctRaw(IArray(f1(using ref).name, f2(using ref).name, f3(using ref).name))
+
+  /** Rows deduplicated on all columns, keeping first occurrences in order. */
+  def distinct: DataFrame[T] = distinctRaw(columnNames)
+
+  private def distinctRaw(names: IArray[String]): DataFrame[T] =
+    val getters = names.map(n => DataFrame.compile[Any](this, DataFrame.ColRef(n)))
+    val seen = mutable.HashSet.empty[List[Any]]
+    val idxs = ArrayBuilder.ofInt()
+    var i = 0
+    while i < len do
+      if seen.add(List.tabulate(getters.length)(j => getters(j)(i))) then idxs += i
+      i += 1
+    selectRows(idxs.result())
+
+  /** The same frame with one column renamed, zero-copy, e.g.
+    * `df.rename(col.`Booking Date`, "date")`.
+    */
+  def rename[F <: DataFrame.ColExpr, N2 <: String & Singleton](
+      f: DataFrame.Ref[T] ?=> F,
+      to: N2
+  )[N1 <: String: {DataFrame.ColName[F], SubName[T]}]: DataFrame[RenameCol[T, N1, N2]] =
+    val from = f(using DataFrame.Ref[T]()).name
+    require(
+      from == to || !cols.exists(_.name == to),
+      s"column already exists: $to"
+    )
+    val i = cols.indexWhere(_.name == from)
+    val cBuf = IArray.newBuilder[Col[?]]
+    DataFrame.loop(cols): (c, j) =>
+      cBuf += (if j == i then c.copy(name = to) else c)
+    DataFrame(cBuf.result(), len, data)
+
+  /** Inner join on a shared key column, e.g. `df.join(other, col.id)`: rows
+    * pair up where key values match; the right side must be unique on the
+    * key. The right frame's columns (minus the key) are appended to the left
+    * schema — their names must not clash with the left's.
+    */
+  def join[U, F <: DataFrame.ColExpr](
+      other: DataFrame[U],
+      on: DataFrame.Ref[T] ?=> F
+  )[K <: String: {DataFrame.ColName[F], SubName[T], SubName[U]}](using
+      Tuple.Disjoint[
+        Names[NamedTuple.From[T]],
+        DropName[Names[NamedTuple.From[U]], K]
+      ] =:= true
+  ): DataFrame[JoinResult[T, U, K]] =
+    joinRaw(other, on(using DataFrame.Ref[T]()).name, defaults = None)
+
+  /** Left join: like [[join]] but unmatched left rows are kept, with the
+    * appended right columns filled from `defaults` — a named tuple of exactly
+    * the right frame's non-key columns, e.g.
+    * `df.leftJoinDefault(cats, col.id)((category = Unknown))`.
+    */
+  def leftJoinDefault[U, F <: DataFrame.ColExpr, D <: AnyNamedTuple](
+      other: DataFrame[U],
+      on: DataFrame.Ref[T] ?=> F,
+      defaults: D
+  )[K <: String: {DataFrame.ColName[F], SubName[T], SubName[U]}](using
+    D <:< JoinCols[U, K],
+    Tuple.Disjoint[
+      Names[NamedTuple.From[T]],
+      DropName[Names[NamedTuple.From[U]], K]
+    ] =:= true
+  ): DataFrame[JoinResult[T, U, K]] =
+    val ds = defaults.asInstanceOf[Tuple].toIArray
+    joinRaw(other, on(using DataFrame.Ref[T]()).name, defaults = Some(ds))
+
+  private def joinRaw[R](
+      other: DataFrame[?],
+      keyName: String,
+      defaults: Option[IArray[AnyRef]]
+  ): DataFrame[R] =
+    val rightKey = DataFrame.compile[Any](other, DataFrame.ColRef(keyName))
+    val rightIdx = mutable.HashMap.empty[Any, Int]
+    var j = 0
+    while j < other.len do
+      val k = rightKey(j)
+      require(
+        rightIdx.put(k, j).isEmpty,
+        s"join right side is not unique on '$keyName': $k"
+      )
+      j += 1
+    val leftKey = DataFrame.compile[Any](this, DataFrame.ColRef(keyName))
+    val leftIdxs = ArrayBuilder.ofInt()
+    val rightIdxs = ArrayBuilder.ofInt()
+    var i = 0
+    while i < len do
+      rightIdx.get(leftKey(i)) match
+        case Some(r) =>
+          leftIdxs += i
+          rightIdxs += r
+        case None =>
+          if defaults.isDefined then
+            leftIdxs += i
+            rightIdxs += -1
+      i += 1
+    val left = selectRows(leftIdxs.result())
+    val rIdx = rightIdxs.result()
+    val n = rIdx.length
+    val cBuf = IArray.newBuilder[Col[?]] ++= left.cols
+    val dBuf = IArray.newBuilder[AnyRef] ++= left.data
+    var ci = 0
+    var di = 0 // index into defaults, aligned with the non-key right columns
+    while ci < other.cols.length do
+      val c = other.cols(ci)
+      if c.name != keyName then
+        c.tag match
+          case given ClassTag[c2] =>
+            val get = DataFrame.compile(other, DataFrame.ColRef[Any, c2](c.name))
+            val default: c2 = defaults match
+              case Some(ds) => ds(di).asInstanceOf[c2]
+              case None     => null.asInstanceOf[c2]
+            val arr = new Array[c2](n)
+            var r = 0
+            while r < n do
+              arr(r) = if rIdx(r) >= 0 then get(rIdx(r)) else default
+              r += 1
+            cBuf += c.copy(isDense = true)
+            dBuf += arr
+        di += 1
+      ci += 1
+    DataFrame(cBuf.result(), n, dBuf.result())
+  end joinRaw
 
   def groupBy[F <: DataFrame.ColExpr](
       f: DataFrame.Ref[T] ?=> F

@@ -1,6 +1,7 @@
 package build
 
 import mill.*, scalalib.*, scalajslib.*, scalajslib.api.*
+import mill.scalalib.publish.*
 
 object V {
   val scala = "3.8.4"
@@ -44,9 +45,21 @@ object core extends Module {
 }
 
 /** Vendored dataframe-nt sources (see dataframe/README.md): improvements are
-  * made here and flowed back upstream.
+  * made here and flowed back upstream. `./mill dataframe.publishLocal` puts
+  * `io.github.bishabosha::dataframe-nt:<version>` into ~/.ivy2/local so
+  * scala-cli projects (fincalc) can depend on it.
   */
-object dataframe extends Common {
+object dataframe extends Common with PublishModule {
+  def artifactName = "dataframe-nt"
+  def publishVersion = "0.1.10"
+  def pomSettings = PomSettings(
+    description = "Typed columnar dataframes over named-tuple schemas",
+    organization = "io.github.bishabosha",
+    url = "https://github.com/bishabosha/scalar-2025",
+    licenses = Seq(License.`Apache-2.0`),
+    versionControl = VersionControl.github("bishabosha", "scalar-2025"),
+    developers = Seq(Developer("bishabosha", "Jamie Thompson", "https://github.com/bishabosha"))
+  )
   object test extends CommonTests
 }
 

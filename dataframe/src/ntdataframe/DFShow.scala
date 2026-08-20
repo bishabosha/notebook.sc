@@ -22,3 +22,6 @@ object DFShow:
     extension (t: java.time.YearMonth) def show: String = t.toString
   given DFShow[BigDecimal] with
     extension (t: BigDecimal) def show: String = t.toString
+  /** None shows as a blank cell, mirroring how it arrives in CSVs. */
+  given [A](using s: DFShow[A]): DFShow[Option[A]] with
+    extension (t: Option[A]) def show: String = t.fold("")(_.show)
