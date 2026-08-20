@@ -11,7 +11,7 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("evaluates a cell and reports its bindings"):
     evaluator.eval("a", "val x = 21\nval greeting = \"hello\"") match
-      case Evaluated(id, bindings, display, used, deps, stdout, _, _, _, _, _, _, _) =>
+      case Evaluated(id, bindings, display, used, deps, stdout, _, _, _, _, _, _, _, _) =>
         assertEquals(id, "a")
         assertEquals(bindings.map(_.name).sorted, Vector("greeting", "x"))
         assertEquals(bindings.map(b => b.name -> b.tpe.short).toMap, Map("x" -> "Int", "greeting" -> "String"))
@@ -20,7 +20,7 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("binding types come from TASTy, not erased signatures"):
     evaluator.eval("types", "case class Rec(label: String, n: Int)\nval recs = Vector(Rec(\"a\", 1))\nval pairs = Map(1 -> List(\"x\"))") match
-      case Evaluated(_, bindings, _, _, _, _, _, _, _, _, _, _, _) =>
+      case Evaluated(_, bindings, _, _, _, _, _, _, _, _, _, _, _, _) =>
         val types = bindings.map(b => b.name -> b.tpe.short).toMap
         assertEquals(types.get("recs"), Some("Vector[Rec]"))
         assertEquals(types.get("pairs"), Some("Map[Int, List[String]]"))
@@ -28,7 +28,7 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("dependent cell sees upstream bindings and reports the edge"):
     evaluator.eval("b", "val y = x * 2\ny") match
-      case Evaluated(_, bindings, display, used, deps, _, _, _, _, _, _, _, _) =>
+      case Evaluated(_, bindings, display, used, deps, _, _, _, _, _, _, _, _, _) =>
         assertEquals(deps, Vector("a"))
         assert(used.contains("x"))
         assertEquals(display, Some(DisplayValue.Atom("Int", "42")))
@@ -36,13 +36,13 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("stdout is captured, not leaked"):
     evaluator.eval("c", """println("side effect")""") match
-      case Evaluated(_, _, _, _, _, stdout, _, _, _, _, _, _, _) => assertEquals(stdout.trim, "side effect")
+      case Evaluated(_, _, _, _, _, stdout, _, _, _, _, _, _, _, _) => assertEquals(stdout.trim, "side effect")
       case other                               => fail(s"unexpected: $other")
 
   test("re-evaluation shadows previous generation"):
     evaluator.eval("a", "val x = 100")
     evaluator.eval("b", "val y = x * 2\ny") match
-      case Evaluated(_, _, display, _, deps, _, _, _, _, _, _, _, _) =>
+      case Evaluated(_, _, display, _, deps, _, _, _, _, _, _, _, _, _) =>
         assertEquals(display, Some(DisplayValue.Atom("Int", "200")))
         assertEquals(deps, Vector("a"))
       case other => fail(s"unexpected: $other")
@@ -61,7 +61,7 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("collections of case classes render as tables"):
     evaluator.eval("t", "case class P(name: String, n: Int)\nSeq(P(\"a\", 1), P(\"b\", 2))") match
-      case Evaluated(_, _, Some(DisplayValue.Table(cols, rows, total)), _, _, _, _, _, _, _, _, _, _) =>
+      case Evaluated(_, _, Some(DisplayValue.Table(cols, rows, total)), _, _, _, _, _, _, _, _, _, _, _) =>
         assertEquals(cols.map(_.name), Vector("name", "n"))
         assertEquals(rows, Vector(Vector("a", "1"), Vector("b", "2")))
         assertEquals(total, 2)
@@ -75,7 +75,7 @@ class EvaluatorSuite extends munit.FunSuite:
         |val frame = ntdataframe.DataFrame.from(people)
         |frame""".stripMargin
     ) match
-      case Evaluated(_, _, Some(DisplayValue.Table(cols, rows, total)), _, _, _, _, _, _, _, _, _, _) =>
+      case Evaluated(_, _, Some(DisplayValue.Table(cols, rows, total)), _, _, _, _, _, _, _, _, _, _, _) =>
         assertEquals(cols.map(_.name), Vector("name", "age"))
         assertEquals(total, 60)
         assertEquals(rows.length, 50)
@@ -90,14 +90,14 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("Html-wrapped strings display as foreign html"):
     evaluator.eval("html", """notebook.kernel.Html("<h1>chart</h1>")""") match
-      case Evaluated(_, _, display, _, _, _, _, _, _, _, _, _, _) =>
+      case Evaluated(_, _, display, _, _, _, _, _, _, _, _, _, _, _) =>
         assertEquals(display, Some(DisplayValue.Html("<h1>chart</h1>")))
       case other => fail(s"unexpected: $other")
 
   test("Html renders foreign even without static type information"):
     evaluator.eval("htmlDyn", """val page: Any = notebook.kernel.Html("<p>x</p>")
                                 |page""".stripMargin) match
-      case Evaluated(_, _, display, _, _, _, _, _, _, _, _, _, _) =>
+      case Evaluated(_, _, display, _, _, _, _, _, _, _, _, _, _, _) =>
         assertEquals(display, Some(DisplayValue.Html("<p>x</p>")))
       case other => fail(s"unexpected: $other")
 
@@ -374,3 +374,39 @@ class EvaluatorSuite extends munit.FunSuite:
     fresh.discardCompilerState()
     ok("g3", "val proof = base + doubled") // upstream from BEFORE the discard
     ok("g4", "val chained = proof + 1") // and mixing pre- and post-discard
+
+  test("widget declarations register during evaluation"):
+    val src =
+      """notebook.kernel.Widgets.select("category", List("food", "rent"))
+        |notebook.kernel.Widgets.text("pattern")
+        |notebook.kernel.Widgets.button("apply")
+        |val marker = 1
+        |""".stripMargin
+    evaluator.eval("w", src) match
+      case ev: Evaluated =>
+        assertEquals(
+          ev.widgets.map(_.name),
+          Vector("category", "pattern", "apply")
+        )
+        assertEquals(
+          ev.widgets.head.spec,
+          notebook.core.WidgetSpec.Select(Vector("food", "rent"), "food")
+        )
+      case other => fail(s"unexpected: $other")
+
+  test("cells without declarations register no widgets"):
+    evaluator.eval("nw", "val q = 5") match
+      case ev: Evaluated => assertEquals(ev.widgets, Vector.empty)
+      case other         => fail(s"unexpected: $other")
+
+  test("a managed cell's synthesized source evaluates like any cell"):
+    val src = notebook.core.WidgetSpec.sourceFor(
+      "category",
+      notebook.core.WidgetSpec.Select(Vector("food", "rent"), "food"),
+      "rent"
+    )
+    evaluator.eval("w--category", src) match
+      case ev: Evaluated =>
+        assertEquals(ev.bindings.map(_.name), Vector("category"))
+        assertEquals(ev.bindings.head.tpe.short, "String")
+      case other => fail(s"unexpected: $other")

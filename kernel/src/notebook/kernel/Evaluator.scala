@@ -241,6 +241,7 @@ final class Evaluator(
 
     val loader = URLClassLoader(Array(outDir.toUri.toURL), chainLoader)
     val execStarted = System.nanoTime()
+    WidgetRuntime.begin() // registrations are a side effect of class init below
     val (initResult, stdout) = captureOutput(onStdout) {
       try
         val cls = Class.forName(objectName + "$", true, loader)
@@ -252,6 +253,7 @@ final class Evaluator(
     }
 
     val execMs = (System.nanoTime() - execStarted) / 1_000_000
+    val widgets = WidgetRuntime.end()
 
     initResult match
       case Left(e) =>
@@ -340,7 +342,7 @@ final class Evaluator(
         val durationMs = (System.nanoTime() - started) / 1_000_000
         KernelResponse.Evaluated(
           id, bindings, display, used, dependsOn, stdout, durationMs, objectName, outDir.toString,
-          exports, resultType, compileMs, execMs
+          exports, resultType, compileMs, execMs, widgets
         )
 
   private def captureOutput[A](onChunk: String => Unit)(body: => A): (A, String) =
