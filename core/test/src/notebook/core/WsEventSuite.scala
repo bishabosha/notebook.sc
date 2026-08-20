@@ -13,6 +13,7 @@ class WsEventSuite extends munit.FunSuite:
     roundtrip(WsEvent.CellStarted("c1"))
     roundtrip(WsEvent.CellStdout("c1", "line 1\nline 2\n"))
     roundtrip(WsEvent.KernelRestarted)
+    roundtrip(WsEvent.CellSourceChanged("c2--count", "val count: Int = 7"))
   }
 
   test("CellUpdated roundtrips with a full state (display, type tree)") {

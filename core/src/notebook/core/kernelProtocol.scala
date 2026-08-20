@@ -63,7 +63,11 @@ object KernelProtocol:
         /** kernel-side compile time — network/queue latency excluded */
         compileMs: Long = 0L,
         /** kernel-side execution (class-init) time */
-        execMs: Long = 0L
+        execMs: Long = 0L,
+        /** widgets the cell registered while executing (`Widgets.select` etc.)
+          * — the server materializes one managed cell per entry
+          */
+        widgets: Vector[Widget] = Vector.empty
     )
     case EvalFailed(id: CellId, message: String, diagnostics: Vector[Diagnostic], stdout: String)
     /** table-shaped values fill `rows` (headers come from the original

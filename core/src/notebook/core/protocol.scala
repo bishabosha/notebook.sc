@@ -163,6 +163,11 @@ enum WsEvent:
   case CellStdout(id: CellId, chunk: String)
   /** A cell reached a new evaluation state (finished, failed, went stale). */
   case CellUpdated(state: CellState)
+  /** A cell's source was rewritten server-side (widget value set, spec-change
+    * reset). Clients fold it into their workspace copy — without this, controls
+    * that render the value parsed from the source freeze on the stale text.
+    */
+  case CellSourceChanged(id: CellId, source: String)
   /** The kernel was restarted: all session bindings are gone. */
   case KernelRestarted
 
@@ -175,6 +180,16 @@ enum WsEvent:
 enum WsCommand:
   case CancelCell(id: CellId)
   case RestartKernel
+  /** Set a widget's value: `id` is the managed cell, `value` the encoded new
+    * value. Rides the socket so drags never queue behind the cascades they
+    * trigger; the resulting re-runs stream back as ordinary cell events.
+    */
+  case SetWidget(id: CellId, value: String)
+
+/** HTTP twin of [[WsCommand.SetWidget]] — for API scripting and as the UI's
+  * fallback when the socket is down.
+  */
+final case class SetWidgetRequest(id: CellId, value: String)
 
 object Protocol:
   private inline def config = CodecMakerConfig.withAllowRecursiveTypes(true)
@@ -203,6 +218,7 @@ object Protocol:
   given cancelResponseCodec: JsonValueCodec[CancelResponse] = JsonCodecMaker.make(config)
   given wsEventCodec: JsonValueCodec[WsEvent] = JsonCodecMaker.make(config)
   given wsCommandCodec: JsonValueCodec[WsCommand] = JsonCodecMaker.make(config)
+  given setWidgetRequestCodec: JsonValueCodec[SetWidgetRequest] = JsonCodecMaker.make(config)
 
 /** Typed HTTP API shared by the server (interpreter) and any client. */
 object Api:
@@ -215,6 +231,8 @@ object Api:
   given Schema[DisplayValue] = Schema.any
   given Schema[CellKind] = Schema.derivedEnumeration.defaultStringBased
   given Schema[CellStatus] = Schema.derivedEnumeration.defaultStringBased
+  given Schema[WidgetSpec] = Schema.any
+  given Schema[Widget] = Schema.derived
   given Schema[Cell] = Schema.derived
   given Schema[NodePos] = Schema.derived
   given Schema[DagEdge] = Schema.derived
@@ -295,3 +313,8 @@ object Api:
 
   val restartKernel: PublicEndpoint[Unit, String, WorkspaceView, Any] =
     base.post.in("kernel" / "restart").out(jsonBody[WorkspaceView])
+
+  given Schema[SetWidgetRequest] = Schema.derived
+
+  val setWidget: PublicEndpoint[SetWidgetRequest, String, RunResponse, Any] =
+    base.post.in("widget" / "set").in(jsonBody[SetWidgetRequest]).out(jsonBody[RunResponse])
