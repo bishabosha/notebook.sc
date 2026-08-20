@@ -138,23 +138,110 @@ object NotebookView:
             span(cls := "elapsed", child.text <-- elapsedSig)
           else state.filter(_.durationMs > 0).map(durationEl).getOrElse(emptyNode)
         },
+        if initial.managedBy.isDefined then span(cls := "managed-badge", "widget") else emptyNode,
         span(styleAttr := "margin-left:auto"),
         child <-- statusSig.map { status =>
           if status == CellStatus.Running then
             button("cancel", Main.keepFocus, onClick --> (_ => cancelCell()))
           else button("run", Main.keepFocus, onClick --> (_ => runCell()))
         },
-        button("✕", Main.keepFocus, onClick --> (_ => Main.refresh(ApiClient.removeCell(id))))
+        // managed cells share their owner's lifecycle; no independent delete
+        if initial.managedBy.isDefined then emptyNode
+        else button("✕", Main.keepFocus, onClick --> (_ => Main.refresh(ApiClient.removeCell(id))))
       ),
       div(
         cls := "cell-body",
-        initial.kind match
-          case CellKind.Code => codeEditor(id, sourceVar, cellSig, runCell, pushSource)
-          case CellKind.Text => textEditor(id, initial, sourceVar, cellSig, pushSource)
+        initial.widget match
+          case Some(_) =>
+            // rebuild the control only when the declaration itself changes
+            // (new options, new bounds) — value updates flow through signals
+            child <-- cellSig.map(_.widget).distinct.map {
+              case Some(w) => widgetControl(id, w, cellSig)
+              case None    => emptyNode
+            }
+          case None =>
+            initial.kind match
+              case CellKind.Code => codeEditor(id, sourceVar, cellSig, runCell, pushSource)
+              case CellKind.Text => textEditor(id, initial, sourceVar, cellSig, pushSource)
         ,
         liveStdoutEl(id),
         child <-- stateSig.map(_.map(outputEl).getOrElse(emptyNode))
       )
+    )
+
+  /** A managed widget cell renders as its control, not an editor. The current
+    * value is parsed from the cell's one-line source; changes ride the events
+    * socket (HTTP fallback), and the resulting cascade streams back as
+    * ordinary cell events.
+    */
+  private def widgetControl(id: CellId, w: Widget, cellSig: Signal[Cell]): HtmlElement =
+    def currentOf(c: Cell): String =
+      c.widget
+        .flatMap(cw => WidgetSpec.parseValue(cw.name, cw.spec, c.source))
+        .getOrElse(WidgetSpec.defaultValue(w.spec))
+    def latest(): String =
+      Main.viewVar.now().flatMap(_.workspace.cell(id)).map(currentOf).getOrElse("")
+    def send(value: String): Unit =
+      // optimistic: fold the rewrite locally so labels (and the next
+      // `latest()` — the button's increment!) never act on a stale source;
+      // the server's CellSourceChanged echo then confirms it
+      val newSource = WidgetSpec.sourceFor(w.name, w.spec, value)
+      Main.foldSource(id, newSource)
+      if !Events.send(WsCommand.SetWidget(id, value)) then
+        Main.applyRun(ApiClient.setWidget(id, value), sent = Vector(CellSource(id, newSource)))
+    val valueSig = cellSig.map(currentOf).distinct
+    div(
+      cls := "cell-widget",
+      span(cls := "widget-label", code(w.name)),
+      w.spec match
+        case WidgetSpec.Select(options, _) =>
+          select(
+            options.map(o => option(value := o, o)),
+            inContext { el =>
+              Seq(
+                valueSig --> { v => if el.ref.value != v then el.ref.value = v },
+                onChange.mapToValue --> (v => send(v))
+              )
+            }
+          )
+        case WidgetSpec.TextInput(_) =>
+          input(
+            typ := "text",
+            inContext { el =>
+              Seq(
+                valueSig --> { v =>
+                  if org.scalajs.dom.document.activeElement != el.ref && el.ref.value != v then
+                    el.ref.value = v
+                },
+                onKeyDown.filter(_.key == "Enter") --> (_ => send(el.ref.value)),
+                onBlur --> (_ => if el.ref.value != latest() then send(el.ref.value))
+              )
+            }
+          )
+        case WidgetSpec.IntSlider(min, max, step, _) =>
+          div(
+            cls := "widget-slider",
+            input(
+              typ := "range",
+              minAttr := min.toString,
+              maxAttr := max.toString,
+              stepAttr := step.toString,
+              inContext { el =>
+                Seq(
+                  valueSig --> { v => if el.ref.value != v then el.ref.value = v },
+                  // commit on release; every tick of a drag would queue a cascade
+                  onChange.mapToValue --> (v => send(v))
+                )
+              }
+            ),
+            span(cls := "widget-value", child.text <-- valueSig)
+          )
+        case WidgetSpec.Button(label) =>
+          button(
+            label,
+            Main.keepFocus,
+            onClick --> (_ => send((latest().toIntOption.getOrElse(0) + 1).toString))
+          )
     )
 
   private def fmtMs(ms: Long): String =

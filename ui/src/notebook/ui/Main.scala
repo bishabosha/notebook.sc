@@ -66,6 +66,11 @@ object Main:
         runningVar.update(_ - state.id)
         liveOutVar.update(_ - state.id)
       updateStates(s => if s.id == state.id then state else s)
+      ensureKnownCells(List(state.id))
+    case WsEvent.CellSourceChanged(id, source) =>
+      // server-side rewrite (widget set / spec reset): track it locally so
+      // value labels parsed from the source stay live
+      foldSource(id, source)
     case WsEvent.KernelRestarted =>
       runningVar.set(Map.empty)
       liveOutVar.set(Map.empty)
@@ -81,6 +86,19 @@ object Main:
       val ws = liveNow.foldLeft(v.workspace)((w, kv) => w.updateCell(kv._1, kv._2))
       v.copy(workspace = ws, states = v.states.map(f))
     })
+
+  /** Evaluation can materialize cells server-side (widget declarations). When
+    * a state arrives for a cell the local workspace doesn't know, fetch the
+    * authoritative structure so the new cell can render.
+    */
+  private var structureRefreshPending = false
+  def ensureKnownCells(ids: Iterable[CellId]): Unit =
+    val known = viewVar.now().map(_.workspace.cells.map(_.id).toSet).getOrElse(Set.empty)
+    if known.nonEmpty && ids.exists(!known(_)) && !structureRefreshPending then
+      structureRefreshPending = true
+      val f = ApiClient.workspace()
+      f.onComplete(_ => structureRefreshPending = false)
+      refresh(f)
 
   def refresh(f: Future[WorkspaceView]): Unit =
     f.onComplete {
@@ -199,6 +217,8 @@ object Main:
           val ws = liveNow.foldLeft(ws0)((w, kv) => w.updateCell(kv._1, kv._2))
           v.copy(workspace = ws.withEdges(r.edges), states = r.states)
         })
+        // the run may have materialized widget cells this client hasn't seen
+        ensureKnownCells(r.states.map(_.id))
         // focus the run cell's first value in the sidebar inspector
         for
           cid <- focus

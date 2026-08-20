@@ -56,6 +56,9 @@ object ApiClient:
     post[DiagnosticsRequest, DiagnosticsResponse]("/api/diagnostics", DiagnosticsRequest(id, source))
   def save(): Future[SaveResponse] =
     enqueue(() => postEmpty[SaveResponse]("/api/save"))
+  /** HTTP fallback for widget changes when the events socket is down. */
+  def setWidget(id: CellId, value: String): Future[RunResponse] =
+    enqueue(() => post[SetWidgetRequest, RunResponse]("/api/widget/set", SetWidgetRequest(id, value)))
 
   private def get[O: JsonValueCodec](path: String): Future[O] =
     dom.fetch(path).toFuture.flatMap(decode[O])
