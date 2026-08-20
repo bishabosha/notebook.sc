@@ -118,6 +118,18 @@
     .stdout-live { max-height: 10rem; border-left: 2px solid var(--accent); }
     .cell-head .elapsed { color: var(--accent); font-variant-numeric: tabular-nums; }
     .cell-head .duration-split { opacity: .65; font-size: .92em; }
+    .managed-badge { border: 1px solid var(--accent); border-radius: 999px; color: var(--accent);
+                     font-size: .68rem; padding: 0 .5rem; letter-spacing: .04em; }
+    .cell-widget { display: flex; gap: .6rem; align-items: center; padding: .35rem .2rem; }
+    .cell-widget .widget-label code { color: var(--accent); font-size: .85rem; }
+    .cell-widget select, .cell-widget input[type="text"] {
+      background: var(--panel); color: inherit; border: 1px solid var(--line);
+      border-radius: 6px; padding: .25rem .5rem; font-size: .85rem; min-width: 14rem; }
+    .cell-widget select:focus, .cell-widget input[type="text"]:focus {
+      outline: none; border-color: var(--accent); }
+    .cell-widget input[type="range"] { accent-color: var(--accent); min-width: 12rem; }
+    .widget-slider { display: flex; gap: .6rem; align-items: center; }
+    .widget-value { font-variant-numeric: tabular-nums; color: var(--accent); }
     .bindings { color: var(--muted); font-size: .8rem; margin-top: .3rem; }
     .cell-editor .cm-editor { border: 1px solid var(--line); border-radius: 6px;
                               font-size: 13px; background: var(--panel); }

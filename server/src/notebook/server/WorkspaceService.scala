@@ -111,15 +111,23 @@ final class WorkspaceService(
   }
 
   def removeCell(id: CellId): WorkspaceView = synchronized {
-    workspace = workspace.removeCell(id)
-    dag = dag.without(id)
-    states -= id
-    sessionOk -= id
-    kernel.request(KernelRequest.Invalidate(id))
+    // a cell's managed widget cells share its lifecycle
+    workspace.cells.filter(_.managedBy.contains(id)).map(_.id).foreach(dropCell)
+    dropCell(id)
     syncDeps()
     refreshStates()
     view
   }
+
+  private def dropCell(id: CellId): Unit =
+    sessionOk -= id
+    val dependents = dag.transitiveDependents(id)
+    sessionOk --= dependents
+    dependents.foreach(markStale)
+    workspace = workspace.removeCell(id)
+    dag = dag.without(id)
+    states -= id
+    kernel.request(KernelRequest.Invalidate(id))
 
   def moveNode(id: CellId, x: Double, y: Double): WorkspaceView = synchronized {
     val graph0 = workspace.layouts.graph.filterNot(_.id == id) :+ NodePos(id, x, y)
@@ -285,7 +293,10 @@ final class WorkspaceService(
           finally currentEval = None
         response match
           case ev: KernelResponse.Evaluated =>
-            dag = dag.withDependencies(cid, ev.dependsOn.toSet)
+            // a managed cell structurally depends on its owner (the kernel
+            // only reports binding references, and a widget cell has none)
+            dag = dag.withDependencies(cid, ev.dependsOn.toSet ++ cell.managedBy)
+            reconcileWidgets(cell, ev.widgets)
             val valNames = ev.bindings.map(_.name).toSet
             setState(
               CellState(
@@ -315,6 +326,75 @@ final class WorkspaceService(
             sessionOk = Set.empty // kernel restarted; session bindings are gone
             false
           case _ => false
+
+  /** Materialize the widgets a cell registered during evaluation as managed
+    * cells: create missing ones (right below the owner, in declaration
+    * order), refresh specs (a changed declaration resets the value to its
+    * default), drop registrations that disappeared. Managed cells are
+    * ordinary cells to the rest of the system — the value lives in their
+    * one-line source, so hashing, staleness, caching, serialization, and the
+    * inspector apply unchanged.
+    */
+  private def reconcileWidgets(owner: Cell, widgets: Vector[Widget]): Unit =
+    val keep = widgets.map(w => managedId(owner.id, w.name)).toSet
+    val orphaned = workspace.cells.filter(c => c.managedBy.contains(owner.id) && !keep(c.id))
+    orphaned.map(_.id).foreach(dropCell)
+    if widgets.isEmpty && orphaned.isEmpty then return
+    val ownerHash = currentHashes.getOrElse(owner.id, "")
+    var anchor = owner.id
+    widgets.foreach { w =>
+      val wid = managedId(owner.id, w.name)
+      workspace.cell(wid) match
+        case Some(c) =>
+          val specChanged = !c.widget.map(_.spec).contains(w.spec)
+          if specChanged then
+            val reset = WidgetSpec.sourceFor(w.name, w.spec, WidgetSpec.defaultValue(w.spec))
+            applySource(wid, reset)
+            publish(WsEvent.CellSourceChanged(wid, reset))
+          workspace = workspace.replaceCell(
+            workspace.cell(wid).get.copy(widget = Some(w), registeredUnder = Some(ownerHash))
+          )
+        case None =>
+          workspace = workspace.addCell(
+            Cell(
+              wid,
+              CellKind.Code,
+              WidgetSpec.sourceFor(w.name, w.spec, WidgetSpec.defaultValue(w.spec)),
+              managedBy = Some(owner.id),
+              widget = Some(w),
+              registeredUnder = Some(ownerHash)
+            ),
+            after = Some(anchor)
+          )
+      dag = dag.withDependencies(wid, dag.dependenciesOf(wid) + owner.id)
+      anchor = wid
+    }
+    refreshStates()
+  end reconcileWidgets
+
+  private def managedId(owner: CellId, name: String): CellId = s"$owner--$name"
+
+  /** Set a widget's value: rewrite the managed cell's one-line source and run
+    * it — a widget change IS an ordinary edit + run, cascading dependents.
+    */
+  def setWidget(id: CellId, value: String): Either[String, RunResponse] =
+    val prepared = synchronized {
+      workspace.cell(id) match
+        case None => Left(s"no such cell: $id")
+        case Some(c) =>
+          c.widget match
+            case None => Left(s"$id is not a widget cell")
+            case Some(w) =>
+              if !WidgetSpec.validate(w.spec, value) then
+                Left(s"invalid value for widget '${w.name}': $value")
+              else Right(WidgetSpec.sourceFor(w.name, w.spec, value))
+    }
+    prepared.flatMap { source =>
+      // push the rewrite so every client's workspace copy (and any control
+      // rendering the parsed value) tracks the new source
+      publish(WsEvent.CellSourceChanged(id, source))
+      run(id, Vector(CellSource(id, source)))
+    }
 
   private def markStale(cid: CellId): Unit =
     states.get(cid).foreach { s =>

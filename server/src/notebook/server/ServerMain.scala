@@ -281,7 +281,8 @@ object ServerMain:
       Api.save.serverLogic[Identity](_ =>
         try Right(service.save())
         catch case NonFatal(e) => Left(s"save failed: $e")
-      )
+      ),
+      Api.setWidget.serverLogic[Identity](r => service.setWidget(r.id, r.value))
     )
 
     // server-push channel: every event the hub publishes streams to each
@@ -301,8 +302,11 @@ object ServerMain:
             .map { text =>
               try
                 readFromString[WsCommand](text) match
-                  case WsCommand.CancelCell(id) => service.cancel(id)
-                  case WsCommand.RestartKernel  => service.restartKernel()
+                  case WsCommand.CancelCell(id)     => service.cancel(id)
+                  case WsCommand.RestartKernel      => service.restartKernel()
+                  case WsCommand.SetWidget(id, v)   =>
+                    // result states stream back as ordinary CellUpdated events
+                    service.setWidget(id, v)
               catch case NonFatal(_) => () // unknown command: ignore
               ()
             }
