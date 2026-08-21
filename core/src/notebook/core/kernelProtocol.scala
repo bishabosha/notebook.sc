@@ -16,9 +16,11 @@ object KernelProtocol:
     case Ping
     /** Evaluate a cell. The kernel discovers which existing bindings the
       * source references (compiler-parsed), imports only those, and reports
-      * them back so the server can maintain the DAG.
+      * them back so the server can maintain the DAG. `visible` restricts
+      * which cells' bindings may be imported (notebook-order scoping: only
+      * cells above); empty means unrestricted.
       */
-    case Eval(id: CellId, source: String)
+    case Eval(id: CellId, source: String, visible: Vector[CellId] = Vector.empty)
     /** Forget a cell's bindings (cell deleted). */
     case Invalidate(id: CellId)
     /** Drop all state; next evals start from scratch. */

@@ -574,3 +574,30 @@ class EvaluatorSuite extends munit.FunSuite:
         // managed var cell, so no self-loop
         assertEquals(ev.dependsOn, Vector("pk"))
       case other => fail(s"unexpected: $other")
+
+  test("notebook-order scoping: bindings resolve only from visible cells"):
+    evaluator.eval("below", "val onlyBelow = 99")
+    // unrestricted (empty visible): resolves as before
+    evaluator.eval("above", "onlyBelow + 1") match
+      case ev: Evaluated => assertEquals(ev.dependsOn, Vector("below"))
+      case other         => fail(s"unexpected: $other")
+    // restricted: 'below' is not visible -> the name does not resolve
+    evaluator.eval("above", "onlyBelow + 1", visible = Vector("a", "b")) match
+      case ef: EvalFailed => assert(ef.message.contains("compilation failed"), ef.message)
+      case other          => fail(s"expected failure, got: $other")
+
+  test("shadowed names fall back to an older visible owner"):
+    evaluator.eval("shadow1", "val shared = \"first\"")
+    evaluator.eval("shadow2", "val shared = \"second\"")
+    // shadow2 evaluated later and owns the head slot; restricting visibility
+    // to shadow1 resolves the older definer instead
+    evaluator.eval("reader", "shared", visible = Vector("shadow1")) match
+      case ev: Evaluated =>
+        assertEquals(ev.dependsOn, Vector("shadow1"))
+        assertEquals(ev.display, Some(DisplayValue.Atom("String", "first")))
+      case other => fail(s"unexpected: $other")
+    evaluator.eval("reader", "shared", visible = Vector("shadow1", "shadow2")) match
+      case ev: Evaluated =>
+        assertEquals(ev.dependsOn, Vector("shadow2"))
+        assertEquals(ev.display, Some(DisplayValue.Atom("String", "second")))
+      case other => fail(s"unexpected: $other")

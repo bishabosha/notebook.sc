@@ -61,12 +61,12 @@ final class KernelLoop(input: BufferedReader, output: PrintStream, evaluator: Ev
           future.cancel(true)
         case _ => ()
 
-    case KernelRequest.Eval(id, source) =>
+    case KernelRequest.Eval(id, source, visible) =>
       awaitEval()
       cancelRequested = false
       val task: Runnable = () =>
         val response =
-          try evaluator.eval(id, source, chunk => send(KernelResponse.StdoutChunk(id, chunk)))
+          try evaluator.eval(id, source, chunk => send(KernelResponse.StdoutChunk(id, chunk)), visible)
           catch case e: Throwable => KernelResponse.Crashed(s"kernel internal error: $e")
         Thread.interrupted() // clear a late interrupt: it must not leak into protocol writes
         if cancelRequested then

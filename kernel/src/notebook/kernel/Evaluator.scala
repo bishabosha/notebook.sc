@@ -70,8 +70,10 @@ final class Evaluator(
   private var generation = 0
   private var units = Map.empty[CellId, CellUnit]
   private var outDirs = Vector.empty[Path]
-  // binding name -> cell that most recently defined it
-  private var globalBindings = Map.empty[String, CellId]
+  // binding name -> owning cells, most recent evaluation first. A vector so
+  // notebook-order scoping can skip an owner the requesting cell must not
+  // see and still find an older visible definer of the same name.
+  private var globalBindings = Map.empty[String, Vector[CellId]]
 
   /** REPL-style incremental compilation for the default toolchain: earlier
     * generations resolve from the retained symbol table, so only the first
@@ -95,14 +97,22 @@ final class Evaluator(
 
   def invalidate(id: CellId): Unit =
     units -= id
-    globalBindings = globalBindings.filterNot((_, owner) => owner == id)
+    globalBindings = globalBindings.view
+      .mapValues(_.filterNot(_ == id))
+      .filter((_, owners) => owners.nonEmpty)
+      .toMap
 
   /** `onStdout` receives pieces of the cell's stdout as they are printed —
     * used to stream output while the evaluation is still running. The full
     * aggregated stdout is still returned in the response.
     */
-  def eval(id: CellId, source: String, onStdout: String => Unit = _ => ()): KernelResponse =
-    try evalImpl(id, source, onStdout)
+  def eval(
+      id: CellId,
+      source: String,
+      onStdout: String => Unit = _ => (),
+      visible: Vector[CellId] = Vector.empty
+  ): KernelResponse =
+    try evalImpl(id, source, onStdout, visible)
     catch case NonFatal(e) => KernelResponse.Crashed(s"kernel internal error: $e")
 
   /** Read a slice of an evaluated binding's live value; no re-execution — the
@@ -147,17 +157,28 @@ final class Evaluator(
         case Some(grid) => KernelResponse.Sliced(grid.rows, Vector.empty, total)
         case None       => KernelResponse.Sliced(Vector.empty, elems.map(Render.item), total)
 
-  private def evalImpl(id: CellId, source: String, onStdout: String => Unit): KernelResponse =
+  private def evalImpl(
+      id: CellId,
+      source: String,
+      onStdout: String => Unit,
+      visible: Vector[CellId]
+  ): KernelResponse =
     val started = System.nanoTime()
     val scan = DepScan.scan(source).getOrElse(DepScan.emptyScan)
 
-    val used = scan.referencedNames
-      .filter(globalBindings.contains)
-      .filter(n => globalBindings(n) != id)
-      .toVector
-      .sorted
+    // notebook-order scoping: resolve each referenced name to its most
+    // recently evaluated VISIBLE owner (empty `visible` = unrestricted)
+    val visibleSet = visible.toSet
+    def ownerFor(n: String): Option[CellId] =
+      globalBindings
+        .getOrElse(n, Vector.empty)
+        .filterNot(_ == id)
+        .find(owner => visible.isEmpty || visibleSet(owner))
+    val resolved: Map[String, CellId] =
+      scan.referencedNames.iterator.flatMap(n => ownerFor(n).map(n -> _)).toMap
+    val used = resolved.keys.toVector.sorted
     val importsByCell: Vector[(CellId, Vector[String])] =
-      used.groupBy(globalBindings(_)).toVector.sortBy(_._1)
+      used.groupBy(resolved(_)).toVector.sortBy(_._1)
     val importLines = importsByCell.map { (owner, names) =>
       s"import ${units(owner).objectName}.{${names.mkString(", ")}}"
     }
@@ -338,8 +359,14 @@ final class Evaluator(
           else (scan.definedNames ++ bindings.map(_.name)).distinct
 
         units = units.updated(id, CellUnit(id, objectName, outDir, exports))
-        globalBindings = globalBindings.filterNot((_, owner) => owner == id)
-          ++ exports.map(_ -> id)
+        globalBindings = {
+          val cleared = globalBindings.view
+            .mapValues(_.filterNot(_ == id))
+            .toMap
+          exports
+            .foldLeft(cleared)((m, n) => m.updated(n, id +: m.getOrElse(n, Vector.empty)))
+            .filter((_, owners) => owners.nonEmpty)
+        }
 
         val dependsOn = importsByCell.map(_._1)
 

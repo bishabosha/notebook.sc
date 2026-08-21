@@ -105,7 +105,10 @@ final class WorkspaceService(
     val myPos = layoutPos.getOrElse(id, Int.MaxValue)
 
     val included = mutable.LinkedHashSet.empty[CellId]
-    (closure(Set(id), Set.empty) - id).foreach(d => if defsBy.contains(d) then included += d)
+    // dag-seeded context obeys notebook-order visibility too: old edges may
+    // point below (recorded before scoping), and the kernel now refuses those
+    (closure(Set(id), Set.empty) - id)
+      .foreach(d => if defsBy.contains(d) && posOf(d) < myPos then included += d)
 
     val ownDefs = CellScan.defs(source)
     var changed = true
@@ -115,21 +118,21 @@ final class WorkspaceService(
       val provided = ownDefs ++ included.flatMap(defsBy)
       val unresolved = sourcesNow.flatMap(CellScan.refs).toSet -- provided
       for name <- unresolved do
-        val definers = ordered.filter(c => defsBy(c.id).contains(name))
-        // prefer the closest definer above the cell (the notebook mental
-        // model); fall back to the first definer anywhere
-        val pick = definers
-          .filter(c => posOf(c.id) < myPos)
-          .maxByOption(c => posOf(c.id))
-          .orElse(definers.headOption)
+        // definitions are visible only BELOW their cell: the closest definer
+        // above wins; a definer below is deliberately out of scope
+        val definers = ordered.filter(c =>
+          defsBy(c.id).contains(name) && posOf(c.id) < myPos
+        )
+        val pick = definers.maxByOption(c => posOf(c.id))
         // a half-typed identifier is an unresolved PREFIX of its target —
-        // include cells defining longer names it starts, so completions can
-        // offer them (bounded: two chars minimum)
+        // include cells above defining longer names it starts, so
+        // completions can offer them (bounded: two chars minimum)
         val prefixDefiners =
           if name.length < 2 then Vector.empty
           else
             ordered.filter(c =>
-              defsBy(c.id).exists(d => d.length > name.length && d.startsWith(name))
+              posOf(c.id) < myPos
+                && defsBy(c.id).exists(d => d.length > name.length && d.startsWith(name))
             )
         (pick.toVector ++ prefixDefiners).foreach { c =>
           if !included(c.id) then
@@ -156,12 +159,37 @@ final class WorkspaceService(
       sessionOk -= id
       sessionOk --= dag.transitiveDependents(id)
 
+  /** Cells strictly above `id` in notebook order — the binding-visibility
+    * scope the kernel enforces (a cell only sees definitions from cells
+    * above it). Cells absent from the layout count as below everything.
+    */
+  private def visibleAbove(id: CellId): Vector[CellId] =
+    val order = workspace.layouts.notebook
+    order.indexOf(id) match
+      case -1 => order // not in layout: sees the whole notebook
+      case i  => order.take(i)
+
+  /** Managed cells are hard-attached to their owner: an insert "after" the
+    * owner (or after one of its managed cells) lands below the whole run.
+    */
+  private def skipManagedRun(a: CellId): CellId =
+    val order = workspace.layouts.notebook
+    val owner = workspace.cell(a).flatMap(_.managedBy).getOrElse(a)
+    order.indexOf(owner) match
+      case -1 => a
+      case start =>
+        var i = start
+        while i + 1 < order.length
+          && workspace.cell(order(i + 1)).exists(_.managedBy.contains(owner))
+        do i += 1
+        order(i)
+
   def addCell(after: Option[CellId], kind: CellKind): WorkspaceView = synchronized {
     val id = workspace.freshId
     val source = kind match
       case CellKind.Code => ""
       case CellKind.Text => ""
-    workspace = workspace.addCell(Cell(id, kind, source), after)
+    workspace = workspace.addCell(Cell(id, kind, source), after.map(skipManagedRun))
     refreshStates()
     view
   }
@@ -409,7 +437,7 @@ final class WorkspaceService(
         publish(WsEvent.CellStarted(cid))
         currentEval = Some(cid)
         val response =
-          try kernel.request(KernelRequest.Eval(cid, cell.source))
+          try kernel.request(KernelRequest.Eval(cid, cell.source, visibleAbove(cid)))
           finally currentEval = None
         response match
           case ev: KernelResponse.Evaluated =>

@@ -51,21 +51,31 @@ object NotebookView:
       val order = v.workspace.layouts.notebook
       order.flatMap(v.workspace.cell) ++ v.workspace.cells.filterNot(c => order.contains(c.id))
     }
+    // managed cells are hard-attached to their owner: no insert point between
+    // a cell and a following managed cell (the server would skip past the run
+    // anyway)
+    val beforeManagedSig: Signal[Set[CellId]] = cellsSig.map { cs =>
+      cs.iterator
+        .zip(cs.iterator.drop(1))
+        .collect { case (c, next) if next.managedBy.isDefined => c.id }
+        .toSet
+    }
     div(
-      insertBar(after = None),
+      insertBar(after = None, hiddenSig = Signal.fromValue(false)),
       children <-- cellsSig.split(_.id) { (id, initial, cellSig) =>
         val stateSig = viewSig.map(_.states.find(_.id == id)).distinct
         div(
           cellEl(id, initial, cellSig, stateSig),
-          insertBar(after = Some(id))
+          insertBar(after = Some(id), hiddenSig = beforeManagedSig.map(_.contains(id)).distinct)
         )
       }
     )
 
   /** Slim divider offering to insert a cell at this position (visible on hover). */
-  private def insertBar(after: Option[CellId]): HtmlElement =
+  private def insertBar(after: Option[CellId], hiddenSig: Signal[Boolean]): HtmlElement =
     div(
       cls := "insert-bar",
+      display <-- hiddenSig.map(h => if h then "none" else ""),
       button("+ code", Main.keepFocus, onClick --> (_ => Main.refresh(ApiClient.addCell(after, CellKind.Code)))),
       button("+ text", Main.keepFocus, onClick --> (_ => Main.refresh(ApiClient.addCell(after, CellKind.Text))))
     )
