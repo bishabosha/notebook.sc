@@ -35,6 +35,21 @@ class WsEventSuite extends munit.FunSuite:
     roundtrip(WsEvent.CellUpdated(state))
   }
 
+  test("chart specs roundtrip verbatim") {
+    val spec = """{"$schema":"https://vega.github.io/schema/vega-lite/v5.json","mark":"line"}"""
+    val state = CellState(
+      id = "c5",
+      status = CellStatus.Ok,
+      hash = "ghi",
+      display = Some(DisplayValue.Chart(spec)),
+      bindings = Vector.empty,
+      stdout = "",
+      error = None,
+      durationMs = 1L
+    )
+    roundtrip(WsEvent.CellUpdated(state))
+  }
+
   test("foreign html displays roundtrip verbatim") {
     val page = """<!doctype html><html><body><script>let x = "a\"b";</script></body></html>"""
     val state = CellState(

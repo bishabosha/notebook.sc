@@ -29,6 +29,12 @@ enum DisplayValue:
   /** Rendered text/markdown, e.g. for text cells or println output. */
   case Markup(text: String)
 
+  /** A chart as a Vega-Lite specification (JSON text, data inlined). The
+    * semantic chart case: declarative data the frontend renders with its own
+    * vendored renderer and theme — no script, unlike [[Html]].
+    */
+  case Chart(spec: String)
+
   /** Foreign, self-contained HTML (library-emitted pages, e.g. chart reports).
     * The escape hatch of the display vocabulary: frontends must quarantine it
     * (sandboxed iframe, no same-origin), and it is excluded from slicing and

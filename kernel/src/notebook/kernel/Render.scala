@@ -26,6 +26,7 @@ object Render:
       val columns = v.columnNames.zip(v.columnTypeNames).map(TableColumn(_, _)).toVector
       val rows = v.rowStrings(0, MaxRows).map(_.toVector).toVector
       Table(columns, rows, v.len)
+    case v: ntdataframe.VegaChart => DisplayValue.Chart(v.spec)
     case notebook.kernel.Html(page) => DisplayValue.Html(page)
     case v: String  => Atom("String", v)
     case v: Char    => Atom("Char", v.toString)

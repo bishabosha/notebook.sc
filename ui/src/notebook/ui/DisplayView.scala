@@ -88,6 +88,8 @@ object DisplayView:
 
     case DisplayValue.Markup(text) => div(cls := "markup", text)
 
+    case DisplayValue.Chart(spec) => ChartView(spec)
+
     // foreign HTML is quarantined: no same-origin (scripts run against an
     // opaque origin, so they cannot touch the workspace UI or its API), and
     // visually marked so it never passes as native output

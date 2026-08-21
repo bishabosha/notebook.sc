@@ -452,7 +452,7 @@ object DataFrame:
   trait ExprAction:
     def apply(i: Int): Unit
 
-  private def compile[T](df: DataFrame[?], expr: Expr[?, T]): ExprFunc[T] =
+  private[ntdataframe] def compile[T](df: DataFrame[?], expr: Expr[?, T]): ExprFunc[T] =
     expr match {
       case ColRef(name) =>
         val idx = df.cols.indexWhere(_.name == name)
@@ -1253,6 +1253,15 @@ class DataFrame[T](
     val keysDf = DataFrame[K](kCols.result(), nGroups, kBuf.result())
     DataFrame.GroupByNImpl(outerDf, buckets, keysDf)
   end groupByRaw
+
+  /** Column metadata, for in-package consumers ([[DataFramePlot]]). */
+  private[ntdataframe] def colsMeta: IArray[Col[?]] = cols
+
+  /** Typed plotting: `df.plot.line(x = col.month, y = col.total, series =
+    * col.category)` builds a Vega-Lite spec ([[VegaChart]]) from column refs —
+    * see [[DataFramePlot]] for marks and options.
+    */
+  def plot: DataFramePlot[T] = DataFramePlot(this, "", -1, -1, 8)
 
   /** Column names in order — the read seam for external table renderers. */
   def columnNames: IArray[String] = cols.map(_.name)
