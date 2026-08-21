@@ -19,7 +19,14 @@ import scala.util.control.NonFatal
 object TastyBindings:
 
   final case class Member(name: String, kind: String)
-  final case class Members(valTypes: Map[String, notebook.core.TypeInfo], exports: Vector[Member])
+  final case class Members(
+      valTypes: Map[String, notebook.core.TypeInfo],
+      exports: Vector[Member],
+      /** writes to vars owned by OTHER cell generations, as
+        * (ownerObjectName, varName) — the DAG cannot see these
+        */
+      foreignVarWrites: Vector[(String, String)] = Vector.empty
+  )
 
   object Members:
     val empty: Members = Members(Map.empty, Vector.empty)
@@ -28,6 +35,12 @@ object TastyBindings:
     val moduleClassName = objectName + "$"
     val valTypes = mutable.Map.empty[String, notebook.core.TypeInfo]
     val exports = mutable.LinkedHashMap.empty[String, Member]
+    val foreignWrites = mutable.LinkedHashSet.empty[(String, String)]
+
+    def addForeignWrite(ownerName: String, varName: String): Unit =
+      val owner = ownerName.stripSuffix("$")
+      if owner.matches("""Cell_\w+_\d+""") && owner != objectName then
+        foreignWrites += ((owner, varName))
 
     // names starting with "__" are kernel instrumentation (__result, __display_*)
     def add(name: String, kind: String): Unit =
@@ -157,13 +170,25 @@ object TastyBindings:
               case td: TypeDef if owned(td.symbol) =>
                 if exported(td.symbol) && !td.symbol.flags.is(Flags.Synthetic) then add(td.name, "type")
                 super.traverseTree(tree)(owner)
+              case Assign(lhs, _) =>
+                // `x = 5` on a var imported from another cell generation
+                val sym = lhs.symbol
+                if !sym.isNoSymbol && !sym.maybeOwner.isNoSymbol then
+                  addForeignWrite(sym.maybeOwner.name, sym.name)
+                super.traverseTree(tree)(owner)
+              case Apply(sel @ Select(_, nm), _) if nm.endsWith("_=") =>
+                // the same write after dotc rewrites it to the setter
+                val sym = sel.symbol
+                if !sym.isNoSymbol && !sym.maybeOwner.isNoSymbol then
+                  addForeignWrite(sym.maybeOwner.name, nm.stripSuffix("_="))
+                super.traverseTree(tree)(owner)
               case _ =>
                 super.traverseTree(tree)(owner)
         tastys.foreach(t => traverser.traverseTree(t.ast)(t.ast.symbol))
 
     try
       TastyInspector.inspectAllTastyFiles(List(tastyFile.toString), Nil, classpath.toList)(inspector)
-      Members(valTypes.toMap, exports.values.toVector)
+      Members(valTypes.toMap, exports.values.toVector, foreignWrites.toVector)
     catch
       case NonFatal(e) =>
         System.err.println(s"[kernel] tasty inspection failed for $tastyFile: $e")

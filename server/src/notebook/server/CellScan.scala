@@ -1,0 +1,53 @@
+package notebook.server
+
+import scala.collection.mutable
+import scala.util.control.NonFatal
+
+import dotty.tools.dotc.ast.untpd
+import dotty.tools.dotc.core.Contexts.{Context, ContextBase}
+import dotty.tools.dotc.parsing.Parsers.Parser
+import dotty.tools.dotc.util.SourceFile
+
+/** Parse-level view of a cell for probe-context selection: the names it
+  * references and the names it defines at the top level. Mirrors the
+  * kernel's `DepScan` extraction (kept in sync by hand — the server does not
+  * depend on the kernel module).
+  */
+object CellScan:
+
+  /** Every identifier the source mentions. Noisy by design (locals, method
+    * names) — callers intersect with names other cells actually define.
+    */
+  def refs(source: String): Set[String] =
+    try
+      given Context = ContextBase().initialCtx.fresh
+      val sourceFile = SourceFile.virtual("<cell>", source)
+      val parser = Parser(sourceFile)(using summon[Context].withSource(sourceFile))
+      val stats = parser.blockStatSeq()
+      val out = mutable.Set.empty[String]
+      object collector extends untpd.UntypedTreeTraverser:
+        def traverse(tree: untpd.Tree)(using Context): Unit = tree match
+          case untpd.Ident(name) => out += name.toString
+          case _                 => traverseChildren(tree)
+      stats.foreach(collector.traverse)
+      out.toSet
+    catch case NonFatal(_) => Set.empty
+
+  /** Top-level definition names: vals, vars, defs, objects, classes, enums,
+    * type aliases, givens.
+    */
+  def defs(source: String): Set[String] =
+    try
+      given Context = ContextBase().initialCtx.fresh
+      val sourceFile = SourceFile.virtual("<cell>", source)
+      val parser = Parser(sourceFile)(using summon[Context].withSource(sourceFile))
+      parser
+        .blockStatSeq()
+        .collect {
+          case vd: untpd.ValDef                                      => vd.name.toString
+          case dd: untpd.DefDef if !dd.name.toString.startsWith("<") => dd.name.toString
+          case md: untpd.ModuleDef                                   => md.name.toString
+          case td: untpd.TypeDef                                     => td.name.toString
+        }
+        .toSet
+    catch case NonFatal(_) => Set.empty

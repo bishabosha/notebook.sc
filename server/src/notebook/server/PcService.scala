@@ -37,10 +37,11 @@ final class PcService(
   private var isolatedScalac: Option[Isolated.Scalac] = None
   private var pc: PresentationCompiler = create()
 
-  /** Upstream sources (dependencies-first) for a cell; wired to the workspace
-    * service after construction.
+  /** Context sources for a cell's probe (recorded DAG dependencies plus
+    * name-resolved definers of what the live source references); wired to the
+    * workspace service after construction.
     */
-  @volatile var contextProvider: CellId => Vector[String] = _ => Vector.empty
+  @volatile var contextProvider: (CellId, String) => Vector[String] = (_, _) => Vector.empty
 
   /** Swap classpath / Scala version / flags (deps or directives changed). */
   def updateToolchain(
@@ -217,7 +218,7 @@ final class PcService(
     val ResultSuffix = "\n)"
 
   private def probeOf(id: CellId, source: String): Probe =
-    val upstream = contextProvider(id)
+    val upstream = contextProvider(id, source)
     val sanitized = id.map(c => if c.isLetterOrDigit then c else '_')
     val header = s"object PcProbe_$sanitized {\n" +
       (if upstream.isEmpty then "" else upstream.mkString("", "\n", "\n"))

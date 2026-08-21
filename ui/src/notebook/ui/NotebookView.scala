@@ -242,6 +242,98 @@ object NotebookView:
             Main.keepFocus,
             onClick --> (_ => send((latest().toIntOption.getOrElse(0) + 1).toString))
           )
+        case WidgetSpec.Form(formFields) => formControl(w.name, formFields, valueSig, latest, send)
+        case WidgetSpec.ReactiveVar(tpe) =>
+          span(cls := "widget-note", s"reactive var · ${shortTypeName(tpe)}")
+    )
+
+  /** Display-only shortening of the macro-captured (fully qualified) type in
+    * a reactive var's spec — the FQN belongs in the generated source, not on
+    * screen (`scala.collection.immutable.Vector[scala.Predef.String]` →
+    * `Vector[String]`).
+    */
+  private def shortTypeName(tpe: String): String =
+    tpe.replaceAll("""[A-Za-z_][A-Za-z0-9_]*\.""", "")
+
+  /** A form: field edits stay local to the control; submit sends the whole
+    * value atomically, so dependents re-run once with a consistent snapshot.
+    */
+  private def formControl(
+      name: String,
+      formFields: Vector[FormField],
+      valueSig: Signal[String],
+      latest: () => String,
+      send: String => Unit
+  ): HtmlElement =
+    // raw element handles per field: read on submit, write on external change
+    var elems = Map.empty[String, org.scalajs.dom.Element]
+    def readOf(el: org.scalajs.dom.Element): String = el match
+      case i: org.scalajs.dom.html.Input  => i.value
+      case s: org.scalajs.dom.html.Select => s.value
+      case _                              => ""
+    def writeTo(el: org.scalajs.dom.Element, v: String): Unit = el match
+      case i: org.scalajs.dom.html.Input  => i.value = v
+      case s: org.scalajs.dom.html.Select => s.value = v
+      case _                              => ()
+
+    def fieldEl(f: FormField): HtmlElement =
+      val init = WidgetSpec
+        .decodeFields(latest())
+        .getOrElse(f.name, WidgetSpec.defaultValue(FieldSpec.widen(f.spec)))
+      val localSlider = Var(init)
+      val control: HtmlElement = f.spec match
+        case FieldSpec.Select(options, _) =>
+          select(
+            options.map(o => option(value := o, o)),
+            onMountCallback { ctx =>
+              writeTo(ctx.thisNode.ref, init)
+              elems += f.name -> ctx.thisNode.ref
+            }
+          )
+        case FieldSpec.TextInput(_) =>
+          input(
+            typ := "text",
+            onMountCallback { ctx =>
+              writeTo(ctx.thisNode.ref, init)
+              elems += f.name -> ctx.thisNode.ref
+            }
+          )
+        case FieldSpec.IntSlider(min, max, step, _) =>
+          div(
+            cls := "widget-slider",
+            input(
+              typ := "range",
+              minAttr := min.toString,
+              maxAttr := max.toString,
+              stepAttr := step.toString,
+              onMountCallback { ctx =>
+                writeTo(ctx.thisNode.ref, init)
+                elems += f.name -> ctx.thisNode.ref
+              },
+              onInput.mapToValue --> localSlider // local display only, no send
+            ),
+            span(cls := "widget-value", child.text <-- localSlider.signal)
+          )
+      div(cls := "form-field", span(cls := "widget-label", code(f.name)), control)
+
+    def submit(): Unit =
+      send(
+        WidgetSpec.encodeFields(
+          formFields.map(f => f.name -> elems.get(f.name).map(readOf).getOrElse(""))
+        )
+      )
+
+    div(
+      cls := "widget-form",
+      formFields.map(fieldEl),
+      button("submit", cls := "form-submit", Main.keepFocus, onClick --> (_ => submit())),
+      // a submit from elsewhere (another client) resets fields not being edited
+      valueSig --> { encoded =>
+        val vals = WidgetSpec.decodeFields(encoded)
+        elems.foreach { (n, el) =>
+          if org.scalajs.dom.document.activeElement != el then vals.get(n).foreach(writeTo(el, _))
+        }
+      }
     )
 
   private def fmtMs(ms: Long): String =
@@ -346,6 +438,7 @@ object NotebookView:
     div(
       if state.stdout.nonEmpty then div(cls := "output stdout", pre(state.stdout)) else emptyNode,
       state.error.map(e => div(cls := "output error", e)).getOrElse(emptyNode),
+      state.warnings.map(w => div(cls := "output warning", s"⚠ $w")),
       if entries.nonEmpty then
         div(
           cls := "cell-vars",

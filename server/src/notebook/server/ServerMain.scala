@@ -246,7 +246,7 @@ object ServerMain:
     val service = WorkspaceService(filePath, kernel, pc, workspace, onToolchainChanged, hub.publish)
     // cross-cell context for completions/hover/diagnostics comes from sources
     // + the persisted DAG, so it works before anything has been evaluated
-    pc.contextProvider = service.upstreamSources
+    pc.contextProvider = service.probeContext
 
     val api: List[ServerEndpoint[Any, Identity]] = List(
       Api.workspace.serverLogic[Identity](_ => Right(service.view)),

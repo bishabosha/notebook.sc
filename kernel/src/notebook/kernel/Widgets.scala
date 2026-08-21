@@ -1,6 +1,6 @@
 package notebook.kernel
 
-import notebook.core.{Widget, WidgetSpec}
+import notebook.core.{FieldSpec, FormField, Widget, WidgetSpec}
 
 /** Cell-facing widget declarations. Registering is a runtime side effect of
   * evaluating the cell; the system then materializes a managed cell that
@@ -38,6 +38,50 @@ object Widgets:
     */
   def button(name: String, label: String = "apply"): Unit =
     WidgetRuntime.register(Widget(name, WidgetSpec.Button(label)))
+
+  /** A group of fields submitted atomically as one named-tuple value:
+    * {{{
+    * Widgets.form("rule")(
+    *   Widgets.field.text("pattern"),
+    *   Widgets.field.select("category", cats)
+    * )
+    * // downstream: rule.pattern, rule.category
+    * }}}
+    * Field edits stay local to the control; only submit sends the change, so
+    * dependents re-run exactly once per submission with a consistent
+    * snapshot — submit gating without a separate button.
+    */
+  def form(name: String)(fields: FormField*): Unit =
+    require(fields.nonEmpty, s"form '$name' needs at least one field")
+    fields.foreach(f =>
+      require(
+        f.name.matches("[A-Za-z_][A-Za-z0-9_]*"),
+        s"form field name must be a plain identifier: '${f.name}'"
+      )
+    )
+    val names = fields.map(_.name)
+    require(
+      names.distinct == names,
+      s"form '$name' has duplicate fields: ${names.diff(names.distinct).mkString(", ")}"
+    )
+    WidgetRuntime.register(Widget(name, WidgetSpec.Form(fields.toVector)))
+
+  /** Field constructors for [[form]] — same controls as the standalone
+    * widgets, minus button (a form's submit is intrinsic).
+    */
+  object field:
+    def text(name: String, default: String = ""): FormField =
+      FormField(name, FieldSpec.TextInput(default))
+
+    def select(name: String, options: Seq[String], default: String = ""): FormField =
+      val d =
+        if default.nonEmpty && options.contains(default) then default
+        else options.headOption.getOrElse("")
+      FormField(name, FieldSpec.Select(options.toVector, d))
+
+    def slider(name: String, min: Int, max: Int, default: Int, step: Int = 1): FormField =
+      require(min <= max, s"slider field '$name': min $min > max $max")
+      FormField(name, FieldSpec.IntSlider(min, max, step.max(1), default.max(min).min(max)))
 
 /** Collects registrations while a cell's wrapper object initializes. The
   * kernel evaluates on one thread, so a plain buffer scoped by begin/end is

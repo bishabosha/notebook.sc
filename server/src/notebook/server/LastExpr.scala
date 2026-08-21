@@ -2,6 +2,7 @@ package notebook.server
 
 import scala.util.control.NonFatal
 
+import dotty.tools.dotc.ast.untpd
 import dotty.tools.dotc.core.Contexts.{Context, ContextBase}
 import dotty.tools.dotc.parsing.Parsers.Parser
 import dotty.tools.dotc.util.SourceFile
@@ -20,6 +21,9 @@ object LastExpr:
       val parser = Parser(sourceFile)(using summon[Context].withSource(sourceFile))
       val stats = parser.blockStatSeq()
       stats.lastOption.collect {
-        case t if t.isTerm && t.span.exists => (t.span.start, t.span.end)
+        // must mirror DepScan: an Assign wrapped in the capture parens would
+        // read as a one-field named tuple `(x = 47)`
+        case t if t.isTerm && !t.isInstanceOf[untpd.Assign] && t.span.exists =>
+          (t.span.start, t.span.end)
       }
     catch case NonFatal(_) => None

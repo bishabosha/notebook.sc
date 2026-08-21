@@ -11,7 +11,13 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("evaluates a cell and reports its bindings"):
     evaluator.eval("a", "val x = 21\nval greeting = \"hello\"") match
-      case Evaluated(id, bindings, display, used, deps, stdout, _, _, _, _, _, _, _, _) =>
+      case ev: Evaluated =>
+        val id = ev.id
+        val bindings = ev.bindings
+        val display = ev.display
+        val used = ev.usedNames
+        val deps = ev.dependsOn
+        val stdout = ev.stdout
         assertEquals(id, "a")
         assertEquals(bindings.map(_.name).sorted, Vector("greeting", "x"))
         assertEquals(bindings.map(b => b.name -> b.tpe.short).toMap, Map("x" -> "Int", "greeting" -> "String"))
@@ -20,7 +26,8 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("binding types come from TASTy, not erased signatures"):
     evaluator.eval("types", "case class Rec(label: String, n: Int)\nval recs = Vector(Rec(\"a\", 1))\nval pairs = Map(1 -> List(\"x\"))") match
-      case Evaluated(_, bindings, _, _, _, _, _, _, _, _, _, _, _, _) =>
+      case ev: Evaluated =>
+        val bindings = ev.bindings
         val types = bindings.map(b => b.name -> b.tpe.short).toMap
         assertEquals(types.get("recs"), Some("Vector[Rec]"))
         assertEquals(types.get("pairs"), Some("Map[Int, List[String]]"))
@@ -28,7 +35,11 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("dependent cell sees upstream bindings and reports the edge"):
     evaluator.eval("b", "val y = x * 2\ny") match
-      case Evaluated(_, bindings, display, used, deps, _, _, _, _, _, _, _, _, _) =>
+      case ev: Evaluated =>
+        val bindings = ev.bindings
+        val display = ev.display
+        val used = ev.usedNames
+        val deps = ev.dependsOn
         assertEquals(deps, Vector("a"))
         assert(used.contains("x"))
         assertEquals(display, Some(DisplayValue.Atom("Int", "42")))
@@ -36,13 +47,17 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("stdout is captured, not leaked"):
     evaluator.eval("c", """println("side effect")""") match
-      case Evaluated(_, _, _, _, _, stdout, _, _, _, _, _, _, _, _) => assertEquals(stdout.trim, "side effect")
+      case ev: Evaluated =>
+        val stdout = ev.stdout
+        assertEquals(stdout.trim, "side effect")
       case other                               => fail(s"unexpected: $other")
 
   test("re-evaluation shadows previous generation"):
     evaluator.eval("a", "val x = 100")
     evaluator.eval("b", "val y = x * 2\ny") match
-      case Evaluated(_, _, display, _, deps, _, _, _, _, _, _, _, _, _) =>
+      case ev: Evaluated =>
+        val display = ev.display
+        val deps = ev.dependsOn
         assertEquals(display, Some(DisplayValue.Atom("Int", "200")))
         assertEquals(deps, Vector("a"))
       case other => fail(s"unexpected: $other")
@@ -61,7 +76,8 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("collections of case classes render as tables"):
     evaluator.eval("t", "case class P(name: String, n: Int)\nSeq(P(\"a\", 1), P(\"b\", 2))") match
-      case Evaluated(_, _, Some(DisplayValue.Table(cols, rows, total)), _, _, _, _, _, _, _, _, _, _, _) =>
+      case ev: Evaluated if ev.display.exists(_.isInstanceOf[DisplayValue.Table]) =>
+        val DisplayValue.Table(cols, rows, total) = ev.display.get: @unchecked
         assertEquals(cols.map(_.name), Vector("name", "n"))
         assertEquals(rows, Vector(Vector("a", "1"), Vector("b", "2")))
         assertEquals(total, 2)
@@ -75,7 +91,8 @@ class EvaluatorSuite extends munit.FunSuite:
         |val frame = ntdataframe.DataFrame.from(people)
         |frame""".stripMargin
     ) match
-      case Evaluated(_, _, Some(DisplayValue.Table(cols, rows, total)), _, _, _, _, _, _, _, _, _, _, _) =>
+      case ev: Evaluated if ev.display.exists(_.isInstanceOf[DisplayValue.Table]) =>
+        val DisplayValue.Table(cols, rows, total) = ev.display.get: @unchecked
         assertEquals(cols.map(_.name), Vector("name", "age"))
         assertEquals(total, 60)
         assertEquals(rows.length, 50)
@@ -90,14 +107,16 @@ class EvaluatorSuite extends munit.FunSuite:
 
   test("Html-wrapped strings display as foreign html"):
     evaluator.eval("html", """notebook.kernel.Html("<h1>chart</h1>")""") match
-      case Evaluated(_, _, display, _, _, _, _, _, _, _, _, _, _, _) =>
+      case ev: Evaluated =>
+        val display = ev.display
         assertEquals(display, Some(DisplayValue.Html("<h1>chart</h1>")))
       case other => fail(s"unexpected: $other")
 
   test("Html renders foreign even without static type information"):
     evaluator.eval("htmlDyn", """val page: Any = notebook.kernel.Html("<p>x</p>")
                                 |page""".stripMargin) match
-      case Evaluated(_, _, display, _, _, _, _, _, _, _, _, _, _, _) =>
+      case ev: Evaluated =>
+        val display = ev.display
         assertEquals(display, Some(DisplayValue.Html("<p>x</p>")))
       case other => fail(s"unexpected: $other")
 
@@ -409,4 +428,149 @@ class EvaluatorSuite extends munit.FunSuite:
       case ev: Evaluated =>
         assertEquals(ev.bindings.map(_.name), Vector("category"))
         assertEquals(ev.bindings.head.tpe.short, "String")
+      case other => fail(s"unexpected: $other")
+
+  test("form declarations register with typed fields"):
+    val src =
+      """notebook.kernel.Widgets.form("rule")(
+        |  notebook.kernel.Widgets.field.text("pattern"),
+        |  notebook.kernel.Widgets.field.select("category", List("food", "rent"))
+        |)
+        |val fmarker = 1
+        |""".stripMargin
+    evaluator.eval("wf", src) match
+      case ev: Evaluated =>
+        assertEquals(ev.widgets.map(_.name), Vector("rule"))
+        ev.widgets.head.spec match
+          case notebook.core.WidgetSpec.Form(fields) =>
+            assertEquals(fields.map(_.name), Vector("pattern", "category"))
+          case other => fail(s"not a form: $other")
+      case other => fail(s"unexpected: $other")
+
+  test("a form's managed-cell source evaluates to a named tuple"):
+    val form = notebook.core.WidgetSpec.Form(
+      Vector(
+        notebook.core.FormField("pattern", notebook.core.FieldSpec.TextInput("")),
+        notebook.core.FormField("weight", notebook.core.FieldSpec.IntSlider(0, 9, 1, 3))
+      )
+    )
+    val value = notebook.core.WidgetSpec.encodeFields(Seq("pattern" -> "x\"y", "weight" -> "7"))
+    val src = notebook.core.WidgetSpec.sourceFor("rule", form, value)
+    evaluator.eval("wf--rule", src) match
+      case ev: Evaluated =>
+        assertEquals(ev.bindings.map(_.name), Vector("rule"))
+      case other => fail(s"unexpected: $other")
+    evaluator.eval("wfuse", "val chosen = rule.pattern + \"/\" + rule.weight\nchosen") match
+      case ev: Evaluated =>
+        assertEquals(ev.display, Some(DisplayValue.Atom("String", "x\"y/7")))
+      case other => fail(s"unexpected: $other")
+
+  test("reactive vars: declare, read via managed source, set reports the write"):
+    evaluator.eval("rv", "notebook.kernel.Vars.reactive(\"counter\", List(1, 2))") match
+      case ev: Evaluated =>
+        assertEquals(ev.widgets.map(_.name), Vector("counter"))
+        assertEquals(ev.widgets.head.spec, notebook.core.WidgetSpec.ReactiveVar("scala.collection.immutable.List[scala.Int]"))
+      case other => fail(s"unexpected: $other")
+    val managedSrc = notebook.core.WidgetSpec
+      .sourceFor("counter", notebook.core.WidgetSpec.ReactiveVar("scala.collection.immutable.List[scala.Int]"), "")
+    evaluator.eval("rv--counter", managedSrc) match
+      case ev: Evaluated => assertEquals(ev.bindings.map(_.name), Vector("counter"))
+      case other         => fail(s"unexpected: $other")
+    evaluator.eval("rvwrite", "notebook.kernel.Vars.update[List[Int]](\"counter\", 3 :: _)\nval done = true") match
+      case ev: Evaluated => assertEquals(ev.varWrites, Vector("counter"))
+      case other         => fail(s"unexpected: $other")
+    // the managed cell re-read sees the updated value
+    evaluator.eval("rv--counter", managedSrc) match
+      case ev: Evaluated =>
+        assert(ev.bindings.head.display.toString.contains("3"), ev.bindings.head.display.toString)
+      case other => fail(s"unexpected: $other")
+
+  test("writing an upstream cell's var raises a warning"):
+    evaluator.eval("vo", "var counterVar = 1")
+    evaluator.eval("vw", "counterVar = 5\nval touched = counterVar") match
+      case ev: Evaluated =>
+        assert(ev.warnings.nonEmpty, "expected a cross-cell var write warning")
+        assert(ev.warnings.head.contains("counterVar"), ev.warnings.head)
+        assert(ev.warnings.head.contains("'vo'"), ev.warnings.head)
+      case other => fail(s"unexpected: $other")
+
+  test("compound assignment to an upstream var also warns"):
+    evaluator.eval("vw2", "counterVar += 1\nval touched2 = counterVar") match
+      case ev: Evaluated =>
+        assert(ev.warnings.nonEmpty, "expected a warning for +=")
+      case other => fail(s"unexpected: $other")
+
+  test("cells mutating their own vars do not warn"):
+    evaluator.eval("vown", "var local = 0\nlocal += 41\nval r = local + 1") match
+      case ev: Evaluated => assertEquals(ev.warnings, Vector.empty)
+      case other         => fail(s"unexpected: $other")
+
+  test("reactive var handle: typed writes and an automatic writer edge"):
+    evaluator.eval("rvh", "val gauge = notebook.kernel.Vars.reactive(\"gauge\", 10)") match
+      case ev: Evaluated =>
+        assertEquals(ev.widgets.map(_.name), Vector("gauge"))
+        val handle = ev.bindings.find(_.name == "gauge")
+        assert(handle.exists(_.tpe.short.contains("ReactiveVar[Int]")), handle.map(_.tpe.short).toString)
+      case other => fail(s"unexpected: $other")
+    // writer references the handle binding — no name string, no type param,
+    // and the dependency on the declaring cell comes from ordinary scanning
+    evaluator.eval("rvhw", "gauge.update(_ + 5)\nval bumped = true") match
+      case ev: Evaluated =>
+        assertEquals(ev.varWrites, Vector("gauge"))
+        assertEquals(ev.dependsOn, Vector("rvh"))
+      case other => fail(s"unexpected: $other")
+    // typed misuse fails at compile time, not at runtime
+    evaluator.eval("rvhbad", "gauge.update(_ :+ \"nope\")") match
+      case _: EvalFailed => ()
+      case other         => fail(s"expected a compile error, got: $other")
+
+  test("a trailing assignment is not captured as a named tuple"):
+    evaluator.eval("assignEnd", "var testWrite = 23\ntestWrite = 47") match
+      case ev: Evaluated =>
+        assertEquals(ev.display, None)
+        assertEquals(ev.resultType, None)
+        assertEquals(ev.bindings.map(_.name), Vector("testWrite"))
+      case other => fail(s"unexpected: $other")
+    // a real trailing read still captures normally
+    evaluator.eval("assignEnd", "var testWrite = 23\ntestWrite = 47\ntestWrite") match
+      case ev: Evaluated =>
+        assertEquals(ev.display, Some(DisplayValue.Atom("Int", "47")))
+      case other => fail(s"unexpected: $other")
+    // and an intentional named-tuple result is untouched
+    evaluator.eval("ntEnd", "val n = 5\n(testValue = n)") match
+      case ev: Evaluated =>
+        assert(ev.resultType.exists(_.short.contains("testValue")), ev.resultType.toString)
+      case other => fail(s"unexpected: $other")
+
+  test("writing an unchanged value does not propagate"):
+    evaluator.eval("cv", "val cvh = notebook.kernel.Vars.reactive(\"conv\", 56)")
+    evaluator.eval("cvw", "cvh.set(56)\nval same = true") match
+      case ev: Evaluated => assertEquals(ev.varWrites, Vector.empty)
+      case other         => fail(s"unexpected: $other")
+    evaluator.eval("cvw", "cvh.set(57)\nval bumped = true") match
+      case ev: Evaluated => assertEquals(ev.varWrites, Vector("conv"))
+      case other         => fail(s"unexpected: $other")
+    // and back-to-back: second identical write in a fresh eval stays silent
+    evaluator.eval("cvw", "cvh.set(57)\nval again = true") match
+      case ev: Evaluated => assertEquals(ev.varWrites, Vector.empty)
+      case other         => fail(s"unexpected: $other")
+
+  test("writer cells read through the handle: peek/updateAndGet, no binding edge"):
+    evaluator.eval("pk", "val ph = notebook.kernel.Vars.reactive(\"pkv\", 10)")
+    // multi-step read-modify-write: local seeded from peek, one final set
+    val src =
+      """var acc0 = ph.peek
+        |acc0 += 5
+        |acc0 *= 2
+        |ph.set(acc0)
+        |val result = ph.updateAndGet(_ + 1)
+        |result
+        |""".stripMargin
+    evaluator.eval("pkw", src) match
+      case ev: Evaluated =>
+        assertEquals(ev.display, Some(DisplayValue.Atom("Int", "31")))
+        assertEquals(ev.varWrites, Vector("pkv"))
+        // depends only on the declarer (handle binding) — never on the
+        // managed var cell, so no self-loop
+        assertEquals(ev.dependsOn, Vector("pk"))
       case other => fail(s"unexpected: $other")

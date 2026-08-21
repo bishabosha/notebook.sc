@@ -88,7 +88,9 @@ final case class CellState(
       * compile phase and execution phase, in milliseconds
       */
     compileMs: Long = 0L,
-    execMs: Long = 0L
+    execMs: Long = 0L,
+    /** non-fatal findings (e.g. cross-cell `var` writes the DAG cannot see) */
+    warnings: Vector[String] = Vector.empty
 )
 
 object CellState:

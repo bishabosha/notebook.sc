@@ -23,6 +23,51 @@ class WidgetModelSuite extends munit.FunSuite:
     assert(WidgetSpec.validate(WidgetSpec.TextInput(""), "anything at all"))
     assert(WidgetSpec.validate(WidgetSpec.Button("apply"), "3"))
 
+  val form = WidgetSpec.Form(
+    Vector(
+      FormField("pattern", FieldSpec.TextInput("")),
+      FormField("category", FieldSpec.Select(Vector("food", "rent"), "food")),
+      FormField("weight", FieldSpec.IntSlider(0, 10, 1, 5))
+    )
+  )
+
+  test("form fields encode/decode round-trip, hostile values included"):
+    val values = Seq(
+      "pattern" -> "line\nbreak \\ and = sign",
+      "category" -> "rent",
+      "weight" -> "7"
+    )
+    val encoded = WidgetSpec.encodeFields(values)
+    assertEquals(WidgetSpec.decodeFields(encoded), values.toMap)
+
+  test("form sourceFor emits a named-tuple binding and parseValue inverts it"):
+    val value = WidgetSpec.encodeFields(
+      Seq("pattern" -> "TESCO \"metro\", (aisle)", "category" -> "rent", "weight" -> "3")
+    )
+    val src = WidgetSpec.sourceFor("rule", form, value)
+    assert(
+      src.startsWith("val rule: (pattern: String, category: String, weight: Int) = ("),
+      src
+    )
+    assertEquals(WidgetSpec.parseValue("rule", form, src), Some(value))
+
+  test("form default value and validation"):
+    val d = WidgetSpec.defaultValue(form)
+    assert(WidgetSpec.validate(form, d))
+    val bad = WidgetSpec.encodeFields(Seq("pattern" -> "x", "category" -> "nope", "weight" -> "3"))
+    assert(!WidgetSpec.validate(form, bad))
+    val missing = WidgetSpec.encodeFields(Seq("pattern" -> "x"))
+    assert(!WidgetSpec.validate(form, missing))
+
+  test("reactive var sourceFor reads the kernel store; not UI-settable"):
+    val spec = WidgetSpec.ReactiveVar("List[Int]")
+    assertEquals(
+      WidgetSpec.sourceFor("acc", spec, ""),
+      "val acc: List[Int] = notebook.kernel.Vars.get[List[Int]](\"acc\")"
+    )
+    assert(!WidgetSpec.validate(spec, "anything"))
+    assertEquals(WidgetSpec.parseValue("acc", spec, "whatever"), None)
+
   test("workspace round-trips widget cells through the file format"):
     val widget = Widget("category", WidgetSpec.Select(Vector("food", "rent"), "food"))
     val ws = Workspace(
@@ -35,6 +80,22 @@ class WidgetModelSuite extends munit.FunSuite:
           WidgetSpec.sourceFor("category", widget.spec, "food"),
           managedBy = Some("c1"),
           widget = Some(widget),
+          registeredUnder = Some("abcd1234")
+        ),
+        Cell(
+          "c1--rule",
+          CellKind.Code,
+          WidgetSpec.sourceFor("rule", form, WidgetSpec.defaultValue(form)),
+          managedBy = Some("c1"),
+          widget = Some(Widget("rule", form)),
+          registeredUnder = Some("abcd1234")
+        ),
+        Cell(
+          "c1--acc",
+          CellKind.Code,
+          WidgetSpec.sourceFor("acc", WidgetSpec.ReactiveVar("Int"), ""),
+          managedBy = Some("c1"),
+          widget = Some(Widget("acc", WidgetSpec.ReactiveVar("Int"))),
           registeredUnder = Some("abcd1234")
         )
       ),

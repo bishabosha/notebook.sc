@@ -44,7 +44,11 @@ object DepScan:
           case _                 => traverseChildren(tree)
       stats.foreach(collector.traverse)
       val lastExpr = stats.lastOption.collect {
-        case t if t.isTerm && t.span.exists => (t.span.start, t.span.end)
+        // an Assign is a term, but wrapping `x = 47` in the capture parens
+        // reads as a one-field NAMED TUPLE `(x = 47)` — and its value is
+        // Unit anyway, so a trailing assignment is simply not captured
+        case t if t.isTerm && !t.isInstanceOf[untpd.Assign] && t.span.exists =>
+          (t.span.start, t.span.end)
       }
       val valNames = stats.collect {
         case vd: untpd.ValDef

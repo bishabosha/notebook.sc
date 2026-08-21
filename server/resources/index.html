@@ -130,6 +130,14 @@
     .cell-widget input[type="range"] { accent-color: var(--accent); min-width: 12rem; }
     .widget-slider { display: flex; gap: .6rem; align-items: center; }
     .widget-value { font-variant-numeric: tabular-nums; color: var(--accent); }
+    .cell-widget:has(.widget-form) { align-items: flex-start; }
+    .widget-form { display: flex; flex-direction: column; gap: .45rem;
+                   border: 1px solid var(--line); border-radius: 8px; padding: .6rem .8rem; }
+    .form-field { display: flex; gap: .6rem; align-items: center; }
+    .form-field .widget-label { min-width: 8rem; text-align: right; }
+    .form-submit { align-self: flex-end; border-color: var(--accent); color: var(--accent); }
+    .widget-note { color: var(--muted); font-size: .85rem; }
+    .output.warning { color: #d9a03f; padding: .4rem .6rem; white-space: pre-wrap; }
     .bindings { color: var(--muted); font-size: .8rem; margin-top: .3rem; }
     .cell-editor .cm-editor { border: 1px solid var(--line); border-radius: 6px;
                               font-size: 13px; background: var(--panel); }

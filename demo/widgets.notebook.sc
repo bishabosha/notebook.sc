@@ -166,9 +166,166 @@
       managedBy = null,
       widget = null,
       registeredUnder = null
+    ),
+    (
+      id = "c14",
+      kind = (
+        Text = null
+      ),
+      source = "## Forms\n\nA form is **one widget with several fields**: edits stay local to the control, and only *submit* sends the value — one atomic named-tuple update, so dependents re-run exactly once with a consistent snapshot. Submit gating without a separate button.",
+      managedBy = null,
+      widget = null,
+      registeredUnder = null
+    ),
+    (
+      id = "c15",
+      kind = (
+        Code = null
+      ),
+      source = "notebook.kernel.Widgets.form(\"order\")(\n  notebook.kernel.Widgets.field.select(\"item\", List(\"espresso\", \"flat white\", \"cortado\")),\n  notebook.kernel.Widgets.field.slider(\"qty\", min = 1, max = 12, default = 2),\n  notebook.kernel.Widgets.field.text(\"note\", default = \"to go\")\n)",
+      managedBy = null,
+      widget = null,
+      registeredUnder = null
+    ),
+    (
+      id = "c15--order",
+      kind = (
+        Code = null
+      ),
+      source = "val order: (item: String, qty: Int, note: String) = (item = \"flat white\", qty = 1, note = \"typed handles\")",
+      managedBy = "c15",
+      widget = (
+        name = "order",
+        spec = (
+          Form = (
+            fields = Vector(
+              (
+                name = "item",
+                spec = (
+                  Select = (
+                    options = Vector(
+                      "espresso",
+                      "flat white",
+                      "cortado"
+                    ),
+                    default = "espresso"
+                  )
+                )
+              ),
+              (
+                name = "qty",
+                spec = (
+                  IntSlider = (
+                    min = 1,
+                    max = 12,
+                    step = 1,
+                    default = 2
+                  )
+                )
+              ),
+              (
+                name = "note",
+                spec = (
+                  TextInput = (
+                    default = "to go"
+                  )
+                )
+              )
+            )
+          )
+        )
+      ),
+      registeredUnder = "e481ae108a637a54"
+    ),
+    (
+      id = "c16",
+      kind = (
+        Code = null
+      ),
+      source = "val receipt = s\"${order.qty} × ${order.item} (${order.note})\"\nreceipt",
+      managedBy = null,
+      widget = null,
+      registeredUnder = null
+    ),
+    (
+      id = "c17",
+      kind = (
+        Text = null
+      ),
+      source = "## Reactive vars\n\n`Vars.reactive` is the DAG-honest cross-cell `var`: the value materializes downstream in a managed cell (like a widget without a control), and writes are *transactions* — after the writing cell's cascade, the var's cell and its dependents re-run. The declaration returns a **typed write handle**; writers reference the handle binding, so they get a real dependency on the declaring cell and type errors are compile errors.\n\n**Reading**: reactive readers use the exported binding (`orderLog`) — they re-run on change. **Writers that need the current value read through the handle**: `peek` (no dependency, so no self-loop), `update(f)` / `updateAndGet(f)` for read-modify-write; seed a local from `peek`, compute, `set` once at the end. A cell that reads the *binding* and writes the same var re-runs after its own write — fine when the write converges (writes only propagate when the value changes), but an unconditional `update(_ + 1)` there can never stabilize and is flagged.\n\nIn-memory only: a kernel restart clears the store and the declaration re-seeds it; cells reading a reactive var are excluded from the output cache. Assigning to a plain `var` from another cell still compiles — but the kernel flags it with a warning, because the DAG cannot see such writes.",
+      managedBy = null,
+      widget = null,
+      registeredUnder = null
+    ),
+    (
+      id = "c18",
+      kind = (
+        Code = null
+      ),
+      source = "val log = notebook.kernel.Vars.reactive(\"orderLog\", Vector.empty[String])",
+      managedBy = null,
+      widget = null,
+      registeredUnder = null
+    ),
+    (
+      id = "c18--orderLog",
+      kind = (
+        Code = null
+      ),
+      source = "val orderLog: scala.collection.immutable.Vector[scala.Predef.String] = notebook.kernel.Vars.get[scala.collection.immutable.Vector[scala.Predef.String]](\"orderLog\")",
+      managedBy = "c18",
+      widget = (
+        name = "orderLog",
+        spec = (
+          ReactiveVar = (
+            tpe = "scala.collection.immutable.Vector[scala.Predef.String]"
+          )
+        )
+      ),
+      registeredUnder = "25ad1fb2677b4df6"
+    ),
+    (
+      id = "c19",
+      kind = (
+        Code = null
+      ),
+      source = "// every new receipt appends to the log via the typed handle; the write\n// cascades into the orderLog cell and its readers after this cell finishes\nlog.update(_ :+ receipt)\nval logged = receipt",
+      managedBy = null,
+      widget = null,
+      registeredUnder = null
+    ),
+    (
+      id = "c20",
+      kind = (
+        Code = null
+      ),
+      source = "println(orderLog.mkString(\"\\n\"))\ns\"${orderLog.size} order(s) so far\"",
+      managedBy = null,
+      widget = null,
+      registeredUnder = null
     )
   ),
   edges = Vector(
+    (
+      from = "c15--order",
+      to = "c15"
+    ),
+    (
+      from = "c16",
+      to = "c15--order"
+    ),
+    (
+      from = "c18--orderLog",
+      to = "c18"
+    ),
+    (
+      from = "c19",
+      to = "c16"
+    ),
+    (
+      from = "c19",
+      to = "c18"
+    ),
     (
       from = "c2--count",
       to = "c2"
@@ -176,6 +333,10 @@
     (
       from = "c2--shape",
       to = "c2"
+    ),
+    (
+      from = "c20",
+      to = "c18--orderLog"
     ),
     (
       from = "c3",
@@ -232,7 +393,16 @@
       "c6--reroll",
       "c7",
       "c8",
-      "c9"
+      "c9",
+      "c14",
+      "c15",
+      "c15--order",
+      "c16",
+      "c17",
+      "c18",
+      "c18--orderLog",
+      "c19",
+      "c20"
     ),
     graph = Vector(
       (
@@ -299,6 +469,51 @@
         id = "c6--reroll",
         x = 760.0,
         y = 1000.0
+      ),
+      (
+        id = "c14",
+        x = 820.0,
+        y = 1080.0
+      ),
+      (
+        id = "c15",
+        x = 880.0,
+        y = 1160.0
+      ),
+      (
+        id = "c16",
+        x = 940.0,
+        y = 1240.0
+      ),
+      (
+        id = "c17",
+        x = 1000.0,
+        y = 1320.0
+      ),
+      (
+        id = "c18",
+        x = 1060.0,
+        y = 1400.0
+      ),
+      (
+        id = "c19",
+        x = 1120.0,
+        y = 1480.0
+      ),
+      (
+        id = "c20",
+        x = 1180.0,
+        y = 1560.0
+      ),
+      (
+        id = "c15--order",
+        x = 1240.0,
+        y = 1640.0
+      ),
+      (
+        id = "c18--orderLog",
+        x = 1300.0,
+        y = 1720.0
       )
     )
   )

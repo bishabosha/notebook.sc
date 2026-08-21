@@ -41,10 +41,10 @@ class PcSourceContextSuite extends munit.FunSuite:
 
   lazy val pc =
     val p = PcService(DepResolver.scalaRuntime("3.8.4"))
-    p.contextProvider = {
-      case "dep1" => Vector("case class Point(label: String, x: Int)\nval points = Vector(Point(\"a\", 1))")
-      case _      => Vector.empty
-    }
+    p.contextProvider = (id, _) =>
+      id match
+        case "dep1" => Vector("case class Point(label: String, x: Int)\nval points = Vector(Point(\"a\", 1))")
+        case _      => Vector.empty
     p
 
   test("cross-cell names resolve from sources alone (no evaluation)"):
@@ -100,12 +100,12 @@ class PcUpstreamResultSuite extends munit.FunSuite:
 
   lazy val pc =
     val p = PcService(DepResolver.scalaRuntime("3.8.4"))
-    p.contextProvider = {
-      // both upstreams end in a trailing (pure) expression, like real cells
-      // whose results were captured by the kernel
-      case "down" => Vector("val base = 10\nbase * 2", "val extra = \"hi\"\nextra.length")
-      case _      => Vector.empty
-    }
+    p.contextProvider = (id, _) =>
+      id match
+        // both upstreams end in a trailing (pure) expression, like real cells
+        // whose results were captured by the kernel
+        case "down" => Vector("val base = 10\nbase * 2", "val extra = \"hi\"\nextra.length")
+        case _      => Vector.empty
     p
 
   test("upstream trailing expressions neither warn nor clash"):

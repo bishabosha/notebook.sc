@@ -42,6 +42,13 @@ final class WorkspaceService(
   // cancels for cells the cascade has not reached yet: honored by failing the
   // cell as "cancelled" instead of evaluating it
   private val pendingCancels = java.util.concurrent.ConcurrentHashMap.newKeySet[CellId]()
+  // reactive-var managed cells whose vars were written during the current run;
+  // re-run (with their dependents) after the primary cascade. Guarded by the
+  // run lock.
+  private val pendingVarRuns = mutable.LinkedHashSet.empty[CellId]
+  // last cell that wrote each pending var cell — names the culprit when a
+  // write fails to converge
+  private val lastVarWriter = mutable.Map.empty[CellId, CellId]
   private var toolchain: (Vector[String], Option[String], Vector[String]) =
     toolchainOf(initial.cells)
 
@@ -65,22 +72,71 @@ final class WorkspaceService(
     WorkspaceView(workspace.withEdges(dag.edges), orderedStates)
   }
 
-  /** Sources of `id`'s transitive DAG dependencies, dependencies-first — the
-    * presentation compiler inlines them so cross-cell names resolve from
-    * sources alone (no evaluation needed, e.g. right after loading a cached
-    * workspace).
+  /** Sources to inline above a probe of `id`, so cross-cell names resolve
+    * from sources alone (no evaluation needed). Two contributions:
+    *
+    *   - the recorded transitive DAG dependencies — authoritative once the
+    *     cell has evaluated (or edges were loaded from the file);
+    *   - name resolution for everything else: a cell that has never run has
+    *     no edges yet, so any name its live source references is looked up
+    *     among the other cells' top-level definitions and the defining cells
+    *     are inlined too (closed to a fixpoint — definers may themselves
+    *     reference further cells).
+    *
+    * Inlined in notebook order; template bodies accept forward references,
+    * so ordering never breaks resolution.
     */
-  def upstreamSources(id: CellId): Vector[String] = synchronized {
+  def probeContext(id: CellId, source: String): Vector[String] = synchronized {
     def closure(frontier: Set[CellId], acc: Set[CellId]): Set[CellId] =
       if frontier.isEmpty then acc
       else
         val next = frontier.flatMap(dag.dependenciesOf) -- acc
         closure(next, acc ++ next)
-    val deps = closure(Set(id), Set.empty) - id
-    dag.topologicalOrder(deps) match
-      case Left(_) => Vector.empty // cycle: no static context
-      case Right(sorted) =>
-        sorted.flatMap(workspace.cell).filter(_.kind == CellKind.Code).map(_.source)
+
+    val layout = workspace.layouts.notebook
+    val ordered =
+      (layout.flatMap(workspace.cell) ++
+        workspace.cells.filterNot(c => layout.contains(c.id)))
+        .filter(c => c.kind == CellKind.Code && c.id != id)
+    val defsBy = ordered.map(c => c.id -> CellScan.defs(c.source)).toMap
+    // one coordinate system for "above/below": the notebook layout
+    val layoutPos = layout.zipWithIndex.toMap
+    def posOf(cid: CellId): Int = layoutPos.getOrElse(cid, Int.MaxValue - 1)
+    val myPos = layoutPos.getOrElse(id, Int.MaxValue)
+
+    val included = mutable.LinkedHashSet.empty[CellId]
+    (closure(Set(id), Set.empty) - id).foreach(d => if defsBy.contains(d) then included += d)
+
+    val ownDefs = CellScan.defs(source)
+    var changed = true
+    while changed do
+      changed = false
+      val sourcesNow = source +: ordered.filter(c => included(c.id)).map(_.source)
+      val provided = ownDefs ++ included.flatMap(defsBy)
+      val unresolved = sourcesNow.flatMap(CellScan.refs).toSet -- provided
+      for name <- unresolved do
+        val definers = ordered.filter(c => defsBy(c.id).contains(name))
+        // prefer the closest definer above the cell (the notebook mental
+        // model); fall back to the first definer anywhere
+        val pick = definers
+          .filter(c => posOf(c.id) < myPos)
+          .maxByOption(c => posOf(c.id))
+          .orElse(definers.headOption)
+        // a half-typed identifier is an unresolved PREFIX of its target —
+        // include cells defining longer names it starts, so completions can
+        // offer them (bounded: two chars minimum)
+        val prefixDefiners =
+          if name.length < 2 then Vector.empty
+          else
+            ordered.filter(c =>
+              defsBy(c.id).exists(d => d.length > name.length && d.startsWith(name))
+            )
+        (pick.toVector ++ prefixDefiners).foreach { c =>
+          if !included(c.id) then
+            included += c.id
+            changed = true
+        }
+    ordered.filter(c => included(c.id)).map(_.source)
   }
 
   def updateCell(id: CellId, source: String): WorkspaceView = synchronized {
@@ -156,7 +212,25 @@ final class WorkspaceService(
     workspace.cell(id) match
       case None => Left(s"no such cell: $id")
       case Some(_) =>
+        pendingVarRuns.clear()
+        lastVarWriter.clear()
         val visiting = mutable.Set.empty[CellId]
+
+        // cells that declared a reactive var (they own a ReactiveVar managed
+        // cell). A writer references its var only by a name string, so before
+        // evaluating a cell that looks like a writer, make sure every
+        // declaration has run in this session — otherwise a fresh session can
+        // reach the writer first and the store is empty. (The write also
+        // records a real writer→declarer edge afterwards; this is the safety
+        // net for a writer's very first run.)
+        def varDeclarers: Vector[CellId] = workspace.cells
+          .filter(_.widget.exists(_.spec.isInstanceOf[WidgetSpec.ReactiveVar]))
+          .flatMap(_.managedBy)
+          .distinct
+        def looksLikeVarWriter(cid: CellId): Boolean =
+          workspace.cell(cid).exists { c =>
+            c.source.contains("Vars.set") || c.source.contains("Vars.update")
+          }
 
         def ensureEvaluated(cid: CellId, force: Boolean): Boolean =
           if sessionOk.contains(cid) && !force then true
@@ -165,19 +239,19 @@ final class WorkspaceService(
             try
               val depsOk = dag.dependenciesOf(cid).toVector.sorted
                 .forall(dep => ensureEvaluated(dep, force = false))
-              depsOk && evalOne(cid)
+              val declarersOk = !looksLikeVarWriter(cid)
+                || varDeclarers.filterNot(_ == cid).forall(d => ensureEvaluated(d, force = false))
+              depsOk && declarersOk && evalOne(cid)
             finally visiting -= cid
 
-        val rootOk = ensureEvaluated(id, force = true)
-
-        if rootOk then
-          // cascade: re-evaluate transitive dependents; the DAG can gain edges
-          // as evaluations report their true dependencies, so recompute.
-          var done = Set(id)
+        // cascade: re-evaluate transitive dependents; the DAG can gain edges
+        // as evaluations report their true dependencies, so recompute.
+        def cascadeFrom(root: CellId): Unit =
+          var done = Set(root)
           var failedOrSkipped = Set.empty[CellId]
           var continue = true
           while continue do
-            dag.evaluationPlan(id) match
+            dag.evaluationPlan(root) match
               case Left(_) => continue = false
               case Right(plan) =>
                 plan.find(cid => !done(cid) && !failedOrSkipped(cid)) match
@@ -190,6 +264,39 @@ final class WorkspaceService(
                       failedOrSkipped += cid
                     else if ensureEvaluated(cid, force = true) then done += cid
                     else failedOrSkipped += cid
+
+        val rootOk = ensureEvaluated(id, force = true)
+        if rootOk then cascadeFrom(id)
+
+        // reactive-var writes are transactions: after the primary cascade,
+        // re-run each written var's managed cell and its dependents (which
+        // may write further vars — hence the loop). A var written again
+        // while cascading its own dependents is a write cycle: fail it
+        // instead of looping forever.
+        var processedVars = Set.empty[CellId]
+        while pendingVarRuns.nonEmpty do
+          val w = pendingVarRuns.head
+          pendingVarRuns.remove(w)
+          if processedVars(w) then
+            val hash = currentHashes.getOrElse(w, "")
+            val writer = lastVarWriter.get(w).map(c => s"cell '$c'").getOrElse("a cell")
+            setState(
+              CellState(
+                w, CellStatus.Error, hash, None, Vector.empty, "",
+                Some(
+                  s"reactive write did not converge: $writer keeps writing a NEW value to '$w' " +
+                    "while reading it in the same cascade. Writes only propagate when the value " +
+                    "changes, so read-and-write cells are fine when they settle (e.g. set(56)) — " +
+                    "but an unconditional transformation like update(_ + 1) in a cell that also " +
+                    "reads the var can never stabilize."
+                ),
+                0L
+              )
+            )
+            sessionOk -= w
+          else
+            processedVars += w
+            if ensureEvaluated(w, force = true) then cascadeFrom(w)
 
         refreshHashesAfterRun()
         Right(RunResponse(orderedStates, dag.edges))
@@ -239,13 +346,26 @@ final class WorkspaceService(
       view
     }
 
+  /** Cells whose outputs depend on in-memory reactive-var state: their
+    * results cannot be keyed by source hashes, so the output cache must skip
+    * them (the managed var cells and everything downstream of them).
+    */
+  private def volatileCells: Set[CellId] =
+    val roots = workspace.cells
+      .filter(_.widget.exists(_.spec.isInstanceOf[WidgetSpec.ReactiveVar]))
+      .map(_.id)
+    roots.toSet ++ roots.flatMap(dag.transitiveDependents)
+
   def save(): SaveResponse = synchronized {
     workspace = workspace.withEdges(dag.edges)
     Files.writeString(filePath, WorkspaceFormat.render(workspace), StandardCharsets.UTF_8)
     Files.createDirectories(cacheDir)
     val hashes = currentHashes
+    val volatile = volatileCells
     val cacheable = states.values.toVector.filter(s =>
-      (s.status == CellStatus.Ok || s.status == CellStatus.Cached) && s.hash == hashes.getOrElse(s.id, "")
+      (s.status == CellStatus.Ok || s.status == CellStatus.Cached)
+        && s.hash == hashes.getOrElse(s.id, "")
+        && !volatile(s.id)
     )
     cacheable.foreach { s =>
       val path = cacheDir.resolve(s.hash + ".json")
@@ -295,8 +415,24 @@ final class WorkspaceService(
           case ev: KernelResponse.Evaluated =>
             // a managed cell structurally depends on its owner (the kernel
             // only reports binding references, and a widget cell has none)
-            dag = dag.withDependencies(cid, ev.dependsOn.toSet ++ cell.managedBy)
+            // a writer references its reactive var only by name, invisible to
+            // dependency scanning — record an edge onto the DECLARING cell so
+            // a fresh session runs the declaration (which seeds the store)
+            // before the writer. Persisted with the other edges, so cold
+            // sessions order correctly from the start.
+            val writtenVarCells = workspace.cells.filter(c =>
+              c.widget.exists(w =>
+                w.spec.isInstanceOf[WidgetSpec.ReactiveVar] && ev.varWrites.contains(w.name)
+              )
+            )
+            val varDeclarers = writtenVarCells.flatMap(_.managedBy).filterNot(_ == cid)
+            dag = dag.withDependencies(cid, ev.dependsOn.toSet ++ cell.managedBy ++ varDeclarers)
             reconcileWidgets(cell, ev.widgets)
+            if ev.varWrites.nonEmpty then
+              writtenVarCells.map(_.id).filterNot(_ == cid).foreach { w =>
+                pendingVarRuns += w
+                lastVarWriter(w) = cid
+              }
             val valNames = ev.bindings.map(_.name).toSet
             setState(
               CellState(
@@ -304,7 +440,8 @@ final class WorkspaceService(
                 defines = ev.exports.filterNot(valNames),
                 resultType = ev.resultType,
                 compileMs = ev.compileMs,
-                execMs = ev.execMs
+                execMs = ev.execMs,
+                warnings = ev.warnings
               )
             )
             sessionOk += cid
@@ -446,7 +583,8 @@ final class WorkspaceService(
   private def loadCache(): Unit =
     if Files.isDirectory(cacheDir) then
       val hashes = currentHashes
-      workspace.cells.foreach { c =>
+      val volatile = volatileCells
+      workspace.cells.filterNot(c => volatile(c.id)).foreach { c =>
         val hash = hashes.getOrElse(c.id, "")
         val path = cacheDir.resolve(hash + ".json")
         if hash.nonEmpty && Files.isRegularFile(path) then

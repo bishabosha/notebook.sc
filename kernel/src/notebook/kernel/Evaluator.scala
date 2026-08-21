@@ -90,6 +90,7 @@ final class Evaluator(
     units = Map.empty
     outDirs = Vector.empty
     globalBindings = Map.empty
+    Vars.clear()
     resident.discard()
 
   def invalidate(id: CellId): Unit =
@@ -242,6 +243,7 @@ final class Evaluator(
     val loader = URLClassLoader(Array(outDir.toUri.toURL), chainLoader)
     val execStarted = System.nanoTime()
     WidgetRuntime.begin() // registrations are a side effect of class init below
+    Vars.beginWrites()
     val (initResult, stdout) = captureOutput(onStdout) {
       try
         val cls = Class.forName(objectName + "$", true, loader)
@@ -254,6 +256,7 @@ final class Evaluator(
 
     val execMs = (System.nanoTime() - execStarted) / 1_000_000
     val widgets = WidgetRuntime.end()
+    val varWrites = Vars.endWrites()
 
     initResult match
       case Left(e) =>
@@ -339,10 +342,24 @@ final class Evaluator(
           ++ exports.map(_ -> id)
 
         val dependsOn = importsByCell.map(_._1)
+
+        // writes to another cell's `var` bypass the DAG: dependents of the
+        // owner won't re-run and cached results go silently stale
+        val objectToCell = units.values.map(u => u.objectName -> u.id).toMap
+        val warnings = members.foreignVarWrites.map { (ownerObject, varName) =>
+          val ownerCell = objectToCell.getOrElse(
+            ownerObject,
+            ownerObject.replaceFirst("""^Cell_""", "").replaceFirst("""_\d+$""", "")
+          )
+          s"this cell assigns to var '$varName' defined in cell '$ownerCell' — the DAG cannot see " +
+            s"writes: dependents of '$ownerCell' will not re-run and cached results go stale. " +
+            "Use a reactive var instead: notebook.kernel.Vars.reactive/set."
+        }
+
         val durationMs = (System.nanoTime() - started) / 1_000_000
         KernelResponse.Evaluated(
           id, bindings, display, used, dependsOn, stdout, durationMs, objectName, outDir.toString,
-          exports, resultType, compileMs, execMs, widgets
+          exports, resultType, compileMs, execMs, widgets, varWrites, warnings
         )
 
   private def captureOutput[A](onChunk: String => Unit)(body: => A): (A, String) =

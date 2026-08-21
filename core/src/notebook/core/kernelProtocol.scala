@@ -67,7 +67,15 @@ object KernelProtocol:
         /** widgets the cell registered while executing (`Widgets.select` etc.)
           * — the server materializes one managed cell per entry
           */
-        widgets: Vector[Widget] = Vector.empty
+        widgets: Vector[Widget] = Vector.empty,
+        /** reactive vars the cell wrote (`Vars.set`) — the server re-runs
+          * their managed cells (and dependents) after this cell's cascade
+          */
+        varWrites: Vector[String] = Vector.empty,
+        /** non-fatal kernel findings, e.g. a write to another cell's `var`
+          * that the DAG cannot see
+          */
+        warnings: Vector[String] = Vector.empty
     )
     case EvalFailed(id: CellId, message: String, diagnostics: Vector[Diagnostic], stdout: String)
     /** table-shaped values fill `rows` (headers come from the original

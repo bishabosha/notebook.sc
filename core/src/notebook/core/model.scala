@@ -15,6 +15,26 @@ enum CellKind derives ReadWriter, CanEqual:
   */
 final case class Widget(name: String, spec: WidgetSpec) derives ReadWriter
 
+/** One field of a [[WidgetSpec.Form]]: a scalar control and the tuple label
+  * it binds. Deliberately its own flat enum rather than a nested
+  * [[WidgetSpec]] — scalar-only by construction.
+  */
+final case class FormField(name: String, spec: FieldSpec) derives ReadWriter
+
+enum FieldSpec derives ReadWriter, CanEqual:
+  case Select(options: Vector[String], default: String)
+  case TextInput(default: String)
+  case IntSlider(min: Int, max: Int, step: Int, default: Int)
+
+object FieldSpec:
+  /** The equivalent standalone widget spec — form logic reuses the scalar
+    * default/validate/literal handling through this.
+    */
+  def widen(f: FieldSpec): WidgetSpec = f match
+    case Select(options, default)          => WidgetSpec.Select(options, default)
+    case TextInput(default)                => WidgetSpec.TextInput(default)
+    case IntSlider(min, max, step, default) => WidgetSpec.IntSlider(min, max, step, default)
+
 enum WidgetSpec derives ReadWriter, CanEqual:
   case Select(options: Vector[String], default: String)
   case TextInput(default: String)
@@ -23,6 +43,20 @@ enum WidgetSpec derives ReadWriter, CanEqual:
     * the "apply on click" gate for deliberate side effects.
     */
   case Button(label: String)
+  /** A group of scalar fields submitted atomically as one named-tuple value:
+    * edits are local to the control, only submit sends a change, so
+    * dependents re-run exactly once per submission with a consistent
+    * snapshot. Fields are [[FieldSpec]]s — scalar by construction, so forms
+    * cannot nest (and codec derivation stays non-recursive, which jsoniter's
+    * macro cannot handle on Scala 3.8).
+    */
+  case Form(fields: Vector[FormField])
+  /** An in-memory reactive variable (`Vars.reactive`): the managed cell reads
+    * the kernel store, so there is no value in the source and the cell (plus
+    * its dependents) is never output-cached. `tpe` is the declared Scala
+    * type, spliced into the generated source.
+    */
+  case ReactiveVar(tpe: String)
 
 object WidgetSpec:
 
@@ -31,22 +65,42 @@ object WidgetSpec:
     case TextInput(default)          => default
     case IntSlider(_, _, _, default) => default.toString
     case Button(_)                   => "0"
+    case Form(fields)                =>
+      encodeFields(fields.map(f => f.name -> defaultValue(FieldSpec.widen(f.spec))))
+    case ReactiveVar(_) => ""
 
   def validate(spec: WidgetSpec, value: String): Boolean = spec match
     case Select(options, _) => options.contains(value)
     case TextInput(_)       => true
     case IntSlider(min, max, _, _) =>
       value.toIntOption.exists(v => v >= min && v <= max)
-    case Button(_) => value.toIntOption.isDefined
+    case Button(_)    => value.toIntOption.isDefined
+    case Form(fields) =>
+      val got = decodeFields(value)
+      fields.forall(f => got.get(f.name).exists(validate(FieldSpec.widen(f.spec), _)))
+        && got.keySet == fields.map(_.name).toSet
+    case ReactiveVar(_) => false // set from kernel code (Vars.set), never the UI
 
   /** The managed cell's whole source: one literal binding. The value lives in
     * the source itself, so hashing, staleness, caching, serialization, and the
-    * inspector treat a widget change exactly like an ordinary edit.
+    * inspector treat a widget change exactly like an ordinary edit. (The one
+    * exception is ReactiveVar, whose value deliberately lives in kernel
+    * memory: its source is a store read and it opts out of output caching.)
     */
   def sourceFor(name: String, spec: WidgetSpec, value: String): String = spec match
-    case Select(_, _) | TextInput(_) => s"val $name: String = \"${escape(value)}\""
+    case Select(_, _) | TextInput(_) => s"val $name: String = ${literal(spec, value)}"
     case IntSlider(_, _, _, _) | Button(_) =>
-      s"val $name: Int = ${value.toIntOption.getOrElse(0)}"
+      s"val $name: Int = ${literal(spec, value)}"
+    case Form(fields) =>
+      val got = decodeFields(value)
+      val specs = fields.map(f => f.name -> FieldSpec.widen(f.spec))
+      val tpe = specs.map((n, sp) => s"$n: ${scalarType(sp)}").mkString("(", ", ", ")")
+      val rhs = specs
+        .map((n, sp) => s"$n = ${literal(sp, got.getOrElse(n, defaultValue(sp)))}")
+        .mkString("(", ", ", ")")
+      s"val $name: $tpe = $rhs"
+    case ReactiveVar(tpe) =>
+      s"val $name: $tpe = notebook.kernel.Vars.get[$tpe](\"$name\")"
 
   /** Read the current value back out of a managed cell's source (the inverse
     * of [[sourceFor]]; None when the source was edited out of shape).
@@ -63,6 +117,108 @@ object WidgetSpec:
       val trimmed = source.trim
       if trimmed.startsWith(prefix) then trimmed.drop(prefix.length).toIntOption.map(_.toString)
       else None
+    case Form(fields) =>
+      // our own deterministic shape: `val n: (a: T, ...) = (a = lit, ...)` —
+      // the type section contains no strings, so the first ` = (` after it
+      // starts the value tuple
+      val trimmed = source.trim
+      val marker = ") = ("
+      val at = trimmed.indexOf(marker)
+      if !trimmed.startsWith(s"val $name: (") || at < 0 || !trimmed.endsWith(")") then None
+      else
+        val body = trimmed.substring(at + marker.length, trimmed.length - 1)
+        parseFieldLiterals(body).map { got =>
+          encodeFields(
+            fields.map(f => f.name -> got.getOrElse(f.name, defaultValue(FieldSpec.widen(f.spec))))
+          )
+        }
+    case ReactiveVar(_) => None
+
+  private def scalarType(spec: WidgetSpec): String = spec match
+    case Select(_, _) | TextInput(_)       => "String"
+    case IntSlider(_, _, _, _) | Button(_) => "Int"
+    case Form(_) | ReactiveVar(_)          => "Nothing" // rejected at declaration
+
+  private def literal(spec: WidgetSpec, value: String): String = spec match
+    case Select(_, _) | TextInput(_)       => s"\"${escape(value)}\""
+    case IntSlider(_, _, _, _) | Button(_) => value.toIntOption.getOrElse(0).toString
+    case Form(_) | ReactiveVar(_)          => "???"
+
+  /** Wire/composite encoding of a form's fields: one `name=value` line per
+    * field, values escaping backslash and newline. Deterministic (field
+    * declaration order) so equal values encode equally.
+    */
+  def encodeFields(fields: Seq[(String, String)]): String =
+    fields
+      .map((n, v) => s"$n=${v.replace("\\", "\\\\").replace("\n", "\\n")}")
+      .mkString("\n")
+
+  def decodeFields(encoded: String): Map[String, String] =
+    if encoded.isEmpty then Map.empty
+    else
+      encoded
+        .split("\n", -1)
+        .toSeq
+        .flatMap { line =>
+          line.indexOf('=') match
+            case -1 => None
+            case i  =>
+              val raw = line.substring(i + 1)
+              val sb = StringBuilder()
+              var j = 0
+              while j < raw.length do
+                if raw(j) == '\\' && j + 1 < raw.length then
+                  raw(j + 1) match
+                    case 'n'   => sb += '\n'; j += 2
+                    case '\\'  => sb += '\\'; j += 2
+                    case other => sb += other; j += 2
+                else
+                  sb += raw(j)
+                  j += 1
+              Some(line.substring(0, i) -> sb.result())
+        }
+        .toMap
+
+  /** Parse `a = "x", b = 3` (the tuple-literal body [[sourceFor]] emits) into
+    * field values; None if anything is out of shape.
+    */
+  private def parseFieldLiterals(body: String): Option[Map[String, String]] =
+    val out = Map.newBuilder[String, String]
+    var i = 0
+    def skipSpace(): Unit = while i < body.length && body(i) == ' ' do i += 1
+    var ok = true
+    while ok && i < body.length do
+      skipSpace()
+      val eq = body.indexOf(" = ", i)
+      if eq < 0 then ok = false
+      else
+        val fname = body.substring(i, eq).trim
+        i = eq + 3
+        if i < body.length && body(i) == '"' then
+          // string literal: scan to the closing unescaped quote
+          i += 1
+          val sb = StringBuilder()
+          var closed = false
+          while !closed && i < body.length do
+            body(i) match
+              case '\\' if i + 1 < body.length =>
+                sb += body(i); sb += body(i + 1); i += 2
+              case '"' => closed = true; i += 1
+              case c   => sb += c; i += 1
+          if !closed then ok = false
+          else out += fname -> unescape(sb.result())
+        else
+          val end = body.indexOf(',', i) match
+            case -1 => body.length
+            case c  => c
+          body.substring(i, end).trim.toIntOption match
+            case Some(n) => out += fname -> n.toString
+            case None    => ok = false
+          i = end
+        skipSpace()
+        if i < body.length then
+          if body(i) == ',' then i += 1 else ok = false
+    if ok then Some(out.result()) else None
 
   private def escape(s: String): String =
     val sb = StringBuilder()
