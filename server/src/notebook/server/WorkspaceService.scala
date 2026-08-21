@@ -539,6 +539,58 @@ final class WorkspaceService(
 
   private def managedId(owner: CellId, name: String): CellId = s"$owner--$name"
 
+  // --- widget coalescing (latest-wins) ---
+  // newest pending value per widget cell; values arriving while a run is in
+  // flight overwrite their slot, so a drag emits dozens of SetWidgets but
+  // only the first and the newest actually run. Guarded by widgetLock, which
+  // is never held across a run (lock order: widgetLock before the service
+  // monitor, briefly, and never the other way).
+  private val pendingWidgetValues = mutable.LinkedHashMap.empty[CellId, String]
+  private var widgetDrainerActive = false
+  private val widgetLock = new Object
+
+  /** Fire-and-forget widget change from the WS command lane: record the
+    * newest value and return immediately — the lane must stay free for the
+    * cancels and further ticks a run would otherwise block. A single drainer
+    * thread applies pending values one run at a time; result states stream
+    * back as ordinary CellUpdated events.
+    */
+  def setWidgetAsync(id: CellId, value: String): Unit =
+    val startDrainer = widgetLock.synchronized {
+      pendingWidgetValues(id) = value
+      !widgetDrainerActive && { widgetDrainerActive = true; true }
+    }
+    if startDrainer then
+      val t = Thread(() => drainWidgetSets(), "widget-drainer")
+      t.setDaemon(true)
+      t.start()
+
+  private def drainWidgetSets(): Unit =
+    var next: Option[(CellId, String)] = Some(("", ""))
+    while next.isDefined do
+      next = widgetLock.synchronized {
+        pendingWidgetValues.headOption match
+          case some @ Some((id, _)) =>
+            pendingWidgetValues -= id
+            some
+          case None =>
+            widgetDrainerActive = false
+            None
+      }
+      next.foreach { (id, value) =>
+        // a release event re-sends the last streamed value; if that exact
+        // source is already applied and evaluated, the run would be a no-op
+        val alreadyApplied = synchronized {
+          workspace.cell(id).exists(c =>
+            sessionOk.contains(id)
+              && c.widget.exists(w => WidgetSpec.sourceFor(w.name, w.spec, value) == c.source)
+          )
+        }
+        if !alreadyApplied then
+          try setWidget(id, value)
+          catch case NonFatal(_) => ()
+      }
+
   /** Set a widget's value: rewrite the managed cell's one-line source and run
     * it — a widget change IS an ordinary edit + run, cascading dependents.
     */

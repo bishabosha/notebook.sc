@@ -238,8 +238,17 @@ object NotebookView:
               stepAttr := step.toString,
               inContext { el =>
                 Seq(
-                  valueSig --> { v => if el.ref.value != v then el.ref.value = v },
-                  // commit on release; every tick of a drag would queue a cascade
+                  // don't fight the thumb mid-drag: a late echo of an older
+                  // applied value must not snap the slider backwards
+                  valueSig --> { v =>
+                    if org.scalajs.dom.document.activeElement != el.ref && el.ref.value != v then
+                      el.ref.value = v
+                  },
+                  // stream while dragging — the server coalesces latest-wins
+                  // on the events socket; never stream over HTTP
+                  onInput.mapToValue --> (v => if Events.connected then send(v)),
+                  // release commits (and is the whole path when the socket is
+                  // down); an already-applied value is skipped server-side
                   onChange.mapToValue --> (v => send(v))
                 )
               }

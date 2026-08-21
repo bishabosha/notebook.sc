@@ -2,6 +2,7 @@ package notebook.kernel
 
 import dotty.tools.dotc.{Compiler, Driver}
 import dotty.tools.dotc.core.Contexts.{Context, ContextBase, FreshContext}
+import dotty.tools.dotc.core.Phases.Phase
 import dotty.tools.dotc.reporting.Reporter
 
 /** REPL-style resident compiler. A single [[ContextBase]] lives across
@@ -27,13 +28,24 @@ import dotty.tools.dotc.reporting.Reporter
   */
 final class ResidentScalac:
 
+  // the state armed before a compile and read after it — dotc instantiates
+  // fresh Phase objects per compile plan, so the plan gets thin phases that
+  // all write here
+  private val membersCollector = MemberCollector()
+
   private def newDriver(): Driver = new Driver:
     private val base = ContextBase()
     // ONE compiler instance drives every run, like the REPL's ReplCompiler
     // and dotc's own Resident driver: phase state on the shared base is tied
     // to the compiler's identity, and a fresh Compiler per call against a
     // retained base is unstable
-    private object residentCompiler extends Compiler
+    private object residentCompiler extends Compiler:
+      // member extraction rides the compile itself (end of the frontend —
+      // exactly the trees the pickler writes), replacing the per-eval
+      // TastyInspector round trip. Fresh phase per plan: dotc asserts a
+      // Phase object is never installed twice.
+      override protected def frontendPhases: List[List[Phase]] =
+        super.frontendPhases ++ List(List(MemberExtractionPhase(membersCollector)))
     override protected def newCompiler(using Context): Compiler = residentCompiler
     locally {
       // symbol loaders capture the base context at platform init and report
@@ -56,8 +68,19 @@ final class ResidentScalac:
 
   private var driver: Driver = newDriver()
 
-  def compile(args: Array[String], reporter: Reporter): Unit =
-    try driver.process(args, reporter)
+  /** Compile; when `extractFor` names the wrapper object, the compile also
+    * collects the cell's members and returns them (None when extraction is
+    * off or failed — callers then fall back to TASTy inspection).
+    */
+  def compile(
+      args: Array[String],
+      reporter: Reporter,
+      extractFor: Option[String] = None
+  ): Option[TastyBindings.Members] =
+    membersCollector.prepare(extractFor)
+    try
+      driver.process(args, reporter)
+      membersCollector.take()
     catch
       case e: Throwable =>
         discard() // the resident state may be half-built; do not trust it

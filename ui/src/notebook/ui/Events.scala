@@ -30,6 +30,12 @@ object Events:
       catch case NonFatal(_) => false
     case _ => false
 
+  /** Is the socket up? Streaming interactions (slider drags) check this so
+    * they only stream when there is a lane to coalesce on — never over HTTP.
+    */
+  def connected: Boolean =
+    socket.exists(_.readyState == dom.WebSocket.OPEN)
+
   def start(): Unit =
     connect()
     dom.document.addEventListener(

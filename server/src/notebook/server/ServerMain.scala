@@ -305,8 +305,11 @@ object ServerMain:
                   case WsCommand.CancelCell(id)     => service.cancel(id)
                   case WsCommand.RestartKernel      => service.restartKernel()
                   case WsCommand.SetWidget(id, v)   =>
+                    // latest-wins coalescing off the lane: recording the value
+                    // returns immediately, so rapid drag ticks (and a cancel
+                    // behind them) never queue behind the cascade they trigger;
                     // result states stream back as ordinary CellUpdated events
-                    service.setWidget(id, v)
+                    service.setWidgetAsync(id, v)
               catch case NonFatal(_) => () // unknown command: ignore
               ()
             }

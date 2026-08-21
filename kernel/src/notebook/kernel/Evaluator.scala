@@ -237,6 +237,9 @@ final class Evaluator(
         ++ Vector("-color:never", srcFile.toString)
 
     val compileStarted = System.nanoTime()
+    // members extracted during the resident compile itself (None on the
+    // bridge path or if the phase failed — those fall back to TASTy reading)
+    var extracted: Option[TastyBindings.Members] = None
     val compileErrors: Vector[KernelProtocol.Diagnostic] = bridge match
       case Some(b) =>
         val (hasErrors, diags) = b.compile(argsWith(classpath).toArray)
@@ -252,7 +255,7 @@ final class Evaluator(
         else Vector.empty
       case None =>
         val reporter = new CollectingReporter
-        resident.compile(argsWith(classpath).toArray, reporter)
+        extracted = resident.compile(argsWith(classpath).toArray, reporter, extractFor = Some(objectName))
         if reporter.hasErrors then reporter.collected.toVector.map(d => Diagnostic0(d, headerLines))
         else Vector.empty
 
@@ -299,12 +302,16 @@ final class Evaluator(
         generation += 1
         outDirs :+= outDir
 
-        // declared types and the full export list from the compiler's TASTy
-        // output — only readable when the cell was compiled by our own
-        // compiler version; custom-version cells use parse-level fallbacks
+        // declared types and the full export list, preferably collected by
+        // the extraction phase during the compile; the TASTy read is the
+        // fallback (bridge-compiled cells of our own version, phase failure).
+        // Custom-VERSION cells stay parse-level: their TASTy is unreadable.
         val members =
           if bridge.exists(_.versionString != kernelScala) then TastyBindings.Members.empty
-          else TastyBindings.readMembers(outDir.resolve(objectName + ".tasty"), classpathEntries, objectName)
+          else
+            extracted.getOrElse(
+              TastyBindings.readMembers(outDir.resolve(objectName + ".tasty"), classpathEntries, objectName)
+            )
         val tastyTypes = members.valTypes
 
         val fieldNames = cls.getDeclaredFields.map(_.getName).toSet
