@@ -44,8 +44,20 @@ class PcSourceContextSuite extends munit.FunSuite:
     p.contextProvider = (id, _) =>
       id match
         case "dep1" => Vector("case class Point(label: String, x: Int)\nval points = Vector(Point(\"a\", 1))")
+        // an inherited-import contribution: ProbeContext emits bare import
+        // clauses for above-cells that are not inlined in full
+        case "imp1" => Vector("import scala.collection.mutable")
         case _      => Vector.empty
     p
+
+  test("inherited imports resolve names with no local import"):
+    val result = pc.diagnostics(DiagnosticsRequest("imp1", "val m = mutable.Map(\"k\" -> 1)"))
+    assertEquals(result.items.filter(_.severity == "error"), Vector.empty)
+
+  test("completions work on names provided by an inherited import"):
+    val source = "val m = mutable.ArrayBuf"
+    val result = pc.complete(CompletionRequest("imp1", source, source.length))
+    assert(result.items.exists(_.insert.startsWith("ArrayBuffer")), result.items.take(5))
 
   test("cross-cell names resolve from sources alone (no evaluation)"):
     val result = pc.diagnostics(DiagnosticsRequest("dep1", "val total = points.map(_.x).sum"))
