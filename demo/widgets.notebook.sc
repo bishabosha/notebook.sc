@@ -16,7 +16,7 @@
       kind = (
         Code = null
       ),
-      source = "notebook.kernel.Widgets.slider(\"count\", min = 1, max = 20, default = 6)\nnotebook.kernel.Widgets.select(\"shape\", List(\"★\", \"●\", \"▲\"))",
+      source = "import notebook.kernel.Widgets\n\nWidgets.slider(\"count\", min = 1, max = 20, default = 6)\nWidgets.select(\"shape\", List(\"★\", \"●\", \"▲\"))",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -26,7 +26,7 @@
       kind = (
         Code = null
       ),
-      source = "val count: Int = 4",
+      source = "val count: Int = 10",
       managedBy = "c2",
       widget = (
         name = "count",
@@ -39,7 +39,7 @@
           )
         )
       ),
-      registeredUnder = "f8082f4360b8e3ee"
+      registeredUnder = "a3e4aef4f34393f7"
     ),
     (
       id = "c2--shape",
@@ -61,7 +61,7 @@
           )
         )
       ),
-      registeredUnder = "f8082f4360b8e3ee"
+      registeredUnder = "a3e4aef4f34393f7"
     ),
     (
       id = "c3",
@@ -78,7 +78,7 @@
       kind = (
         Code = null
       ),
-      source = "notebook.kernel.Widgets.text(\"name\", default = \"world\")",
+      source = "Widgets.text(\"name\", default = \"world\")",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -98,7 +98,7 @@
           )
         )
       ),
-      registeredUnder = "1868fdeaca7f9161"
+      registeredUnder = "e954c7cdc1d6ae39"
     ),
     (
       id = "c5",
@@ -115,7 +115,7 @@
       kind = (
         Code = null
       ),
-      source = "notebook.kernel.Widgets.button(\"reroll\", label = \"re-roll\")",
+      source = "Widgets.button(\"reroll\", label = \"re-roll\")",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -135,7 +135,7 @@
           )
         )
       ),
-      registeredUnder = "da8a767563dad098"
+      registeredUnder = "966a01cbb7ab93f4"
     ),
     (
       id = "c7",
@@ -182,7 +182,7 @@
       kind = (
         Code = null
       ),
-      source = "notebook.kernel.Widgets.form(\"order\")(\n  notebook.kernel.Widgets.field.select(\"item\", List(\"espresso\", \"flat white\", \"cortado\")),\n  notebook.kernel.Widgets.field.slider(\"qty\", min = 1, max = 12, default = 2),\n  notebook.kernel.Widgets.field.text(\"note\", default = \"to go\")\n)",
+      source = "Widgets.form(\"order\")(\n  Widgets.field.select(\"item\", List(\"espresso\", \"flat white\", \"cortado\")),\n  Widgets.field.slider(\"qty\", min = 1, max = 12, default = 2),\n  Widgets.field.text(\"note\", default = \"to go\")\n)",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -235,7 +235,7 @@
           )
         )
       ),
-      registeredUnder = "e481ae108a637a54"
+      registeredUnder = "de593801e0112923"
     ),
     (
       id = "c16",
@@ -282,7 +282,7 @@
           )
         )
       ),
-      registeredUnder = "25ad1fb2677b4df6"
+      registeredUnder = "688cd4a35171b528"
     ),
     (
       id = "c19",
