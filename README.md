@@ -14,11 +14,14 @@ core    cross JVM/JS   workspace model, DAG + invalidation, content hashing,
                        using-directive parsing, display-value schema (incl. tabular),
                        tapir endpoint definitions, jsoniter wire codecs,
                        scala-object-notation file format
-kernel  JVM subprocess embeds the Scala 3 compiler; wraps each cell in a fresh
-                       generation object (REPL-style shadowing), parses sources to
-                       discover referenced bindings (DAG edges + precise imports),
-                       reflects bindings for inspection, renders values to the
-                       display schema, captures stdout; JSON-RPC over stdio
+kernel  JVM subprocess embeds the Scala 3 compiler; wraps each cell in a
+                       STABLE object (`Cell_<id>`), injects upstream cells into
+                       each compile as REPL-style context root-imports (bindings,
+                       givens and user imports all propagate, position-scoped),
+                       collects DAG edges from the typed trees, skips recompiles
+                       when the upstream API hashes are unchanged, reflects
+                       bindings for inspection, renders values to the display
+                       schema, captures stdout; JSON-RPC over stdio
 server  JVM            tapir + netty-sync (Loom); kernel supervisor; coursier
                        resolution of `//> using dep` directives;
                        scala3-presentation-compiler for completions/hover;
@@ -66,14 +69,15 @@ The module classpath persists across `//> using` toolchain reloads.
 - `run` on a cell evaluates it and cascades through the DAG
 - `save` exports the workspace and caches outputs
 
-Editor features are cross-cell aware: the server wraps each cell in the same
-imports the kernel generates and puts kernel generation classfiles on the
-presentation-compiler classpath, so `points.` completes with the real
-`Vector[Point]` API even when `points` is defined in another (already-run) cell.
-All definitions travel this way, not just `val`s: classes, objects, enums, defs,
-type aliases and givens (anonymous givens too, via their TASTy-mangled names) are
-enumerated from each cell's TASTy output and imported into dependent cells — and
-using any of them records a DAG edge, so editing the defining cell re-evaluates
+Editor features are cross-cell aware: the presentation-compiler probe inlines
+the sources of upstream cells, so `points.` completes with the real
+`Vector[Point]` API even when `points` is defined in another cell. At eval time
+the kernel injects upstream cells into the compile as context-level root
+imports (the Scala 3 REPL's mechanism), so all definitions travel: classes,
+objects, enums, defs, type aliases, givens (found by implicit search across
+cells, no naming needed) and the cells' own `import` statements, each visible
+only to cells below. Names that resolve into another cell are collected from
+the typed trees and recorded as DAG edges, so editing the defining cell re-evaluates
 its users.
 Diagnostics come from a typer-only run of the real compiler frontend (the Scala 3
 presentation compiler's `didChange` does not report diagnostics), so squiggles
@@ -128,13 +132,16 @@ the kernel session (like any notebook kernel restart) starts fresh.
 
 Covers DAG invalidation/topology, hash-chain invalidation, the workspace-format
 round-trip, using-directive parsing, and end-to-end kernel evaluation (bindings,
-dependency discovery, generation shadowing, stdout capture, error diagnostics,
-tabular rendering).
+dependency discovery, stable-name re-evaluation, import propagation,
+recompile skipping, stdout capture, error diagnostics, tabular rendering).
 
 ## Notes / next steps
 
-- Dependency discovery uses parser-level scanning; binding **types** are read from the
-  compiled cell's TASTy output (`TastyBindings`), so they are un-erased Scala types.
+- Dependency discovery reads the typed trees during the resident compile
+  (references that actually resolved into another cell's object); binding
+  **types** come from the same in-compile extraction, so they are un-erased
+  Scala types. Parser-level scanning remains only as the custom-toolchain
+  fallback.
 - Value visualisers are resolved at **cell compile time**: the wrapper captures
   `val __display_x = Inspect.of(x)`, an inline `summonFrom` that picks a derived
   `ValueDisplay` for the binding's static type (named tuples render with their labels —

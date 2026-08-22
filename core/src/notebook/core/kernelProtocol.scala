@@ -14,11 +14,12 @@ object KernelProtocol:
 
   enum KernelRequest:
     case Ping
-    /** Evaluate a cell. The kernel discovers which existing bindings the
-      * source references (compiler-parsed), imports only those, and reports
-      * them back so the server can maintain the DAG. `visible` restricts
-      * which cells' bindings may be imported (notebook-order scoping: only
-      * cells above); empty means unrestricted.
+    /** Evaluate a cell. `visible` lists the cells whose bindings are in
+      * scope, in notebook position order (top-most first) — the kernel
+      * injects them into the compile as nested root-import layers, so the
+      * nearest cell above wins name collisions; empty means unrestricted.
+      * The references that actually resolved into another cell come back in
+      * `dependsOn`/`usedNames` so the server can maintain the DAG.
       */
     case Eval(id: CellId, source: String, visible: Vector[CellId] = Vector.empty)
     /** Forget a cell's bindings (cell deleted). */
@@ -52,9 +53,11 @@ object KernelProtocol:
         dependsOn: Vector[CellId],
         stdout: String,
         durationMs: Long,
-        /** wrapper object holding this generation's bindings */
+        /** wrapper object holding the cell's bindings — STABLE across
+          * re-evaluations (`Cell_<id>`)
+          */
         objectName: String,
-        /** classfile output dir of this generation, for the presentation compiler */
+        /** classfile output dir of this evaluation (fresh per eval) */
         outputDir: String,
         /** every importable name the cell defines: vals, defs, classes,
           * objects, enums, type aliases, givens

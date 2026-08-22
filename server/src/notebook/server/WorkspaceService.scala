@@ -34,6 +34,16 @@ final class WorkspaceService(
   private var states: Map[CellId, CellState] = Map.empty
   // cells evaluated successfully in the current kernel session
   private var sessionOk: Set[CellId] = Set.empty
+  // cells whose top-level import set changed since their last applied source
+  // — the next run sweeps every cell below them (imports have no DAG edges)
+  private val importChangedRoots = mutable.Set.empty[CellId]
+  // parse-level import clauses per source, memoized (recomputing hashes would
+  // parse every cell otherwise); bounded — an edit-heavy session grows keys.
+  // Declared before the constructor's refreshStates() call, which hashes.
+  private val importScanMemo = mutable.Map.empty[String, Vector[String]]
+  private def importsIn(source: String): Vector[String] =
+    if importScanMemo.size > 512 then importScanMemo.clear()
+    importScanMemo.getOrElseUpdate(source, CellScan.imports(source))
   // --- cancellation bookkeeping, written outside the service lock ---
   // cell the kernel is evaluating right now (kernel-side interrupt target)
   @volatile private var currentEval: Option[CellId] = None
@@ -65,8 +75,24 @@ final class WorkspaceService(
   private def cacheDir: Path =
     filePath.resolveSibling(filePath.getFileName.toString + ".cache")
 
+  /** Each cell's hash covers the import clauses inherited from code cells
+    * above it (notebook order — the same scope the kernel injects), so an
+    * upstream import edit invalidates cached outputs below even though no
+    * DAG edge records import-provided names. Cells absent from the layout
+    * inherit everything, mirroring [[visibleAbove]].
+    */
   private def currentHashes: Map[CellId, String] =
-    Hashing.cellHashes(workspace.cells, dag)
+    val clausesById = workspace.cells.iterator
+      .filter(_.kind == CellKind.Code)
+      .map(c => c.id -> importsIn(c.source))
+      .toMap
+    val inheritedByCell = mutable.Map.empty[CellId, Vector[String]]
+    var acc = Vector.empty[String]
+    for cid <- workspace.layouts.notebook do
+      inheritedByCell(cid) = acc
+      acc = acc ++ clausesById.getOrElse(cid, Vector.empty)
+    val all = acc
+    Hashing.cellHashes(workspace.cells, dag, id => inheritedByCell.getOrElse(id, all))
 
   def view: WorkspaceView = synchronized {
     WorkspaceView(workspace.withEdges(dag.edges), orderedStates)
@@ -154,10 +180,24 @@ final class WorkspaceService(
     * re-evaluate them rather than trust the kernel's existing bindings.
     */
   private def applySource(id: CellId, source: String): Unit =
-    if workspace.cell(id).exists(_.source != source) then
+    workspace.cell(id).filter(_.source != source).foreach { prev =>
+      // an import edit changes name resolution for EVERY cell below — no DAG
+      // edge can scope import-provided names (wildcards), so conservatively
+      // drop their session state and let the next run sweep them
+      if importsIn(prev.source) != importsIn(source) then
+        importChangedRoots += id
+        sessionOk --= cellsBelow(id)
       workspace = workspace.updateCell(id, source)
       sessionOk -= id
       sessionOk --= dag.transitiveDependents(id)
+    }
+
+  /** Cells strictly below `id` in notebook order. */
+  private def cellsBelow(id: CellId): Vector[CellId] =
+    val order = workspace.layouts.notebook
+    order.indexOf(id) match
+      case -1 => Vector.empty
+      case i  => order.drop(i + 1)
 
   /** Cells strictly above `id` in notebook order — the binding-visibility
     * scope the kernel enforces (a cell only sees definitions from cells
@@ -295,6 +335,18 @@ final class WorkspaceService(
 
         val rootOk = ensureEvaluated(id, force = true)
         if rootOk then cascadeFrom(id)
+
+        // import-change sweep: an edited import line above re-scopes every
+        // cell below it; their session state was already dropped when the
+        // edit applied, so re-run them in notebook order (dependencies are
+        // ensured recursively; dependents always sit further down the order)
+        if importChangedRoots.nonEmpty then
+          val sweepFrom = importChangedRoots.toVector
+          importChangedRoots.clear()
+          for root <- sweepFrom do
+            for cid <- cellsBelow(root) do
+              val runnable = workspace.cell(cid).exists(_.kind == CellKind.Code)
+              if runnable && !sessionOk.contains(cid) then ensureEvaluated(cid, force = false)
 
         // reactive-var writes are transactions: after the primary cascade,
         // re-run each written var's managed cell and its dependents (which

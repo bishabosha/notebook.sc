@@ -33,6 +33,27 @@ object CellScan:
       out.toSet
     catch case NonFatal(_) => Set.empty
 
+  /** Top-level `import` clauses as source text (normalized to start with the
+    * keyword — later clauses of a multi-clause statement have keyword-less
+    * spans). Mirrors the kernel's post-typer harvest: the kernel injects
+    * these into cells below; the server folds them into cell hashes and the
+    * import-change invalidation rule, from sources alone.
+    */
+  def imports(source: String): Vector[String] =
+    try
+      given Context = ContextBase().initialCtx.fresh
+      val sourceFile = SourceFile.virtual("<cell>", source)
+      val parser = Parser(sourceFile)(using summon[Context].withSource(sourceFile))
+      val out = mutable.LinkedHashSet.empty[String]
+      parser.blockStatSeq().foreach {
+        case imp: untpd.Import if imp.span.exists =>
+          val raw = source.substring(imp.span.start, imp.span.end.min(source.length)).trim
+          out += (if raw.startsWith("import") then raw else "import " + raw)
+        case _ => ()
+      }
+      out.toVector
+    catch case NonFatal(_) => Vector.empty
+
   /** Top-level definition names: vals, vars, defs, objects, classes, enums,
     * type aliases, givens.
     */

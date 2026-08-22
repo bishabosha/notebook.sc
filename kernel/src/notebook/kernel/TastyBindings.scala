@@ -22,10 +22,21 @@ object TastyBindings:
   final case class Members(
       valTypes: Map[String, notebook.core.TypeInfo],
       exports: Vector[Member],
-      /** writes to vars owned by OTHER cell generations, as
+      /** writes to vars owned by OTHER cell objects, as
         * (ownerObjectName, varName) — the DAG cannot see these
         */
-      foreignVarWrites: Vector[(String, String)] = Vector.empty
+      foreignVarWrites: Vector[(String, String)] = Vector.empty,
+      /** references into OTHER cell objects, as (ownerObjectName, memberName)
+        * — the post-typer facts the DAG edges are built from. Only the
+        * in-compile extraction phase fills this; the TASTy fallback leaves it
+        * empty and callers fall back to parse-level resolution.
+        */
+      usedMembers: Vector[(String, String)] = Vector.empty,
+      /** the cell's top-level `import` clauses as source text, re-typed into
+        * downstream compiles so imports propagate to cells below (in-compile
+        * extraction only, like [[usedMembers]])
+        */
+      importClauses: Vector[String] = Vector.empty
   )
 
   object Members:
@@ -39,7 +50,7 @@ object TastyBindings:
 
     def addForeignWrite(ownerName: String, varName: String): Unit =
       val owner = ownerName.stripSuffix("$")
-      if owner.matches("""Cell_\w+_\d+""") && owner != objectName then
+      if owner.startsWith("Cell_") && owner != objectName then
         foreignWrites += ((owner, varName))
 
     // names starting with "__" are kernel instrumentation (__result, __display_*)

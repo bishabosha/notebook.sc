@@ -18,13 +18,22 @@ object Hashing:
 
   /** Hash of every cell, computed dependencies-first. Cells on a dependency
     * cycle fall back to hashing source only.
+    *
+    * `context` contributes per-cell parts BEYOND the source that change the
+    * cell's meaning — the import clauses inherited from cells above (an
+    * upstream import edit must invalidate cached outputs below even though
+    * no DAG edge records it).
     */
-  def cellHashes(cells: Vector[Cell], dag: Dag): Map[CellId, String] =
+  def cellHashes(
+      cells: Vector[Cell],
+      dag: Dag,
+      context: CellId => Seq[String] = _ => Nil
+  ): Map[CellId, String] =
     val sources = cells.map(c => c.id -> c.source).toMap
     val order = dag.topologicalOrder(sources.keySet) match
       case Right(sorted) => sorted
       case Left(cyclic)  => sources.keySet.toVector.sorted // degraded: ignore dep hashes below
     order.foldLeft(Map.empty[CellId, String]) { (acc, id) =>
       val depHashes = dag.dependenciesOf(id).toVector.sorted.flatMap(acc.get)
-      acc.updated(id, hashParts(sources(id) +: depHashes))
+      acc.updated(id, hashParts((sources(id) +: context(id)) ++ depHashes))
     }

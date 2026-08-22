@@ -16,11 +16,16 @@ import dotty.tools.dotc.interfaces
 import notebook.core.*
 import notebook.core.KernelProtocol.*
 
-/** Compiles and runs cells. Each evaluation wraps the cell source in a fresh
-  * generation object (`Cell_<id>_<gen>`), importing referenced bindings from
-  * the generations that currently own them, REPL-style: values are computed
-  * once per generation, and re-evaluating a cell simply appends a new
-  * generation whose bindings shadow the old ones.
+/** Compiles and runs cells. Each cell wraps in an object with a STABLE name
+  * (`Cell_<id>`); re-evaluation recompiles the same name into a fresh output
+  * dir and a fresh child-first classloader layer, so downstream bytecode
+  * keeps linking across upstream re-runs. Cross-cell visibility is injected
+  * at the compiler-context level ([[ResidentScalac]]): one wildcard
+  * root-import layer per visible upstream cell, folded in notebook position
+  * order — nearest cell above wins name collisions, givens cross cells, and
+  * no synthetic import lines pollute the wrapper source. DAG edges come from
+  * the typed trees (references that actually resolved into another cell's
+  * object), collected by the same in-compile phase as member extraction.
   */
 final class Evaluator(
     depsClasspath: Seq[Path],
@@ -32,8 +37,43 @@ final class Evaluator(
       id: CellId,
       objectName: String,
       outDir: Path,
-      exports: Vector[String]
+      exports: Vector[String],
+      /** the cell's top-level `import` clauses (source text), injected into
+        * cells below so imports propagate down the notebook
+        */
+      imports: Vector[String],
+      /** the source this unit was compiled from */
+      source: String,
+      /** whole-cell API hash — see [[apiHashOf]] */
+      apiHash: String,
+      /** the extraction result of the compile, kept for recompile-skipped
+        * re-runs (exports, types, used symbols are all still valid)
+        */
+      members: TastyBindings.Members,
+      /** the upstream world this unit compiled against: (objectName,
+        * apiHash, imports) per injected cell, in injection order. A re-run
+        * may skip recompilation iff this snapshot is unchanged.
+        */
+      compiledAgainst: Vector[(String, String, Vector[String])]
   )
+
+  /** Whole-cell API hash — v1 of the incremental contract. A cell exporting
+    * only vals hashes their names and full declared types: a value-only
+    * change (a slider tick rewriting `val rate = 0.05`) keeps the hash, so
+    * downstream bytecode keeps linking and downstream cells re-run without
+    * recompiling. Anything structural — defs, classes, objects, givens,
+    * type aliases (signatures the extraction does not fully capture, or
+    * members that participate in implicit search / inline into consumers) —
+    * falls back to hashing the source, i.e. downstream always recompiles
+    * when the source changed. Per-name precision is a later slice.
+    */
+  private def apiHashOf(source: String, members: TastyBindings.Members): String =
+    val valsOnly = members.exports.nonEmpty && members.exports.forall(_.kind == "val")
+    if valsOnly then
+      Hashing.hashParts(
+        members.exports.map(m => s"${m.name}:${members.valTypes.get(m.name).fold("?")(_.full)}")
+      )
+    else Hashing.hashParts(Vector(source))
 
   private val workDir = Files.createTempDirectory("notebook-kernel")
   private val depsLoader = URLClassLoader(depsClasspath.map(_.toUri.toURL).toArray, getClass.getClassLoader)
@@ -67,13 +107,48 @@ final class Evaluator(
     x.zipAll(y, 0L, 0L).find((p, q) => p != q).exists((p, q) => p < q)
 
   private var chainLoader: ClassLoader = depsLoader
+  // per-evaluation output directory counter — naming only, object names are
+  // stable per cell
   private var generation = 0
   private var units = Map.empty[CellId, CellUnit]
-  private var outDirs = Vector.empty[Path]
-  // binding name -> owning cells, most recent evaluation first. A vector so
-  // notebook-order scoping can skip an owner the requesting cell must not
-  // see and still find an older visible definer of the same name.
+  // successful evaluations, oldest first (a re-evaluation moves to the end):
+  // the injection order for unrestricted evals, and the classpath assembly
+  // order for a base rebuilt after a compiler-state discard
+  private var evalOrder = Vector.empty[CellId]
+  // binding name -> owning cells, most recent evaluation first — parse-level
+  // resolution for the bridge path (textual imports) and the
+  // extraction-failure fallback for DAG edges
   private var globalBindings = Map.empty[String, Vector[CellId]]
+
+  /** Child-first classloader layer holding one cell evaluation's classes.
+    * Object names are stable across re-evaluations, so a re-evaluated cell's
+    * classes must shadow the same names deeper in the chain — a plain
+    * parent-first URLClassLoader would keep resolving the oldest definition.
+    * Each layer's directory contains only its own cell's classes, so
+    * child-first lookups cannot shadow kernel or library classes.
+    */
+  private final class CellLayerLoader(outDir: Path, parent: ClassLoader)
+      extends URLClassLoader(Array(outDir.toUri.toURL), parent):
+    override protected def loadClass(name: String, resolve: Boolean): Class[?] =
+      getClassLoadingLock(name).synchronized {
+        val c = findLoadedClass(name) match
+          case null =>
+            try findClass(name)
+            catch case _: ClassNotFoundException => super.loadClass(name, false)
+          case loaded => loaded
+        if resolve then resolveClass(c)
+        c
+      }
+
+  /** Stable wrapper-object name per cell — re-evaluations recompile the same
+    * name, so consumers' bytecode keeps linking across upstream re-runs.
+    * When sanitization is lossy (managed-cell ids like `owner--name`), a
+    * stable hash of the raw id disambiguates colliding ids.
+    */
+  private def objectNameFor(id: CellId): String =
+    val s = sanitize(id)
+    if s == id then s"Cell_$s"
+    else s"Cell_${s}_${java.lang.Integer.toString(id.hashCode & 0x7fffffff, 36)}"
 
   /** REPL-style incremental compilation for the default toolchain: earlier
     * generations resolve from the retained symbol table, so only the first
@@ -90,13 +165,14 @@ final class Evaluator(
   def reset(): Unit =
     chainLoader = depsLoader
     units = Map.empty
-    outDirs = Vector.empty
+    evalOrder = Vector.empty
     globalBindings = Map.empty
     Vars.clear()
     resident.discard()
 
   def invalidate(id: CellId): Unit =
     units -= id
+    evalOrder = evalOrder.filterNot(_ == id)
     globalBindings = globalBindings.view
       .mapValues(_.filterNot(_ == id))
       .filter((_, owners) => owners.nonEmpty)
@@ -166,46 +242,56 @@ final class Evaluator(
     val started = System.nanoTime()
     val scan = DepScan.scan(source).getOrElse(DepScan.emptyScan)
 
-    // notebook-order scoping: resolve each referenced name to its most
-    // recently evaluated VISIBLE owner (empty `visible` = unrestricted)
+    // parse-level name resolution — most recently evaluated VISIBLE owner
+    // per referenced name. The BRIDGE path still links cells with textual
+    // selector imports (an isolated compiler has no context to inject), and
+    // the resident path falls back to this for DAG edges when the extraction
+    // phase failed.
     val visibleSet = visible.toSet
     def ownerFor(n: String): Option[CellId] =
       globalBindings
         .getOrElse(n, Vector.empty)
         .filterNot(_ == id)
         .find(owner => visible.isEmpty || visibleSet(owner))
-    val resolved: Map[String, CellId] =
+    lazy val resolved: Map[String, CellId] =
       scan.referencedNames.iterator.flatMap(n => ownerFor(n).map(n -> _)).toMap
-    val used = resolved.keys.toVector.sorted
-    val importsByCell: Vector[(CellId, Vector[String])] =
-      used.groupBy(resolved(_)).toVector.sortBy(_._1)
-    val importLines = importsByCell.map { (owner, names) =>
-      s"import ${units(owner).objectName}.{${names.mkString(", ")}}"
-    }
+    lazy val importsByCell: Vector[(CellId, Vector[String])] =
+      resolved.keys.toVector.sorted.groupBy(resolved(_)).toVector.sortBy(_._1)
+    val importLines =
+      if bridge.isEmpty then Vector.empty
+      else
+        importsByCell.map { (owner, names) =>
+          s"import ${units(owner).objectName}.{${names.mkString(", ")}}"
+        }
 
     val rewritten = scan.lastExprSpan match
       case Some((start, end)) =>
         source.substring(0, start) + "val __result = (\n" + source.substring(start, end) + "\n)" + source.substring(end)
       case None => source
 
-    val objectName = s"Cell_${sanitize(id)}_$generation"
-    val headerLines = 1 + importLines.length
-    // Display captures are compiled with the cell, so ValueDisplay derivation
-    // sees the bindings' static types (e.g. named-tuple labels). Appended
-    // after the source: they never disturb user-facing diagnostic positions.
-    val capturedNames =
-      if skipCaptures then Vector.empty
-      else scan.valNames ++ (if scan.lastExprSpan.isDefined then Vector("__result") else Vector.empty)
-    val captureLines = capturedNames.distinct.map { n =>
-      s"val `__display_$n` = notebook.kernel.Inspect.of(`$n`)"
-    }
-    val wrapper =
-      s"object $objectName {\n${importLines.mkString("\n")}${if importLines.isEmpty then "" else "\n"}$rewritten\n${captureLines.mkString("\n")}\n}\n"
+    // cross-cell visibility, REPL-style: one root-import layer (plus that
+    // cell's inherited-import layers) per upstream cell object, in notebook
+    // position order (unrestricted evals fall back to evaluation order, most
+    // recent innermost). Never the cell itself — a re-evaluation must not
+    // resolve names against its own previous bindings.
+    val injectionUnits =
+      (if visible.nonEmpty then visible else evalOrder)
+        .filter(v => v != id && units.contains(v))
+        .map(units(_))
+    // the compile inputs beyond the cell's own source: upstream object
+    // names, API hashes and inherited imports, in injection order
+    val snapshot = injectionUnits.map(u => (u.objectName, u.apiHash, u.imports))
+    // recompile-skip: same source compiled against the same upstream world —
+    // the existing classfiles still link (binary compatibility IS "upstream
+    // API hashes unchanged"), so re-running needs only a fresh loader layer
+    // whose init re-executes the cell. This is what keeps value-only
+    // cascades (slider drags) compile-free.
+    val reusedUnit = units.get(id).filter(u =>
+      bridge.isEmpty && u.source == source && u.compiledAgainst == snapshot
+    )
 
-    val genDir = Files.createDirectories(workDir.resolve(s"gen$generation"))
-    val srcFile = genDir.resolve(s"$objectName.scala")
-    Files.write(srcFile, wrapper.getBytes(StandardCharsets.UTF_8))
-    val outDir = Files.createDirectories(genDir.resolve("classes"))
+    val objectName = reusedUnit.fold(objectNameFor(id))(_.objectName)
+    val headerLines = 1 + importLines.length
 
     // With a custom compiler, its own stdlib replaces the kernel's on the
     // compile classpath — two stdlib versions confuse TASTy reading in both
@@ -215,56 +301,93 @@ final class Evaluator(
       val n = p.substring(p.lastIndexOf(java.io.File.separatorChar) + 1)
       n.startsWith("scala3-library") || n.startsWith("scala-library")
     val kernelCp = System.getProperty("java.class.path").split(java.io.File.pathSeparator).toSeq
-    // full classpath including generation outDirs. The resident compiler's
-    // platform snapshots the classpath at each base's FIRST compile and
-    // ignores later changes — which is exactly right: generations older than
-    // the base resolve from their classfiles/TASTy, generations compiled in
-    // the base resolve from its retained symbol table. Without the outDirs, a
-    // discarded base (cancellation, crash) lost every earlier generation:
-    // "Not found: Cell_x_N" until the upstream cell was re-evaluated.
+    // full classpath including the LATEST output dir of every evaluated cell
+    // (stable object names: exactly one dir per cell, no duplicates). The
+    // resident compiler's platform snapshots the classpath at each base's
+    // FIRST compile and ignores later changes — which is exactly right:
+    // cells compiled before the base resolve from their classfiles/TASTy,
+    // cells compiled in the base resolve from its retained symbol table.
+    // Without these dirs, a base rebuilt after a discard (cancellation,
+    // crash) lost every earlier cell: "Not found: Cell_x" until the upstream
+    // cell was re-evaluated.
     val classpathEntries =
       bridge.map(_.libraryJars.map(_.toString)).getOrElse(Nil)
         ++ (if bridge.isDefined then kernelCp.filterNot(isStdlibJar) else kernelCp)
-        ++ (depsClasspath ++ outDirs).map(_.toString)
+        ++ (depsClasspath ++ evalOrder.flatMap(units.get).map(_.outDir)).map(_.toString)
     val classpath = classpathEntries.mkString(java.io.File.pathSeparator)
-
-    // -experimental: cells may use experimental features, and the kernel's own
-    // classes (Inspect, dataframe-nt) referenced by the wrapper carry the flag
-    def argsWith(cp: String) =
-      Vector("-d", outDir.toString, "-classpath", cp)
-        ++ (if supportsExperimentalFlag then Vector("-experimental") else Vector.empty)
-        ++ scalacOptions
-        ++ Vector("-color:never", srcFile.toString)
 
     val compileStarted = System.nanoTime()
     // members extracted during the resident compile itself (None on the
-    // bridge path or if the phase failed — those fall back to TASTy reading)
-    var extracted: Option[TastyBindings.Members] = None
-    val compileErrors: Vector[KernelProtocol.Diagnostic] = bridge match
-      case Some(b) =>
-        val (hasErrors, diags) = b.compile(argsWith(classpath).toArray)
-        if hasErrors then
-          diags.map(d =>
-            KernelProtocol.Diagnostic(
-              d.message,
-              if d.line >= 0 then d.line + 1 - headerLines else 0,
-              d.col,
-              d.severity
+    // bridge path or if the phase failed — those fall back to TASTy reading);
+    // a recompile-skipped re-run reuses the stored extraction unchanged
+    var extracted: Option[TastyBindings.Members] = reusedUnit.map(_.members)
+    var outDir: Path = reusedUnit.map(_.outDir).orNull
+    val compileErrors: Vector[KernelProtocol.Diagnostic] =
+      if reusedUnit.isDefined then Vector.empty
+      else
+        // Display captures are compiled with the cell, so ValueDisplay
+        // derivation sees the bindings' static types (e.g. named-tuple
+        // labels). Appended after the source: they never disturb user-facing
+        // diagnostic positions.
+        val capturedNames =
+          if skipCaptures then Vector.empty
+          else scan.valNames ++ (if scan.lastExprSpan.isDefined then Vector("__result") else Vector.empty)
+        val captureLines = capturedNames.distinct.map { n =>
+          s"val `__display_$n` = notebook.kernel.Inspect.of(`$n`)"
+        }
+        val wrapper =
+          s"object $objectName {\n${importLines.mkString("\n")}${if importLines.isEmpty then "" else "\n"}$rewritten\n${captureLines.mkString("\n")}\n}\n"
+
+        // fresh dir per ATTEMPT (not per success): with stable object names,
+        // a failed compile's debris in a reused dir would be committed by the
+        // next cell's successful eval and shadow real classes in its layer
+        val genDir = Files.createDirectories(workDir.resolve(s"gen$generation"))
+        generation += 1
+        val srcFile = genDir.resolve(s"$objectName.scala")
+        Files.write(srcFile, wrapper.getBytes(StandardCharsets.UTF_8))
+        outDir = Files.createDirectories(genDir.resolve("classes"))
+
+        // -experimental: cells may use experimental features, and the
+        // kernel's own classes (Inspect, dataframe-nt) referenced by the
+        // wrapper carry the flag
+        def argsWith(cp: String) =
+          Vector("-d", outDir.toString, "-classpath", cp)
+            ++ (if supportsExperimentalFlag then Vector("-experimental") else Vector.empty)
+            ++ scalacOptions
+            ++ Vector("-color:never", srcFile.toString)
+
+        bridge match
+          case Some(b) =>
+            val (hasErrors, diags) = b.compile(argsWith(classpath).toArray)
+            if hasErrors then
+              diags.map(d =>
+                KernelProtocol.Diagnostic(
+                  d.message,
+                  if d.line >= 0 then d.line + 1 - headerLines else 0,
+                  d.col,
+                  d.severity
+                )
+              )
+            else Vector.empty
+          case None =>
+            val injectRoots = injectionUnits.map(u => (u.objectName, u.imports))
+            val reporter = new CollectingReporter
+            extracted = resident.compile(
+              argsWith(classpath).toArray,
+              reporter,
+              extractFor = Some(objectName),
+              injectRoots = injectRoots
             )
-          )
-        else Vector.empty
-      case None =>
-        val reporter = new CollectingReporter
-        extracted = resident.compile(argsWith(classpath).toArray, reporter, extractFor = Some(objectName))
-        if reporter.hasErrors then reporter.collected.toVector.map(d => Diagnostic0(d, headerLines))
-        else Vector.empty
+            if reporter.hasErrors then
+              reporter.collected.toVector.map(d => Diagnostic0(d, headerLines))
+            else Vector.empty
 
     val compileMs = (System.nanoTime() - compileStarted) / 1_000_000
 
     if compileErrors.nonEmpty then
       return KernelResponse.EvalFailed(id, "compilation failed", compileErrors, "")
 
-    val loader = URLClassLoader(Array(outDir.toUri.toURL), chainLoader)
+    val loader = CellLayerLoader(outDir, chainLoader)
     val execStarted = System.nanoTime()
     WidgetRuntime.begin() // registrations are a side effect of class init below
     Vars.beginWrites()
@@ -297,10 +420,9 @@ final class Evaluator(
         )
 
       case Right((cls, module)) =>
-        // commit this generation
+        // commit this evaluation: its layer becomes the chain head, its
+        // outDir the cell's latest
         chainLoader = loader
-        generation += 1
-        outDirs :+= outDir
 
         // declared types and the full export list, preferably collected by
         // the extraction phase during the compile; the TASTy read is the
@@ -365,7 +487,21 @@ final class Evaluator(
           if members.exports.nonEmpty then members.exports.map(_.name)
           else (scan.definedNames ++ bindings.map(_.name)).distinct
 
-        units = units.updated(id, CellUnit(id, objectName, outDir, exports))
+        units = units.updated(
+          id,
+          CellUnit(
+            id,
+            objectName,
+            outDir,
+            exports,
+            imports = members.importClauses,
+            source = source,
+            apiHash = apiHashOf(source, members),
+            members = members,
+            compiledAgainst = snapshot
+          )
+        )
+        evalOrder = evalOrder.filterNot(_ == id) :+ id
         globalBindings = {
           val cleared = globalBindings.view
             .mapValues(_.filterNot(_ == id))
@@ -375,16 +511,31 @@ final class Evaluator(
             .filter((_, owners) => owners.nonEmpty)
         }
 
-        val dependsOn = importsByCell.map(_._1)
+        val objectToCell = units.values.map(u => u.objectName -> u.id).toMap
+
+        // DAG edges: post-typer used symbols when the extraction phase ran
+        // (references that actually resolved into another cell's object);
+        // parse-level resolution otherwise (bridge cells, phase failure)
+        val (used, dependsOn) = extracted match
+          case Some(m) =>
+            val owners = m.usedMembers
+              .flatMap((ownerObject, _) => objectToCell.get(ownerObject))
+              .filterNot(_ == id)
+              .distinct
+              .sorted
+            val names = m.usedMembers
+              .map(_._2)
+              .filterNot(_.startsWith("Cell_"))
+              .distinct
+              .sorted
+            (names, owners)
+          case None =>
+            (resolved.keys.toVector.sorted, importsByCell.map(_._1))
 
         // writes to another cell's `var` bypass the DAG: dependents of the
         // owner won't re-run and cached results go silently stale
-        val objectToCell = units.values.map(u => u.objectName -> u.id).toMap
         val warnings = members.foreignVarWrites.map { (ownerObject, varName) =>
-          val ownerCell = objectToCell.getOrElse(
-            ownerObject,
-            ownerObject.replaceFirst("""^Cell_""", "").replaceFirst("""_\d+$""", "")
-          )
+          val ownerCell = objectToCell.getOrElse(ownerObject, ownerObject.stripPrefix("Cell_"))
           s"this cell assigns to var '$varName' defined in cell '$ownerCell' — the DAG cannot see " +
             s"writes: dependents of '$ownerCell' will not re-run and cached results go stale. " +
             "Use a reactive var instead: notebook.kernel.Vars.reactive/set."

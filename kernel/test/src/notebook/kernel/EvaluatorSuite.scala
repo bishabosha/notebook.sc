@@ -575,6 +575,130 @@ class EvaluatorSuite extends munit.FunSuite:
         assertEquals(ev.dependsOn, Vector("pk"))
       case other => fail(s"unexpected: $other")
 
+  test("givens cross cells through implicit search, without naming them"):
+    // context-level root imports carry the GIVEN wildcard — the given is
+    // found by summon in a later cell even though its type (Int) is not
+    // anchored in the defining cell's object
+    evaluator.eval("gdef", "given favorite: Int = 42")
+    evaluator.eval("guse", "val got = summon[Int]\ngot") match
+      case ev: Evaluated =>
+        assertEquals(ev.display, Some(DisplayValue.Atom("Int", "42")))
+        assertEquals(ev.dependsOn, Vector("gdef"))
+      case other => fail(s"unexpected: $other")
+
+  test("a locally shadowed name creates no dependency edge"):
+    evaluator.eval("shadowSrc", "val local = 7")
+    // parse-level scanning used to fabricate an edge for `local`; the typed
+    // trees know it resolves to this cell's own definition
+    evaluator.eval("shadowUser", "val local = 1\nval out = local + 1") match
+      case ev: Evaluated => assertEquals(ev.dependsOn, Vector.empty)
+      case other         => fail(s"unexpected: $other")
+
+  test("a type-only reference still creates the edge"):
+    evaluator.eval("tdef", "class Marker")
+    evaluator.eval("tuse", "val slot: Option[Marker] = None") match
+      case ev: Evaluated => assertEquals(ev.dependsOn, Vector("tdef"))
+      case other         => fail(s"unexpected: $other")
+
+  test("upstream re-evaluation keeps downstream links (stable object names)"):
+    evaluator.eval("stableUp", "val stamp = 1\nclass Payload(val n: Int)")
+    evaluator.eval("stableDown", "val carried = Payload(stamp)\ncarried.n") match
+      case ev: Evaluated => assertEquals(ev.display, Some(DisplayValue.Atom("Int", "1")))
+      case other         => fail(s"unexpected: $other")
+    // redefine upstream with the SAME object name; the consumer recompiles
+    // against the new definition and cross-version named types re-resolve
+    evaluator.eval("stableUp", "val stamp = 5\nclass Payload(val n: Int)")
+    evaluator.eval("stableDown", "val carried = Payload(stamp)\ncarried.n") match
+      case ev: Evaluated => assertEquals(ev.display, Some(DisplayValue.Atom("Int", "5")))
+      case other         => fail(s"unexpected: $other")
+
+  test("imports propagate to cells below"):
+    evaluator.eval("imp1", "import scala.collection.mutable\nval seed = 1")
+    // no import here — mutable comes from the cell above
+    evaluator.eval("imp2", "val m = mutable.Map(\"k\" -> seed)\nm(\"k\")") match
+      case ev: Evaluated =>
+        assertEquals(ev.display, Some(DisplayValue.Atom("Int", "1")))
+      case other => fail(s"unexpected: $other")
+
+  test("imports are scoped by visibility: cells above do not see them"):
+    evaluator.eval("impLow", "import scala.collection.mutable.ArrayBuffer\nval lowSeed = 2")
+    // 'above' the importing cell: the import must NOT be in scope
+    evaluator.eval("impHigh", "val buf = ArrayBuffer(1)", visible = Vector("imp1", "imp2")) match
+      case ef: EvalFailed => assert(ef.message.contains("compilation failed"), ef.message)
+      case other          => fail(s"expected failure, got: $other")
+    // below it (visible includes the importer): resolves
+    evaluator.eval(
+      "impBelow",
+      "val buf = ArrayBuffer(9)\nbuf.head",
+      visible = Vector("imp1", "imp2", "impLow")
+    ) match
+      case ev: Evaluated => assertEquals(ev.display, Some(DisplayValue.Atom("Int", "9")))
+      case other         => fail(s"unexpected: $other")
+
+  test("an import whose prefix is an upstream binding propagates too"):
+    evaluator.eval("impObj", "object Helpers { def twice(n: Int) = n * 2 }")
+    evaluator.eval("impWild", "import Helpers.*\nval sanity = twice(2)")
+    evaluator.eval("impUseWild", "twice(21)") match
+      case ev: Evaluated =>
+        assertEquals(ev.display, Some(DisplayValue.Atom("Int", "42")))
+        // the edge points at the cell OWNING the definition
+        assert(ev.dependsOn.contains("impObj"), ev.dependsOn.toString)
+      case other => fail(s"unexpected: $other")
+
+  test("renaming imports propagate with their selectors"):
+    evaluator.eval("impRen", "import scala.collection.immutable.{TreeMap as OrderedMap}\nval renSeed = 3")
+    evaluator.eval("impRenUse", "val om = OrderedMap(1 -> \"a\")\nom.size") match
+      case ev: Evaluated => assertEquals(ev.display, Some(DisplayValue.Atom("Int", "1")))
+      case other         => fail(s"unexpected: $other")
+
+  test("imports nested inside defs stay local to the cell"):
+    evaluator.eval("impNested", "def helper = { import scala.collection.mutable.ListBuffer; ListBuffer(1).length }\nval nestedOk = helper")
+    evaluator.eval("impNestedUse", "val lb = ListBuffer(1)") match
+      case ef: EvalFailed => assert(ef.message.contains("compilation failed"), ef.message)
+      case other          => fail(s"expected failure, got: $other")
+
+  test("value-only upstream change: downstream re-runs without recompiling"):
+    evaluator.eval("skipUp", "val rate: Int = 1")
+    evaluator.eval("skipDown", "val out = rate * 2\nout", visible = Vector("skipUp")) match
+      case ev: Evaluated =>
+        assertEquals(ev.display, Some(DisplayValue.Atom("Int", "2")))
+        assert(ev.compileMs > 0, "first eval must actually compile")
+      case other => fail(s"unexpected: $other")
+    // the widget/slider shape: source changed, API (val rate: Int) identical
+    evaluator.eval("skipUp", "val rate: Int = 5")
+    evaluator.eval("skipDown", "val out = rate * 2\nout", visible = Vector("skipUp")) match
+      case ev: Evaluated =>
+        assertEquals(ev.display, Some(DisplayValue.Atom("Int", "10")))
+        assertEquals(ev.compileMs, 0L, "unchanged API upstream must not trigger a recompile")
+      case other => fail(s"unexpected: $other")
+    // an API change (Int -> Long) must force the downstream recompile
+    evaluator.eval("skipUp", "val rate: Long = 7L")
+    evaluator.eval("skipDown", "val out = rate * 2\nout", visible = Vector("skipUp")) match
+      case ev: Evaluated =>
+        assertEquals(ev.display, Some(DisplayValue.Atom("Long", "14")))
+        assert(ev.compileMs > 0, "changed upstream API must recompile the consumer")
+      case other => fail(s"unexpected: $other")
+
+  test("recompile-skipped re-runs still re-execute side effects"):
+    evaluator.eval("rerunFx", "println(\"tick\")\nval fx = 1", visible = Vector("skipUp"))
+    evaluator.eval("rerunFx", "println(\"tick\")\nval fx = 1", visible = Vector("skipUp")) match
+      case ev: Evaluated =>
+        assertEquals(ev.stdout.trim, "tick")
+        assertEquals(ev.compileMs, 0L)
+      case other => fail(s"unexpected: $other")
+
+  test("structural cells (classes) always recompile downstream on change"):
+    evaluator.eval("structUp", "class Wide(val a: Int, val b: Int)\nval mk = Wide(1, 2)")
+    evaluator.eval("structDown", "val got = mk.a + mk.b\ngot", visible = Vector("structUp"))
+    // same shape, same source length — but a class-defining cell hashes by
+    // source, so the consumer recompiles rather than risking stale linkage
+    evaluator.eval("structUp", "class Wide(val a: Int, val b: Int)\nval mk = Wide(3, 4)")
+    evaluator.eval("structDown", "val got = mk.a + mk.b\ngot", visible = Vector("structUp")) match
+      case ev: Evaluated =>
+        assertEquals(ev.display, Some(DisplayValue.Atom("Int", "7")))
+        assert(ev.compileMs > 0)
+      case other => fail(s"unexpected: $other")
+
   test("notebook-order scoping: bindings resolve only from visible cells"):
     evaluator.eval("below", "val onlyBelow = 99")
     // unrestricted (empty visible): resolves as before

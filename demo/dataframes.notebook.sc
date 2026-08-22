@@ -20,28 +20,28 @@
       kind = (
         Code = null
       ),
-      source = "import ntdataframe.DataFrame.{col, fun}\nimport java.time.{LocalDate, YearMonth}\n\n// computed column: derive the month; filter: rows by predicate\nval withMonth = frame.withComputed((month = fun(YearMonth.from)(col.date)))\nwithMonth.filter(fun((_: String) == \"food\")(col.category))"
+      source = "import ntdataframe.DataFrame.{col, fun, group, sum, mean, min, max}\nimport java.time.{LocalDate, YearMonth}\n\n// computed column: derive the month; filter: rows by predicate\nval withMonth = frame.withComputed((month = fun(YearMonth.from)(col.date)))\nwithMonth.filter(fun((_: String) == \"food\")(col.category))"
     ),
     (
       id = "c6",
       kind = (
         Code = null
       ),
-      source = "import ntdataframe.DataFrame.{col, group, sum}\n\n// multi-column groupBy: YearMonth x category totals (fincalc's aggregateMonthlyData shape)\nval monthly = withMonth\n  .groupBy(col.month, col.category)\n  .agg(group.key ++ (total = sum(col.amount)))\n\nmonthly.sort(col.month) // TODO: dotty crash if joined with prev value"
+      source = "// multi-column groupBy: YearMonth x category totals (fincalc's aggregateMonthlyData shape)\nval monthly = withMonth\n  .groupBy(col.month, col.category)\n  .agg(group.key ++ (total = sum(col.amount)))\n\nmonthly.sort(col.month) // TODO: dotty crash if joined with prev value"
     ),
     (
       id = "c5",
       kind = (
         Code = null
       ),
-      source = "import ntdataframe.DataFrame.{col, group, mean, min, max}\n\n// per-category stats via the other aggregations\nwithMonth.groupBy(col.category).agg(\n  (\n    category = group.key.category,\n    avg = mean(col.amount),\n    lo = min(col.amount),\n    hi = max(col.amount),\n    n = group.size\n  )\n)"
+      source = "// per-category stats via the other aggregations\nwithMonth.groupBy(col.category).agg(\n  (\n    category = group.key.category,\n    avg = mean(col.amount),\n    lo = min(col.amount),\n    hi = max(col.amount),\n    n = group.size\n  )\n)"
     ),
     (
       id = "c4",
       kind = (
         Code = null
       ),
-      source = "import ntdataframe.DataFrame\n\n// 200 rows: the table shows the first 50, \"show all\" pages the rest from the kernel\ncase class Reading(id: Int, sensor: String, value: Double)\nval readings = DataFrame.from((1 to 200).toList.map(i => Reading(i, s\"s${i % 5}\", (math.sin(i / 10.0) * 100).round / 1.0)))"
+      source = "// 200 rows: the table shows the first 50, \"show all\" pages the rest from the kernel\ncase class Reading(id: Int, sensor: String, value: Double)\nval readings = DataFrame.from((1 to 200).toList.map(i => Reading(i, s\"s${i % 5}\", (math.sin(i / 10.0) * 100).round / 1.0)))"
     )
   ),
   edges = Vector(

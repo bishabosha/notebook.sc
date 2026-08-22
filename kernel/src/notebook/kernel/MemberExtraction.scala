@@ -7,8 +7,9 @@ import dotty.tools.dotc.ast.tpd
 import dotty.tools.dotc.core.Constants
 import dotty.tools.dotc.core.Contexts.{ctx, Context}
 import dotty.tools.dotc.core.Flags
+import dotty.tools.dotc.core.NameOps.*
 import dotty.tools.dotc.core.Phases.Phase
-import dotty.tools.dotc.core.Symbols.Symbol
+import dotty.tools.dotc.core.Symbols.{defn, Symbol}
 import dotty.tools.dotc.core.Types.*
 
 /** Extracts a cell's members (declared val types, importable exports, foreign
@@ -65,11 +66,35 @@ final class MemberExtractionPhase(collector: MemberCollector) extends Phase:
     val valTypes = mutable.Map.empty[String, notebook.core.TypeInfo]
     val exports = mutable.LinkedHashMap.empty[String, TastyBindings.Member]
     val foreignWrites = mutable.LinkedHashSet.empty[(String, String)]
+    val usedMembers = mutable.LinkedHashSet.empty[(String, String)]
 
     def addForeignWrite(ownerName: String, varName: String): Unit =
       val owner = ownerName.stripSuffix("$")
-      if owner.matches("""Cell_\w+_\d+""") && owner != objectName then
+      if owner.startsWith("Cell_") && owner != objectName then
         foreignWrites += ((owner, varName))
+
+    // a reference into ANOTHER cell's wrapper object: the exact post-typer
+    // fact the DAG is built from (parse-level Ident scanning fabricated
+    // edges for locally-shadowed names and missed implicit-resolution uses)
+    def recordUse(sym: Symbol): Unit =
+      if sym.exists && !sym.isRoot then
+        val top = sym.topLevelClass
+        if top.exists && top.maybeOwner == defn.EmptyPackageClass then
+          val owner = top.name.stripModuleClassSuffix.toString
+          if owner.startsWith("Cell_") && owner != objectName then
+            usedMembers += ((owner, sym.name.stripModuleClassSuffix.toString))
+
+    // type-only references (annotations, inferred types) reach other cells
+    // through NamedType parts rather than trees; `seen` guards recursive types
+    val typeRefRecorder = new TypeTraverser:
+      private val seen = mutable.HashSet.empty[Type]
+      def traverse(t: Type): Unit =
+        if seen.add(t) then
+          t match
+            case tr: NamedType =>
+              recordUse(tr.symbol)
+              traverseChildren(t)
+            case _ => traverseChildren(t)
 
     // names starting with "__" are kernel instrumentation (__result, __display_*)
     def add(name: String, kind: String): Unit =
@@ -202,7 +227,7 @@ final class MemberExtractionPhase(collector: MemberCollector) extends Phase:
             else if exported(td.symbol) && !td.symbol.is(Flags.Synthetic) then add(name, "type")
             traverseChildren(tree)
           case tpd.Assign(lhs, _) =>
-            // `x = 5` on a var imported from another cell generation
+            // `x = 5` on a var owned by another cell object
             val sym = lhs.symbol
             if sym.exists && sym.maybeOwner.exists then
               addForeignWrite(sym.maybeOwner.name.toString, sym.name.toString)
@@ -213,10 +238,44 @@ final class MemberExtractionPhase(collector: MemberCollector) extends Phase:
             if sym.exists && sym.maybeOwner.exists then
               addForeignWrite(sym.maybeOwner.name.toString, nm.toString.stripSuffix("_="))
             traverseChildren(tree)
+          case ref: tpd.RefTree =>
+            recordUse(ref.symbol)
+            traverseChildren(tree)
+          case tt: tpd.TypeTree =>
+            if tt.tpe.exists then typeRefRecorder.traverse(tt.tpe)
           case _ =>
             traverseChildren(tree)
 
+    // top-level user imports, harvested as SOURCE TEXT: they are re-typed at
+    // injection time into each downstream compile's root context, which
+    // keeps them valid across compiler-state discards (typed trees would pin
+    // symbols to this base). Only direct children of the wrapper template —
+    // imports nested in defs/blocks stay local, as in a plain object.
+    val importClauses = mutable.LinkedHashSet.empty[String]
+    def collectTopLevelImports(tree: tpd.Tree): Unit = tree match
+      case tpd.PackageDef(_, stats) => stats.foreach(collectTopLevelImports)
+      case td: tpd.TypeDef if td.name.toString == moduleClassName =>
+        td.rhs match
+          case tmpl: tpd.Template =>
+            tmpl.body.foreach {
+              case imp: tpd.Import if imp.span.exists =>
+                val content = ctx.compilationUnit.source.content()
+                val raw = String(content.slice(imp.span.start, imp.span.end)).trim
+                // multi-clause statements give later clauses keyword-less spans
+                importClauses += (if raw.startsWith("import") then raw else "import " + raw)
+              case _ => ()
+            }
+          case _ => ()
+      case _ => ()
+    collectTopLevelImports(root)
+
     traverser.traverse(root)
-    TastyBindings.Members(valTypes.toMap, exports.values.toVector, foreignWrites.toVector)
+    TastyBindings.Members(
+      valTypes.toMap,
+      exports.values.toVector,
+      foreignWrites.toVector,
+      usedMembers.toVector,
+      importClauses.toVector
+    )
   end extract
 end MemberExtractionPhase

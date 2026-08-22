@@ -45,3 +45,23 @@ object Bench:
           depCompile += ev.compileMs
         case other => sys.error(s"unexpected: $other")
     println(s"dependent-cell avg duration=${depTotal / m}ms compile=${depCompile / m}ms")
+
+    // the slider shape: a value-only upstream edit (API unchanged) + the
+    // dependent's re-run. The dependent must skip compilation entirely —
+    // its classfiles still link against the recompiled upstream.
+    var upTotal = 0L
+    var tickTotal = 0L
+    var tickCompile = 0L
+    for i <- 1 to m do
+      evaluator.eval("up", s"val points = ${100 + i}") match
+        case ev: Evaluated => upTotal += ev.durationMs
+        case other         => sys.error(s"unexpected: $other")
+      evaluator.eval("dep", "val ys = (0 until points).map(_ * 2)\nys.sum") match
+        case ev: Evaluated =>
+          tickTotal += ev.durationMs
+          tickCompile += ev.compileMs
+        case other => sys.error(s"unexpected: $other")
+    println(
+      s"widget-tick avg: upstream(recompiles)=${upTotal / m}ms " +
+        s"dependent duration=${tickTotal / m}ms compile=${tickCompile / m}ms (want 0)"
+    )
