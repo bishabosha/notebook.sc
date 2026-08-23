@@ -125,7 +125,7 @@ final class WorkspaceService(
       // an import edit changes name resolution for EVERY cell below — no DAG
       // edge can scope import-provided names (wildcards), so conservatively
       // drop their session state and let the next run sweep them
-      if importsIn(prev.source) != importsIn(source) then
+      if prev.kind == CellKind.Code && importsIn(prev.source) != importsIn(source) then
         importChangedRoots += id
         sessionOk --= cellsBelow(id)
       workspace = workspace.updateCell(id, source)

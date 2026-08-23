@@ -6,6 +6,7 @@ import scala.util.control.NonFatal
 import dotty.tools.dotc.ast.untpd
 import dotty.tools.dotc.core.Contexts.{Context, ContextBase}
 import dotty.tools.dotc.parsing.Parsers.Parser
+import dotty.tools.dotc.reporting.Reporter
 import dotty.tools.dotc.util.SourceFile
 
 /** Parse-level view of a cell for probe-context selection: the names it
@@ -15,12 +16,18 @@ import dotty.tools.dotc.util.SourceFile
   */
 object CellScan:
 
+  // the default context reports through ConsoleReporter — parse errors in a
+  // half-typed (or non-Scala text) cell would print straight to the server's
+  // stdout; scanning must be silent, the errors are not ours to report
+  private def silentCtx: Context =
+    ContextBase().initialCtx.fresh.setReporter(Reporter.NoReporter)
+
   /** Every identifier the source mentions. Noisy by design (locals, method
     * names) — callers intersect with names other cells actually define.
     */
   def refs(source: String): Set[String] =
     try
-      given Context = ContextBase().initialCtx.fresh
+      given Context = silentCtx
       val sourceFile = SourceFile.virtual("<cell>", source)
       val parser = Parser(sourceFile)(using summon[Context].withSource(sourceFile))
       val stats = parser.blockStatSeq()
@@ -41,7 +48,7 @@ object CellScan:
     */
   def imports(source: String): Vector[String] =
     try
-      given Context = ContextBase().initialCtx.fresh
+      given Context = silentCtx
       val sourceFile = SourceFile.virtual("<cell>", source)
       val parser = Parser(sourceFile)(using summon[Context].withSource(sourceFile))
       val out = mutable.LinkedHashSet.empty[String]
@@ -59,7 +66,7 @@ object CellScan:
     */
   def defs(source: String): Set[String] =
     try
-      given Context = ContextBase().initialCtx.fresh
+      given Context = silentCtx
       val sourceFile = SourceFile.virtual("<cell>", source)
       val parser = Parser(sourceFile)(using summon[Context].withSource(sourceFile))
       parser
