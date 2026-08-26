@@ -135,3 +135,19 @@ object TupleUtils:
   /** Result schema of joining `T` with `U` on shared key column `K`. */
   type JoinResult[T, U, K <: String] =
     NamedTuple.Concat[NamedTuple.From[T], JoinCols[U, K]]
+
+  /** The non-key columns `U` contributes to a join on keys `K1, K2`. */
+  type JoinCols2[U, K1 <: String, K2 <: String] =
+    FilterNames[DropName[DropName[Names[NamedTuple.From[U]], K1], K2], U]
+
+  /** Result schema of joining `T` with `U` on shared key columns `K1, K2`. */
+  type JoinResult2[T, U, K1 <: String, K2 <: String] =
+    NamedTuple.Concat[NamedTuple.From[T], JoinCols2[U, K1, K2]]
+
+  /** The non-key columns `U` contributes to a join on keys `K1, K2, K3`. */
+  type JoinCols3[U, K1 <: String, K2 <: String, K3 <: String] =
+    FilterNames[DropName[DropName[DropName[Names[NamedTuple.From[U]], K1], K2], K3], U]
+
+  /** Result schema of joining `T` with `U` on shared key columns `K1, K2, K3`. */
+  type JoinResult3[T, U, K1 <: String, K2 <: String, K3 <: String] =
+    NamedTuple.Concat[NamedTuple.From[T], JoinCols3[U, K1, K2, K3]]

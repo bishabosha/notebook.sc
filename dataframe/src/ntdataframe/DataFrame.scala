@@ -16,6 +16,7 @@ import scala.deriving.Mirror
 import scala.collection.mutable.ArrayBuilder
 import ntdataframe.DataFrame.Single
 import ntdataframe.DataFrame.IsExprRes
+import ntdataframe.DataFrame.IsScanRes
 import ntdataframe.DataFrame.IsConcat
 import ntdataframe.DataFrame.ExprFunc
 
@@ -95,6 +96,8 @@ object DataFrame:
   def min[A: {Ordering as ord}](ref: ColRef[?, A]): GExpr[A] = GMin(ref.name, ord)
   def max[A: {Ordering as ord}](ref: ColRef[?, A]): GExpr[A] = GMax(ref.name, ord)
   def mean[A: {Fractional as frac}](ref: ColRef[?, A]): GExpr[A] = GMean(ref.name, frac)
+  def first[A](ref: ColRef[?, A]): GExpr[A] = GFirst(ref.name)
+  def last[A](ref: ColRef[?, A]): GExpr[A] = GLast(ref.name)
 
   inline def loop[T](arr: IArray[T])(inline f: (T, Int) => Unit): Unit =
     var i = 0
@@ -232,6 +235,11 @@ object DataFrame:
   trait GroupBy[A <: AnyNamedTuple, T]:
     def keys: DataFrame[A]
     def get(filter: GroupKey[A]): Option[DataFrame[T]]
+    /** All groups as (key, frame) pairs in first-occurrence order — on a
+      * sorted frame, that is sorted order, so ordered traversal (e.g. a
+      * month-by-month report) needs no keys/sort/get dance.
+      */
+    def groups: Iterator[(GroupKey[A], DataFrame[T])]
     def columns[Exprs <: Tuple](
         f: DataFrame.Ref[T] ?=> Exprs
     )[Ls <: Tuple: {DataFrame.IsExprLabels[Exprs], SubNames[T]}]: GroupBy[A, FilterNames[Ls, T]]
@@ -323,6 +331,12 @@ object DataFrame:
     def get(filter: Index): Option[DataFrame[T]] =
       materialize(filter)
 
+    def groups: Iterator[(GroupKey[Single[N, V]], DataFrame[T])] =
+      val it = mask match
+        case Left(buckets)  => buckets.iterator.map((k, bs) => k -> materializeDense(k, bs))
+        case Right(buckets) => buckets.iterator.map((k, rs) => k -> materializeSparse(k, rs))
+      it.asInstanceOf[Iterator[(GroupKey[Single[N, V]], DataFrame[T])]]
+
     private def materialize(key: V): Option[DataFrame[T]] =
       mask match
         case Left(buckets) =>
@@ -413,6 +427,12 @@ object DataFrame:
         case v                          => List(v)
       buckets.get(key).map(rows => upstream.selectRows(rows.toArray).asInstanceOf[DataFrame[T]])
 
+    def groups: Iterator[(GroupKey[A], DataFrame[T])] =
+      buckets.iterator.map: (key, rows) =>
+        val k = if keyArity == 1 then key.head else Tuple.fromArray(key.toArray)
+        k.asInstanceOf[GroupKey[A]] ->
+          upstream.selectRows(rows.toArray).asInstanceOf[DataFrame[T]]
+
     def agg[F <: AnyNamedTuple](
         f: (DataFrame.GRef[A, T], DataFrame.Ref[T]) ?=> F
     )[R <: AnyNamedTuple: {IsGExprRes[F], TagsOf as ts}]: DataFrame[R] =
@@ -468,6 +488,9 @@ object DataFrame:
         end match
       case Splice(opt, args) =>
         opt(args.map(compile(df, _)))
+      case RowExpr =>
+        val getters = df.cols.map(c => compile[Any](df, ColRef[Any, Any](c.name)))
+        i => Tuple.fromIArray(getters.map(_(i))).asInstanceOf[T]
     }
 
   def fun[R](f: => R): Expr[Any, R] =
@@ -496,6 +519,77 @@ object DataFrame:
       i => f(x1(i), x2(i), x3(i))
     Splice(opt, IArray(a1, a2, a3))
 
+  def fun[I1, I2, I3, I4, R](
+      f: (I1, I2, I3, I4) => R
+  )(a1: Expr[?, I1], a2: Expr[?, I2], a3: Expr[?, I3], a4: Expr[?, I4]): Expr[Any, R] =
+    val opt: (IArray[ExprFunc[?]] => ExprFunc[R]) = args =>
+      val x1 = args(0).asInstanceOf[ExprFunc[I1]]
+      val x2 = args(1).asInstanceOf[ExprFunc[I2]]
+      val x3 = args(2).asInstanceOf[ExprFunc[I3]]
+      val x4 = args(3).asInstanceOf[ExprFunc[I4]]
+      i => f(x1(i), x2(i), x3(i), x4(i))
+    Splice(opt, IArray(a1, a2, a3, a4))
+
+  def fun[I1, I2, I3, I4, I5, R](
+      f: (I1, I2, I3, I4, I5) => R
+  )(
+      a1: Expr[?, I1],
+      a2: Expr[?, I2],
+      a3: Expr[?, I3],
+      a4: Expr[?, I4],
+      a5: Expr[?, I5]
+  ): Expr[Any, R] =
+    val opt: (IArray[ExprFunc[?]] => ExprFunc[R]) = args =>
+      val x1 = args(0).asInstanceOf[ExprFunc[I1]]
+      val x2 = args(1).asInstanceOf[ExprFunc[I2]]
+      val x3 = args(2).asInstanceOf[ExprFunc[I3]]
+      val x4 = args(3).asInstanceOf[ExprFunc[I4]]
+      val x5 = args(4).asInstanceOf[ExprFunc[I5]]
+      i => f(x1(i), x2(i), x3(i), x4(i), x5(i))
+    Splice(opt, IArray(a1, a2, a3, a4, a5))
+
+  /** The whole current row as a named tuple in schema column order — the row
+    * escape hatch for functions over many/all columns, e.g. a row hash:
+    * `fun((r: NamedTuple.From[Row]) => hash(r.toTuple.toList))(row)`.
+    */
+  def row[T](using DataFrame.Ref[T]): Expr[Any, NamedTuple.From[T]] =
+    RowExpr.asInstanceOf[Expr[Any, NamedTuple.From[T]]]
+
+  /** A stateful running fold — build with [[DataFrame.scan]], attach with
+    * [[DataFrame.withScan]]. Deliberately not an [[Expr]]: scans are only
+    * meaningful evaluated strictly in row order.
+    */
+  final case class ScanExpr[B](
+      init: B,
+      opt: IArray[ExprFunc[?]] => (B, Int) => B,
+      args: IArray[Expr[?, ?]]
+  )
+
+  /** Running column over one input column (inclusive of the current row):
+    * `scan(seed)((bal: BigDecimal, v: BigDecimal) => bal + v)(col.value)`.
+    */
+  def scan[I, B](init: B)(step: (B, I) => B)(arg: Expr[?, I]): ScanExpr[B] =
+    ScanExpr(
+      init,
+      args =>
+        val x1 = args(0).asInstanceOf[ExprFunc[I]]
+        (b, i) => step(b, x1(i)),
+      IArray(arg)
+    )
+
+  /** Running column over two input columns. */
+  def scan[I1, I2, B](
+      init: B
+  )(step: (B, I1, I2) => B)(a1: Expr[?, I1], a2: Expr[?, I2]): ScanExpr[B] =
+    ScanExpr(
+      init,
+      args =>
+        val x1 = args(0).asInstanceOf[ExprFunc[I1]]
+        val x2 = args(1).asInstanceOf[ExprFunc[I2]]
+        (b, i) => step(b, x1(i), x2(i)),
+      IArray(a1, a2)
+    )
+
   type StripExpr[T <: AnyNamedTuple] = InverseMapNT[T, [X] =>> Expr[?, X]]
   type StripGExpr[T <: AnyNamedTuple] = InverseMapNT[T, GExpr]
   type IsExprs[F <: AnyNamedTuple] = F match
@@ -508,6 +602,9 @@ object DataFrame:
     NamedTuple.Map[F, [X] =>> X match { case DataFrame.GExpr[t] => t }]
   type ExprRes[F <: AnyNamedTuple] =
     NamedTuple.Map[F, [X] =>> X match { case DataFrame.Expr[?, t] => t }]
+  type ScanRes[F <: AnyNamedTuple] =
+    NamedTuple.Map[F, [X] =>> X match { case DataFrame.ScanExpr[b] => b }]
+  type IsScanRes[F <: AnyNamedTuple] = [T <: AnyNamedTuple] =>> T <:< ScanRes[F]
   type ColExprName[F <: ColExpr] = F match
     case ColRef[n, ?] => n
   type ColExprType[F <: ColExpr] = F match
@@ -547,6 +644,8 @@ object DataFrame:
   final case class GMin[A](name: String, ord: Ordering[A]) extends GExpr[A]
   final case class GMax[A](name: String, ord: Ordering[A]) extends GExpr[A]
   final case class GMean[A](name: String, frac: Fractional[A]) extends GExpr[A]
+  final case class GFirst[A](name: String) extends GExpr[A]
+  final case class GLast[A](name: String) extends GExpr[A]
 
   /** Materializes a per-group column aggregation: one output cell per group,
     * folded over that group's row indices (`foreachIdx`).
@@ -581,6 +680,8 @@ object DataFrame:
       case GMin(name, ord)    => fold(name)(ord.min, (a, _) => a)
       case GMax(name, ord)    => fold(name)(ord.max, (a, _) => a)
       case GMean(name, frac)  => fold(name)(frac.plus, (a, n) => frac.div(a, frac.fromInt(n)))
+      case GFirst(name)       => fold(name)((a, _) => a, (a, _) => a)
+      case GLast(name)        => fold(name)((_, b) => b, (a, _) => a)
       case GKeys(_) | GCount =>
         throw IllegalStateException(s"not a column aggregation: $gexpr")
   end materializeAggCol
@@ -592,6 +693,9 @@ object DataFrame:
 
   final case class Splice[T](opt: IArray[ExprFunc[?]] => ExprFunc[T], args: IArray[Expr[?, ?]])
       extends Expr[Any, T]
+
+  /** See [[DataFrame.row]] — compiled to a tuple of all columns in order. */
+  case object RowExpr extends Expr[Any, Any]
 
   private given [From <: IArray[Any], T: ClassTag]: scala.collection.BuildFrom[From, T, IArray[T]]
   with
@@ -895,6 +999,79 @@ class DataFrame[T](
     DataFrame(cBuf.result(), len, dBuf.result())
   end withComputed
 
+  /** Running columns: each entry is a [[DataFrame.scan]] fold evaluated
+    * strictly in row order, inclusive of the current row — running balances,
+    * prefix sums, occurrence counters. Sort first to fix the order (suffix
+    * sums are a descending sort away), e.g.
+    * `df.withScan((balance = scan(seed)((b: BigDecimal, v: BigDecimal) => b + v)(col.value)))`.
+    */
+  def withScan[F <: AnyNamedTuple](
+      f: DataFrame.Ref[T] ?=> F
+  )[
+      R <: AnyNamedTuple: {IsScanRes[F], TagsOf as ts},
+      C <: AnyNamedTuple: IsConcat[NamedTuple.From[T], R]
+  ]: DataFrame[C] =
+    val scans =
+      f(using DataFrame.Ref[T]())
+        .asInstanceOf[Tuple]
+        .toIArray
+        .map(_.asInstanceOf[DataFrame.ScanExpr[?]])
+    val names = ts.names
+    val cBuf = IArray.newBuilder[Col[?]] ++= cols
+    val dBuf = IArray.newBuilder[AnyRef] ++= data
+    val dfShows = ts.shows
+    def showOf[A](i: Int): DFShow[A] = dfShows(i).asInstanceOf[DFShow[A]]
+    DataFrame.loop(ts.tags):
+      case (tag @ given ClassTag[t11], i) =>
+        val sc = scans(i).asInstanceOf[DataFrame.ScanExpr[t11]]
+        val step = sc.opt(sc.args.map(DataFrame.compile(this, _)))
+        cBuf += Col[t11](names(i), isDense = true, tag, showOf[t11](i))
+        dBuf += {
+          val arr = new Array[t11](len)
+          var acc = sc.init
+          var j = 0
+          while j < len do
+            acc = step(acc, j)
+            arr(j) = acc
+            j += 1
+          arr
+        }
+    DataFrame(cBuf.result(), len, dBuf.result())
+  end withScan
+
+  /** One row-level expression producing a named tuple, splatted into that
+    * many new columns — for parses that yield several fields at once, e.g.
+    * `df.withUnpacked(fun((d: String) => (category = ..., merchant = ...))(col.description))`.
+    */
+  def withUnpacked[R <: AnyNamedTuple](
+      f: DataFrame.Ref[T] ?=> DataFrame.Expr[?, R]
+  )[C <: AnyNamedTuple: IsConcat[NamedTuple.From[T], R]](using ts: TagsOf[R]): DataFrame[C] =
+    val expr = f(using DataFrame.Ref[T]()).asInstanceOf[DataFrame.Expr[?, Product]]
+    val func = DataFrame.compile(this, expr)
+    val rows = new Array[Product](len)
+    var j = 0
+    while j < len do
+      rows(j) = func(j)
+      j += 1
+    val names = ts.names
+    val cBuf = IArray.newBuilder[Col[?]] ++= cols
+    val dBuf = IArray.newBuilder[AnyRef] ++= data
+    val dfShows = ts.shows
+    def showOf[A](i: Int): DFShow[A] = dfShows(i).asInstanceOf[DFShow[A]]
+    DataFrame.loop(ts.tags):
+      case (tag @ given ClassTag[t12], i) =>
+        cBuf += Col[t12](names(i), isDense = true, tag, showOf[t12](i))
+        dBuf += {
+          val arr = new Array[t12](len)
+          var k = 0
+          while k < len do
+            arr(k) = rows(k).productElement(i).asInstanceOf[t12]
+            k += 1
+          arr
+        }
+    DataFrame(cBuf.result(), len, dBuf.result())
+  end withUnpacked
+
   def sort[F <: DataFrame.ColExpr](
       f: DataFrame.Ref[T] ?=> F,
       descending: Boolean = false
@@ -1044,7 +1221,49 @@ class DataFrame[T](
         DropName[Names[NamedTuple.From[U]], K]
       ] =:= true
   ): DataFrame[JoinResult[T, U, K]] =
-    joinRaw(other, on(using DataFrame.Ref[T]()).name, defaults = None)
+    joinRaw(other, IArray(on(using DataFrame.Ref[T]()).name), defaults = None)
+
+  /** Inner join on a two-column composite key, e.g.
+    * `df.join(other, col.id, col.date)`.
+    */
+  def join[U, F1 <: DataFrame.ColExpr, F2 <: DataFrame.ColExpr](
+      other: DataFrame[U],
+      on1: DataFrame.Ref[T] ?=> F1,
+      on2: DataFrame.Ref[T] ?=> F2
+  )[
+      K1 <: String: {DataFrame.ColName[F1], SubName[T], SubName[U]},
+      K2 <: String: {DataFrame.ColName[F2], SubName[T], SubName[U]}
+  ](using
+      Tuple.Disjoint[
+        Names[NamedTuple.From[T]],
+        DropName[DropName[Names[NamedTuple.From[U]], K1], K2]
+      ] =:= true
+  ): DataFrame[JoinResult2[T, U, K1, K2]] =
+    val ref = DataFrame.Ref[T]()
+    joinRaw(other, IArray(on1(using ref).name, on2(using ref).name), defaults = None)
+
+  /** Inner join on a three-column composite key. */
+  def join[U, F1 <: DataFrame.ColExpr, F2 <: DataFrame.ColExpr, F3 <: DataFrame.ColExpr](
+      other: DataFrame[U],
+      on1: DataFrame.Ref[T] ?=> F1,
+      on2: DataFrame.Ref[T] ?=> F2,
+      on3: DataFrame.Ref[T] ?=> F3
+  )[
+      K1 <: String: {DataFrame.ColName[F1], SubName[T], SubName[U]},
+      K2 <: String: {DataFrame.ColName[F2], SubName[T], SubName[U]},
+      K3 <: String: {DataFrame.ColName[F3], SubName[T], SubName[U]}
+  ](using
+      Tuple.Disjoint[
+        Names[NamedTuple.From[T]],
+        DropName[DropName[DropName[Names[NamedTuple.From[U]], K1], K2], K3]
+      ] =:= true
+  ): DataFrame[JoinResult3[T, U, K1, K2, K3]] =
+    val ref = DataFrame.Ref[T]()
+    joinRaw(
+      other,
+      IArray(on1(using ref).name, on2(using ref).name, on3(using ref).name),
+      defaults = None
+    )
 
   /** Left join: like [[join]] but unmatched left rows are kept, with the
     * appended right columns filled from `defaults` — a named tuple of exactly
@@ -1063,29 +1282,86 @@ class DataFrame[T](
     ] =:= true
   ): DataFrame[JoinResult[T, U, K]] =
     val ds = defaults.asInstanceOf[Tuple].toIArray
-    joinRaw(other, on(using DataFrame.Ref[T]()).name, defaults = Some(ds))
+    joinRaw(other, IArray(on(using DataFrame.Ref[T]()).name), defaults = Some(ds))
+
+  /** Left join on a two-column composite key — see [[leftJoinDefault]], e.g.
+    * `df.leftJoinDefault(cats, col.id, col.date, (category = Unknown))`.
+    */
+  def leftJoinDefault[U, F1 <: DataFrame.ColExpr, F2 <: DataFrame.ColExpr, D <: AnyNamedTuple](
+      other: DataFrame[U],
+      on1: DataFrame.Ref[T] ?=> F1,
+      on2: DataFrame.Ref[T] ?=> F2,
+      defaults: D
+  )[
+      K1 <: String: {DataFrame.ColName[F1], SubName[T], SubName[U]},
+      K2 <: String: {DataFrame.ColName[F2], SubName[T], SubName[U]}
+  ](using
+    D <:< JoinCols2[U, K1, K2],
+    Tuple.Disjoint[
+      Names[NamedTuple.From[T]],
+      DropName[DropName[Names[NamedTuple.From[U]], K1], K2]
+    ] =:= true
+  ): DataFrame[JoinResult2[T, U, K1, K2]] =
+    val ref = DataFrame.Ref[T]()
+    val ds = defaults.asInstanceOf[Tuple].toIArray
+    joinRaw(other, IArray(on1(using ref).name, on2(using ref).name), defaults = Some(ds))
+
+  /** Left join on a three-column composite key — see [[leftJoinDefault]]. */
+  def leftJoinDefault[
+      U,
+      F1 <: DataFrame.ColExpr,
+      F2 <: DataFrame.ColExpr,
+      F3 <: DataFrame.ColExpr,
+      D <: AnyNamedTuple
+  ](
+      other: DataFrame[U],
+      on1: DataFrame.Ref[T] ?=> F1,
+      on2: DataFrame.Ref[T] ?=> F2,
+      on3: DataFrame.Ref[T] ?=> F3,
+      defaults: D
+  )[
+      K1 <: String: {DataFrame.ColName[F1], SubName[T], SubName[U]},
+      K2 <: String: {DataFrame.ColName[F2], SubName[T], SubName[U]},
+      K3 <: String: {DataFrame.ColName[F3], SubName[T], SubName[U]}
+  ](using
+    D <:< JoinCols3[U, K1, K2, K3],
+    Tuple.Disjoint[
+      Names[NamedTuple.From[T]],
+      DropName[DropName[DropName[Names[NamedTuple.From[U]], K1], K2], K3]
+    ] =:= true
+  ): DataFrame[JoinResult3[T, U, K1, K2, K3]] =
+    val ref = DataFrame.Ref[T]()
+    val ds = defaults.asInstanceOf[Tuple].toIArray
+    joinRaw(
+      other,
+      IArray(on1(using ref).name, on2(using ref).name, on3(using ref).name),
+      defaults = Some(ds)
+    )
 
   private def joinRaw[R](
       other: DataFrame[?],
-      keyName: String,
+      keyNames: IArray[String],
       defaults: Option[IArray[AnyRef]]
   ): DataFrame[R] =
-    val rightKey = DataFrame.compile[Any](other, DataFrame.ColRef(keyName))
-    val rightIdx = mutable.HashMap.empty[Any, Int]
+    val keySet = keyNames.toSet
+    def keyOf(getters: IArray[ExprFunc[Any]], i: Int): List[Any] =
+      List.tabulate(getters.length)(k => getters(k)(i))
+    val rightKey = keyNames.map(n => DataFrame.compile[Any](other, DataFrame.ColRef(n)))
+    val rightIdx = mutable.HashMap.empty[List[Any], Int]
     var j = 0
     while j < other.len do
-      val k = rightKey(j)
+      val k = keyOf(rightKey, j)
       require(
         rightIdx.put(k, j).isEmpty,
-        s"join right side is not unique on '$keyName': $k"
+        s"join right side is not unique on '${keyNames.mkString(", ")}': ${k.mkString(", ")}"
       )
       j += 1
-    val leftKey = DataFrame.compile[Any](this, DataFrame.ColRef(keyName))
+    val leftKey = keyNames.map(n => DataFrame.compile[Any](this, DataFrame.ColRef(n)))
     val leftIdxs = ArrayBuilder.ofInt()
     val rightIdxs = ArrayBuilder.ofInt()
     var i = 0
     while i < len do
-      rightIdx.get(leftKey(i)) match
+      rightIdx.get(keyOf(leftKey, i)) match
         case Some(r) =>
           leftIdxs += i
           rightIdxs += r
@@ -1103,7 +1379,7 @@ class DataFrame[T](
     var di = 0 // index into defaults, aligned with the non-key right columns
     while ci < other.cols.length do
       val c = other.cols(ci)
-      if c.name != keyName then
+      if !keySet(c.name) then
         c.tag match
           case given ClassTag[c2] =>
             val get = DataFrame.compile(other, DataFrame.ColRef[Any, c2](c.name))
@@ -1253,6 +1529,13 @@ class DataFrame[T](
     val keysDf = DataFrame[K](kCols.result(), nGroups, kBuf.result())
     DataFrame.GroupByNImpl(outerDf, buckets, keysDf)
   end groupByRaw
+
+  /** The same frame nominally retyped to a schema-equivalent row type,
+    * zero-copy — rebadge an ops-built named-tuple frame as its case-class
+    * row, e.g. `frame.as[NetWorthRow]`.
+    */
+  def as[U](using NamedTuple.From[T] =:= NamedTuple.From[U]): DataFrame[U] =
+    this.asInstanceOf[DataFrame[U]]
 
   /** Column metadata, for in-package consumers ([[DataFramePlot]]). */
   private[ntdataframe] def colsMeta: IArray[Col[?]] = cols
