@@ -5,7 +5,7 @@ Inlined sources of [dataframe-nt](https://github.com/bishabosha/scalar-2025)
 iterate on the library alongside its display integration. Improvements made
 here should flow back upstream.
 
-Vendored at upstream version 0.1.14 (Scala 3.8, no experimental
+Vendored at upstream version 0.1.15 (Scala 3.8, no experimental
 features): adds row `filter`, multi-column `groupBy`, `sum`/`mean`/`min`/`max`
 aggregations, deterministic (first-occurrence) group ordering,
 `BigDecimal`/`YearMonth` instances, CSV sniffing (`CSV.sniff`), blank-cell
@@ -40,3 +40,16 @@ bare value/small tuple per row instead of a `List`.
 (row-level invariants that throw naming the failing row — no more asserts
 smuggled into value functions), `occurrence` (1-based per-value running
 count, the same-day-transaction disambiguator), and `headOption`.
+
+0.1.15 begins the plan-visible expression engine: the comparison/logic
+operators now build reified AST nodes (`Cmp`/`Equality`/`And`/`Or`/`Not` +
+`Lit`) instead of opaque closures, and predicate evaluation (`filter`/
+`partition`/`requireRows`) compiles them into per-column primitive kernels
+(`evalMask`) with a monomorphic index-`gather` replacing the reflective
+generic row copy under every materializer. Measured on 1M rows: Int filter
+14.3 → 3.1 ns/row. `fun`/`map`/`mapN` remain the opaque escape hatch on the
+interpreted per-row path (fine for boxed domains: BigDecimal aggregation is
+within 2x of a hand loop; the gap is 10-70x only on primitive columns).
+Next steps recorded in the notebook TODO: reify arithmetic, batch-compute
+`select`/`withComputed`, and ultimately stage expression trees through the
+resident compiler.

@@ -111,12 +111,19 @@ object DataFrame:
   /** Comparison/logic/mapping operators on column expressions, so the common
     * cases need no `fun` ceremony: `df.filter(col.State === "COMPLETED")`,
     * `col.date.map(YearMonth.from)`, `col.Debit.nonEmpty && !col.flag`.
+    *
+    * Comparisons and logic build REIFIED nodes ([[Cmp]]/[[Equality]]/
+    * [[And]]/[[Or]]/[[Not]]) rather than opaque closures, so predicate
+    * evaluation can compile them into per-column primitive kernels (see
+    * `evalMask`) instead of routing every row through a lambda chain.
+    * `fun`/`map`/`mapN` remain the general escape hatch and keep the
+    * interpreted per-row path.
     */
   extension [A](e: Expr[?, A])
     /** Unary column function with the input type inferred from the column. */
     def map[B](f: A => B): Expr[Any, B] = fun(f)(e)
-    def ===(v: A): Expr[Any, Boolean] = fun((a: A) => a == v)(e)
-    def =!=(v: A): Expr[Any, Boolean] = fun((a: A) => a != v)(e)
+    def ===(v: A): Expr[Any, Boolean] = Equality(negated = false, e, Lit(v))
+    def =!=(v: A): Expr[Any, Boolean] = Equality(negated = true, e, Lit(v))
     def isIn(vs: Set[A]): Expr[Any, Boolean] = fun((a: A) => vs(a))(e)
 
   extension [A, B](t: (Expr[?, A], Expr[?, B]))
@@ -148,10 +155,10 @@ object DataFrame:
     )
 
   extension [A](e: Expr[?, A])(using ord: Ordering[A])
-    def <(v: A): Expr[Any, Boolean] = fun((a: A) => ord.lt(a, v))(e)
-    def <=(v: A): Expr[Any, Boolean] = fun((a: A) => ord.lteq(a, v))(e)
-    def >(v: A): Expr[Any, Boolean] = fun((a: A) => ord.gt(a, v))(e)
-    def >=(v: A): Expr[Any, Boolean] = fun((a: A) => ord.gteq(a, v))(e)
+    def <(v: A): Expr[Any, Boolean] = Cmp(CmpOp.Lt, e, Lit(v), ord)
+    def <=(v: A): Expr[Any, Boolean] = Cmp(CmpOp.Le, e, Lit(v), ord)
+    def >(v: A): Expr[Any, Boolean] = Cmp(CmpOp.Gt, e, Lit(v), ord)
+    def >=(v: A): Expr[Any, Boolean] = Cmp(CmpOp.Ge, e, Lit(v), ord)
 
   extension (e: Expr[?, String])
     def isEmpty: Expr[Any, Boolean] = fun((s: String) => s.isEmpty)(e)
@@ -160,11 +167,11 @@ object DataFrame:
     def startsWith(v: String): Expr[Any, Boolean] = fun((s: String) => s.startsWith(v))(e)
 
   extension (e: Expr[?, Boolean])
-    def unary_! : Expr[Any, Boolean] = fun((b: Boolean) => !b)(e)
-    def &&(other: Expr[?, Boolean]): Expr[Any, Boolean] =
-      fun((a: Boolean, b: Boolean) => a && b)(e, other)
-    def ||(other: Expr[?, Boolean]): Expr[Any, Boolean] =
-      fun((a: Boolean, b: Boolean) => a || b)(e, other)
+    def unary_! : Expr[Any, Boolean] = Not(e)
+    // NOTE not short-circuiting: both sides evaluate for every row (as the
+    // closure-based version always did), which keeps batch evaluation exact
+    def &&(other: Expr[?, Boolean]): Expr[Any, Boolean] = And(e, other)
+    def ||(other: Expr[?, Boolean]): Expr[Any, Boolean] = Or(e, other)
 
   inline def loop[T](arr: IArray[T])(inline f: (T, Int) => Unit): Unit =
     var i = 0
@@ -575,7 +582,172 @@ object DataFrame:
       case RowExpr =>
         val getters = df.cols.map(c => compile[Any](df, ColRef[Any, Any](c.name)))
         i => Tuple.fromIArray(getters.map(_(i))).asInstanceOf[T]
+      case Lit(v) =>
+        val value = v.asInstanceOf[T]
+        _ => value
+      case Cmp(op, lhs, rhs, ord0) =>
+        val l = compile(df, lhs)
+        val r = compile(df, rhs)
+        val ord = ord0.asInstanceOf[Ordering[Any]]
+        val f: ExprFunc[Boolean] = op match
+          case CmpOp.Lt => i => ord.lt(l(i), r(i))
+          case CmpOp.Le => i => ord.lteq(l(i), r(i))
+          case CmpOp.Gt => i => ord.gt(l(i), r(i))
+          case CmpOp.Ge => i => ord.gteq(l(i), r(i))
+        f.asInstanceOf[ExprFunc[T]]
+      case Equality(negated, lhs, rhs) =>
+        val l = compile(df, lhs)
+        val r = compile(df, rhs)
+        val f: ExprFunc[Boolean] =
+          if negated then i => l(i) != r(i) else i => l(i) == r(i)
+        f.asInstanceOf[ExprFunc[T]]
+      case And(lhs, rhs) =>
+        val l = compile(df, lhs).asInstanceOf[ExprFunc[Boolean]]
+        val r = compile(df, rhs).asInstanceOf[ExprFunc[Boolean]]
+        val f: ExprFunc[Boolean] = i => l(i) && r(i)
+        f.asInstanceOf[ExprFunc[T]]
+      case Or(lhs, rhs) =>
+        val l = compile(df, lhs).asInstanceOf[ExprFunc[Boolean]]
+        val r = compile(df, rhs).asInstanceOf[ExprFunc[Boolean]]
+        val f: ExprFunc[Boolean] = i => l(i) || r(i)
+        f.asInstanceOf[ExprFunc[T]]
+      case Not(e) =>
+        val inner = compile(df, e).asInstanceOf[ExprFunc[Boolean]]
+        val f: ExprFunc[Boolean] = i => !inner(i)
+        f.asInstanceOf[ExprFunc[T]]
     }
+
+  /** Monomorphic index-gather per runtime array type (the generic path pays
+    * reflective element access per cell).
+    */
+  private[ntdataframe] def gather(src: AnyRef, indices: Array[Int]): AnyRef =
+    val n = indices.length
+    src match
+      case a: Array[Int] =>
+        val out = new Array[Int](n)
+        var j = 0
+        while j < n do { out(j) = a(indices(j)); j += 1 }
+        out
+      case a: Array[Long] =>
+        val out = new Array[Long](n)
+        var j = 0
+        while j < n do { out(j) = a(indices(j)); j += 1 }
+        out
+      case a: Array[Double] =>
+        val out = new Array[Double](n)
+        var j = 0
+        while j < n do { out(j) = a(indices(j)); j += 1 }
+        out
+      case a: Array[Boolean] =>
+        val out = new Array[Boolean](n)
+        var j = 0
+        while j < n do { out(j) = a(indices(j)); j += 1 }
+        out
+      case a: Array[AnyRef] =>
+        val out = java.lang.reflect.Array
+          .newInstance(a.getClass.getComponentType, n)
+          .asInstanceOf[Array[AnyRef]]
+        var j = 0
+        while j < n do { out(j) = a(indices(j)); j += 1 }
+        out
+      case other => // Float/Byte/Short/Char columns: rare, reflective fallback
+        import java.lang.reflect.Array as JArray
+        val out = JArray.newInstance(other.getClass.getComponentType.nn, n).asInstanceOf[AnyRef]
+        var j = 0
+        while j < n do
+          JArray.set(out, j, JArray.get(other, indices(j)))
+          j += 1
+        out
+
+  /** Batch predicate evaluation: the plan-visible boolean algebra
+    * ([[Cmp]]/[[Equality]]/[[And]]/[[Or]]/[[Not]]) evaluates whole columns
+    * at a time — comparisons against a dense primitive column with its
+    * natural ordering run as monomorphic array kernels (no boxing, no
+    * per-row dispatch); anything opaque (a [[Splice]] from `fun`/`map`)
+    * falls back to the interpreted per-row path for that node only.
+    */
+  private[ntdataframe] def evalMask(df: DataFrame[?], expr: Expr[?, Boolean]): Array[Boolean] =
+    val n = df.len
+
+    def fallback(e: Expr[?, Boolean]): Array[Boolean] =
+      val f = compile(df, e)
+      val out = new Array[Boolean](n)
+      var i = 0
+      while i < n do
+        out(i) = f(i)
+        i += 1
+      out
+
+    def denseArray(name: String): AnyRef | Null =
+      val idx = df.cols.indexWhere(_.name == name)
+      if idx >= 0 && df.cols(idx).isDense then df.data(idx) else null
+
+    inline def kernel[P](xs: Array[P], inline pred: P => Boolean): Array[Boolean] =
+      val out = new Array[Boolean](n)
+      var i = 0
+      while i < n do
+        out(i) = pred(xs(i))
+        i += 1
+      out
+
+    expr match
+      case And(l, r) =>
+        val a = evalMask(df, l)
+        val b = evalMask(df, r)
+        var i = 0
+        while i < n do
+          a(i) = a(i) && b(i)
+          i += 1
+        a
+      case Or(l, r) =>
+        val a = evalMask(df, l)
+        val b = evalMask(df, r)
+        var i = 0
+        while i < n do
+          a(i) = a(i) || b(i)
+          i += 1
+        a
+      case Not(e) =>
+        val a = evalMask(df, e)
+        var i = 0
+        while i < n do
+          a(i) = !a(i)
+          i += 1
+        a
+      case cmp @ Cmp(op, ColRef(name), Lit(v), ord) =>
+        denseArray(name) match
+          case xs: Array[Int] if ord eq Ordering.Int =>
+            val k = v.asInstanceOf[Int]
+            op match
+              case CmpOp.Lt => kernel[Int](xs, _ < k)
+              case CmpOp.Le => kernel[Int](xs, _ <= k)
+              case CmpOp.Gt => kernel[Int](xs, _ > k)
+              case CmpOp.Ge => kernel[Int](xs, _ >= k)
+          case xs: Array[Long] if ord eq Ordering.Long =>
+            val k = v.asInstanceOf[Long]
+            op match
+              case CmpOp.Lt => kernel[Long](xs, _ < k)
+              case CmpOp.Le => kernel[Long](xs, _ <= k)
+              case CmpOp.Gt => kernel[Long](xs, _ > k)
+              case CmpOp.Ge => kernel[Long](xs, _ >= k)
+          case xs: Array[Double] if ord eq Ordering.Double.TotalOrdering =>
+            val k = v.asInstanceOf[Double]
+            op match
+              case CmpOp.Lt => kernel[Double](xs, _ < k)
+              case CmpOp.Le => kernel[Double](xs, _ <= k)
+              case CmpOp.Gt => kernel[Double](xs, _ > k)
+              case CmpOp.Ge => kernel[Double](xs, _ >= k)
+          case _ => fallback(cmp)
+      case eq @ Equality(negated, ColRef(name), Lit(v)) =>
+        denseArray(name) match
+          case xs: Array[Int] =>
+            val k = v.asInstanceOf[Int]
+            if negated then kernel[Int](xs, _ != k) else kernel[Int](xs, _ == k)
+          case xs: Array[AnyRef] =>
+            if negated then kernel[AnyRef](xs, _ != v) else kernel[AnyRef](xs, _ == v)
+          case _ => fallback(eq)
+      case other => fallback(other)
+  end evalMask
 
   def fun[R](f: => R): Expr[Any, R] =
     Splice(_ => _ => f, IArray.empty)
@@ -780,6 +952,26 @@ object DataFrame:
 
   /** See [[DataFrame.row]] — compiled to a tuple of all columns in order. */
   case object RowExpr extends Expr[Any, Any]
+
+  /** A constant. */
+  final case class Lit[A](value: A) extends Expr[Any, A]
+
+  enum CmpOp:
+    case Lt, Le, Gt, Ge
+
+  /** Reified ordering comparison — plan-visible, so predicate evaluation can
+    * emit a primitive per-column kernel when the ordering is the natural one.
+    */
+  final case class Cmp[A](op: CmpOp, lhs: Expr[?, A], rhs: Expr[?, A], ord: Ordering[A])
+      extends Expr[Any, Boolean]
+
+  /** Reified (in)equality test. */
+  final case class Equality[A](negated: Boolean, lhs: Expr[?, A], rhs: Expr[?, A])
+      extends Expr[Any, Boolean]
+
+  final case class And(lhs: Expr[?, Boolean], rhs: Expr[?, Boolean]) extends Expr[Any, Boolean]
+  final case class Or(lhs: Expr[?, Boolean], rhs: Expr[?, Boolean]) extends Expr[Any, Boolean]
+  final case class Not(e: Expr[?, Boolean]) extends Expr[Any, Boolean]
 
   private given [From <: IArray[Any], T: ClassTag]: scala.collection.BuildFrom[From, T, IArray[T]]
   with
@@ -1377,14 +1569,15 @@ class DataFrame[T](
   end sortRaw
 
   /** Rows whose values satisfy the predicate, e.g.
-    * `df.filter(col.date.map(range.contains))`.
+    * `df.filter(col.date.map(range.contains))`. Plan-visible predicates
+    * (comparison/logic operators) evaluate as column kernels via `evalMask`.
     */
   def filter(f: DataFrame.Ref[T] ?=> DataFrame.Expr[?, Boolean]): DataFrame[T] =
-    val pred = DataFrame.compile(this, f(using DataFrame.Ref[T]()))
+    val mask = DataFrame.evalMask(this, f(using DataFrame.Ref[T]()))
     val idxs = ArrayBuilder.ofInt()
     var i = 0
     while i < len do
-      if pred(i) then idxs += i
+      if mask(i) then idxs += i
       i += 1
     selectRows(idxs.result())
 
@@ -1394,12 +1587,12 @@ class DataFrame[T](
   def partition(
       f: DataFrame.Ref[T] ?=> DataFrame.Expr[?, Boolean]
   ): (matches: DataFrame[T], rest: DataFrame[T]) =
-    val pred = DataFrame.compile(this, f(using DataFrame.Ref[T]()))
+    val mask = DataFrame.evalMask(this, f(using DataFrame.Ref[T]()))
     val yes = ArrayBuilder.ofInt()
     val no = ArrayBuilder.ofInt()
     var i = 0
     while i < len do
-      (if pred(i) then yes else no) += i
+      (if mask(i) then yes else no) += i
       i += 1
     (matches = selectRows(yes.result()), rest = selectRows(no.result()))
 
@@ -1411,30 +1604,27 @@ class DataFrame[T](
   def requireRows(label: String)(
       f: DataFrame.Ref[T] ?=> DataFrame.Expr[?, Boolean]
   ): DataFrame[T] =
-    val pred = DataFrame.compile(this, f(using DataFrame.Ref[T]()))
+    val mask = DataFrame.evalMask(this, f(using DataFrame.Ref[T]()))
     var i = 0
     while i < len do
-      if !pred(i) then
+      if !mask(i) then
         val cells = rowStrings(i, i + 1).headOption.fold("")(_.mkString("[", ", ", "]"))
         throw IllegalStateException(s"requireRows '$label' failed at row $i: $cells")
       i += 1
     this
 
-  /** A new frame of the given row indices, in order; all columns densify. */
+  /** A new frame of the given row indices, in order; all columns densify.
+    * Dense columns gather through monomorphic per-array-type loops — the
+    * generic `ClassTag` path went through reflective element access, and
+    * this copy is the materializer under filter/sort/groupBy/joins.
+    */
   private def selectRows(indices: Array[Int]): DataFrame[T] =
     val n = indices.length
     val dBuf = IArray.newBuilder[AnyRef]
     DataFrame.loop(cols) { (col, i) =>
       col.tag match
         case given ClassTag[c] =>
-          if col.isDense then
-            val oldArr = data(i).asInstanceOf[Array[c]]
-            val newArr = Array.ofDim[c](n)
-            var j = 0
-            while j < n do
-              newArr(j) = oldArr(indices(j))
-              j += 1
-            dBuf += newArr
+          if col.isDense then dBuf += DataFrame.gather(data(i), indices)
           else
             // todo: keep sparse?
             val sparse = data(i).asInstanceOf[SparseArr[c]]
