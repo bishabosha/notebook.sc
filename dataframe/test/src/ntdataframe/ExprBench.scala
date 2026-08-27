@@ -1,6 +1,6 @@
 package ntdataframe
 
-import ntdataframe.DataFrame.{col, map2, sum, <}
+import ntdataframe.DataFrame.{col, lit, map2, sum, <}
 
 /** Micro-benchmark: what does the interpreted expression path (`fun`/`mapN`
   * routed through `ExprFunc` chains) cost per row versus a hand-written
@@ -36,7 +36,7 @@ object ExprBench:
 
     println(s"rows: $N (best of 10)")
     println("-- filter: Int column < constant")
-    val f1 = time("expr    filter(col.x < 500)")(df.filter(col.x < 500))
+    val f1 = time("expr    filter(col.x < 500)")(df.filter(col.x < lit(500)))
     val f2 = time("manual  index-collect over Array[Int]"):
       val idx = scala.collection.mutable.ArrayBuilder.ofInt()
       var i = 0

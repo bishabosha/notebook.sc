@@ -88,6 +88,18 @@ object TupleUtils:
   type JoinResult[T, U, K <: String] =
     NamedTuple.Concat[NamedTuple.From[T], JoinCols[U, K]]
 
+  /** [[JoinCols]] with every contributed column wrapped in `Option` — the
+    * schema a defaulting-free left join produces.
+    */
+  type OptJoinResult[T, U, K <: String] =
+    NamedTuple.Concat[NamedTuple.From[T], NamedTuple.Map[JoinCols[U, K], Option]]
+
+  type OptJoinResult2[T, U, K1 <: String, K2 <: String] =
+    NamedTuple.Concat[NamedTuple.From[T], NamedTuple.Map[JoinCols2[U, K1, K2], Option]]
+
+  type OptJoinResult3[T, U, K1 <: String, K2 <: String, K3 <: String] =
+    NamedTuple.Concat[NamedTuple.From[T], NamedTuple.Map[JoinCols3[U, K1, K2, K3], Option]]
+
   /** The non-key columns `U` contributes to a join on keys `K1, K2`. */
   type JoinCols2[U, K1 <: String, K2 <: String] =
     FilterNames[DropName[DropName[Names[NamedTuple.From[U]], K1], K2], U]

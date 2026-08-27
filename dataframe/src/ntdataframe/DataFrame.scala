@@ -122,8 +122,11 @@ object DataFrame:
   extension [A](e: Expr[?, A])
     /** Unary column function with the input type inferred from the column. */
     def map[B](f: A => B): Expr[Any, B] = fun(f)(e)
-    def ===(v: A): Expr[Any, Boolean] = Equality(negated = false, e, Lit(v))
-    def =!=(v: A): Expr[Any, Boolean] = Equality(negated = true, e, Lit(v))
+    def ===(rhs: Expr[?, A]): Expr[Any, Boolean] = Equality(negated = false, e, rhs)
+    /** NOTE: ends in `=` without being `<=`/`>=`/`!=`, so Scala parses it at
+      * assignment precedence — parenthesise inside `&&`/`||` chains.
+      */
+    def !==(rhs: Expr[?, A]): Expr[Any, Boolean] = Equality(negated = true, e, rhs)
     def isIn(vs: Set[A]): Expr[Any, Boolean] = fun((a: A) => vs(a))(e)
 
   extension [A, B](t: (Expr[?, A], Expr[?, B]))
@@ -167,17 +170,48 @@ object DataFrame:
       IArray(e)
     )
 
+  // Binary helpers take an Expr rhs uniformly: a literal is written
+  // explicitly as `lit(v)` (`col.date > lit(cutoff)`), and a second column
+  // works with no extra API (`col.date > col.seedDate`).
   extension [A](e: Expr[?, A])(using ord: Ordering[A])
-    def <(v: A): Expr[Any, Boolean] = Cmp(CmpOp.Lt, e, Lit(v), ord)
-    def <=(v: A): Expr[Any, Boolean] = Cmp(CmpOp.Le, e, Lit(v), ord)
-    def >(v: A): Expr[Any, Boolean] = Cmp(CmpOp.Gt, e, Lit(v), ord)
-    def >=(v: A): Expr[Any, Boolean] = Cmp(CmpOp.Ge, e, Lit(v), ord)
+    def <(rhs: Expr[?, A]): Expr[Any, Boolean] = Cmp(CmpOp.Lt, e, rhs, ord)
+    def <=(rhs: Expr[?, A]): Expr[Any, Boolean] = Cmp(CmpOp.Le, e, rhs, ord)
+    def >(rhs: Expr[?, A]): Expr[Any, Boolean] = Cmp(CmpOp.Gt, e, rhs, ord)
+    def >=(rhs: Expr[?, A]): Expr[Any, Boolean] = Cmp(CmpOp.Ge, e, rhs, ord)
+
+  /** Reified arithmetic on numeric columns — plan-visible [[Arith]] nodes:
+    * `amount = col.credit - col.debit`, `col.value * lit(2)`.
+    */
+  extension [A](e: Expr[?, A])(using num: Numeric[A])
+    def +(rhs: Expr[?, A]): Expr[Any, A] = Arith(ArithOp.Add, e, rhs, num)
+    def -(rhs: Expr[?, A]): Expr[Any, A] = Arith(ArithOp.Sub, e, rhs, num)
+    def *(rhs: Expr[?, A]): Expr[Any, A] = Arith(ArithOp.Mul, e, rhs, num)
+    def unary_- : Expr[Any, A] = Arith(ArithOp.Sub, Lit(num.zero), e, num)
 
   extension (e: Expr[?, String])
     def isEmpty: Expr[Any, Boolean] = fun((s: String) => s.isEmpty)(e)
     def nonEmpty: Expr[Any, Boolean] = fun((s: String) => s.nonEmpty)(e)
-    def containsSubstring(v: String): Expr[Any, Boolean] = fun((s: String) => s.contains(v))(e)
-    def startsWith(v: String): Expr[Any, Boolean] = fun((s: String) => s.startsWith(v))(e)
+    def containsSubstring(rhs: Expr[?, String]): Expr[Any, Boolean] =
+      fun((s: String, v: String) => s.contains(v))(e, rhs)
+    def startsWith(rhs: Expr[?, String]): Expr[Any, Boolean] =
+      fun((s: String, v: String) => s.startsWith(v))(e, rhs)
+
+  /** Option-typed columns (as produced by [[leftJoin]]) coalesce at the
+    * expression level: `col.byDate.orElse(col.single).getOrElse(col.cur)`.
+    */
+  extension [A](e: Expr[?, Option[A]])
+    def orElse(rhs: Expr[?, Option[A]]): Expr[Any, Option[A]] =
+      fun((a: Option[A], b: Option[A]) => a.orElse(b))(e, rhs)
+    def getOrElse(rhs: Expr[?, A]): Expr[Any, A] =
+      fun((a: Option[A], b: A) => a.getOrElse(b))(e, rhs)
+
+  /** String expressions joined with a separator:
+    * `name = concat(" - ")(col.kind, col.merchant)`.
+    */
+  def concat(sep: String)(exprs: Expr[?, String]*): Expr[Any, String] =
+    val opt: IArray[ExprFunc[?]] => ExprFunc[String] = args =>
+      i => args.map(a => a(i).asInstanceOf[String]).mkString(sep)
+    Splice(opt, IArray.from(exprs))
 
   extension (e: Expr[?, Boolean])
     def unary_! : Expr[Any, Boolean] = Not(e)
@@ -333,6 +367,15 @@ object DataFrame:
     def agg[F <: AnyNamedTuple](
         f: (DataFrame.GRef[A, T], DataFrame.Ref[T]) ?=> F
     )[R <: AnyNamedTuple: {IsGExprRes[F], TagsOf}]: DataFrame[R]
+
+    /** Transform each group and merge the results in group order — the
+      * `groups.map(f).reduce(_.merge(_))` idiom, empty-safe:
+      * `byKind.transform((_, g) => g.withScan(...))`.
+      */
+    def transform[U: {Mirror.ProductOf, TagsOf}](
+        f: (GroupKey[A], DataFrame[T]) => DataFrame[U]
+    ): DataFrame[U] =
+      groups.map(f(_, _)).reduceLeftOption(_.merge(_)).getOrElse(DataFrame.empty[U])
 
   private class GroupByImpl[N <: String, V: ClassTag, T](
       upstream: DataFrame[?],
@@ -598,6 +641,15 @@ object DataFrame:
       case Lit(v) =>
         val value = v.asInstanceOf[T]
         _ => value
+      case Arith(op, lhs, rhs, num0) =>
+        val l = compile[Any](df, lhs.asInstanceOf[Expr[?, Any]])
+        val r = compile[Any](df, rhs.asInstanceOf[Expr[?, Any]])
+        val num = num0.asInstanceOf[Numeric[Any]]
+        val f: ExprFunc[Any] = op match
+          case ArithOp.Add => i => num.plus(l(i), r(i))
+          case ArithOp.Sub => i => num.minus(l(i), r(i))
+          case ArithOp.Mul => i => num.times(l(i), r(i))
+        f.asInstanceOf[ExprFunc[T]]
       case Cmp(op, lhs, rhs, ord0) =>
         val l = compile(df, lhs)
         val r = compile(df, rhs)
@@ -957,8 +1009,7 @@ object DataFrame:
 
   sealed trait ColExpr extends Expr[?, ?]:
     def name: String
-  final case class ColRef[L, T](name: String) extends Expr[L, T] with ColExpr:
-    inline def * : this.type *: EmptyTuple = Tuple(this)
+  final case class ColRef[L, T](name: String) extends Expr[L, T] with ColExpr
 
   final case class Splice[T](opt: IArray[ExprFunc[?]] => ExprFunc[T], args: IArray[Expr[?, ?]])
       extends Expr[Any, T]
@@ -986,6 +1037,16 @@ object DataFrame:
   final case class Or(lhs: Expr[?, Boolean], rhs: Expr[?, Boolean]) extends Expr[Any, Boolean]
   final case class Not(e: Expr[?, Boolean]) extends Expr[Any, Boolean]
 
+  private[ntdataframe] enum JoinMode:
+    case Inner
+    case LeftDefault(ds: IArray[AnyRef])
+    case LeftOption
+
+  enum ArithOp:
+    case Add, Sub, Mul
+  final case class Arith[A](op: ArithOp, lhs: Expr[?, A], rhs: Expr[?, A], num: Numeric[A])
+      extends Expr[Any, A]
+
   private given [From <: IArray[Any], T: ClassTag]: scala.collection.BuildFrom[From, T, IArray[T]]
   with
     def fromSpecific(from: From)(it: IterableOnce[T]): IArray[T] = IArray.from(it)
@@ -999,6 +1060,12 @@ object DataFrame:
     val col = Col(valueOf[N], isDense = true, summon[ClassTag[T]], summon[DFShow[T]])
     val data0 = data.asInstanceOf[IterableOnce[T] *: EmptyTuple](0).iterator.toArray
     DataFrame(IArray(col), data0.length, IArray(data0))
+
+  /** A frame from row literals: `DataFrame.of(BalanceRow(...))`. */
+  def of[T: {Mirror.ProductOf, TagsOf}](rows: T*): DataFrame[T] = from(rows)
+
+  /** The empty frame of a schema: `DataFrame.empty[LedgerEntry]`. */
+  def empty[T: {Mirror.ProductOf, TagsOf}]: DataFrame[T] = from(Nil)
 
   def from[T: {Mirror.ProductOf as m, TagsOf as ts}](
       data: IterableOnce[T]
@@ -1477,6 +1544,51 @@ class DataFrame[T](
     DataFrame(cBuf.result(), len, dBuf.result())
   end withScan
 
+  /** [[withScan]] partitioned by a key column — SQL's `OVER (PARTITION BY
+    * key)`: each scan folds independently per key value, in row order, with
+    * no group/split/merge dance, e.g. per-account running balances on one
+    * date-sorted ledger:
+    * `df.withScanBy(col.kind, (balance = cumSum(col.value)))`.
+    */
+  def withScanBy[KF <: DataFrame.ColExpr, F <: AnyNamedTuple](
+      key: DataFrame.Ref[T] ?=> KF,
+      f: DataFrame.Ref[T] ?=> F
+  )[
+      R <: AnyNamedTuple: {IsScanRes[F], TagsOf as ts},
+      C <: AnyNamedTuple: IsConcat[NamedTuple.From[T], R]
+  ]: DataFrame[C] =
+    val ref = DataFrame.Ref[T]()
+    val keyGetter = DataFrame.compile[Any](this, DataFrame.ColRef(key(using ref).name))
+    val scans =
+      f(using ref)
+        .asInstanceOf[Tuple]
+        .toIArray
+        .map(_.asInstanceOf[DataFrame.ScanExpr[?]])
+    val names = ts.names
+    val cBuf = IArray.newBuilder[Col[?]] ++= cols
+    val dBuf = IArray.newBuilder[AnyRef] ++= data
+    val dfShows = ts.shows
+    def showOf[A](i: Int): DFShow[A] = dfShows(i).asInstanceOf[DFShow[A]]
+    DataFrame.loop(ts.tags):
+      case (tag @ given ClassTag[t13], i) =>
+        val sc = scans(i).asInstanceOf[DataFrame.ScanExpr[t13]]
+        val step = sc.opt(sc.args.map(DataFrame.compile(this, _)))
+        cBuf += Col[t13](names(i), isDense = true, tag, showOf[t13](i))
+        dBuf += {
+          val arr = new Array[t13](len)
+          val accs = mutable.HashMap.empty[Any, t13]
+          var j = 0
+          while j < len do
+            val k = keyGetter(j)
+            val acc = step(accs.getOrElse(k, sc.init), j)
+            accs(k) = acc
+            arr(j) = acc
+            j += 1
+          arr
+        }
+    DataFrame(cBuf.result(), len, dBuf.result())
+  end withScanBy
+
   /** One row-level expression producing a named tuple, splatted into that
     * many new columns — for parses that yield several fields at once, e.g.
     * `df.withUnpacked(fun((d: String) => (category = ..., merchant = ...))(col.description))`.
@@ -1767,7 +1879,7 @@ class DataFrame[T](
         DropName[Names[NamedTuple.From[U]], K]
       ] =:= true
   ): DataFrame[JoinResult[T, U, K]] =
-    joinRaw(other, IArray(on(using DataFrame.Ref[T]()).name), defaults = None)
+    joinRaw(other, IArray(on(using DataFrame.Ref[T]()).name), DataFrame.JoinMode.Inner)
 
   /** Inner join on a two-column composite key, e.g.
     * `df.join(other, col.id, col.date)`.
@@ -1786,7 +1898,7 @@ class DataFrame[T](
       ] =:= true
   ): DataFrame[JoinResult2[T, U, K1, K2]] =
     val ref = DataFrame.Ref[T]()
-    joinRaw(other, IArray(on1(using ref).name, on2(using ref).name), defaults = None)
+    joinRaw(other, IArray(on1(using ref).name, on2(using ref).name), DataFrame.JoinMode.Inner)
 
   /** Inner join on a three-column composite key. */
   def join[U, F1 <: DataFrame.ColExpr, F2 <: DataFrame.ColExpr, F3 <: DataFrame.ColExpr](
@@ -1808,7 +1920,7 @@ class DataFrame[T](
     joinRaw(
       other,
       IArray(on1(using ref).name, on2(using ref).name, on3(using ref).name),
-      defaults = None
+      DataFrame.JoinMode.Inner
     )
 
   /** Left join: like [[join]] but unmatched left rows are kept, with the
@@ -1828,7 +1940,7 @@ class DataFrame[T](
     ] =:= true
   ): DataFrame[JoinResult[T, U, K]] =
     val ds = defaults.asInstanceOf[Tuple].toIArray
-    joinRaw(other, IArray(on(using DataFrame.Ref[T]()).name), defaults = Some(ds))
+    joinRaw(other, IArray(on(using DataFrame.Ref[T]()).name), DataFrame.JoinMode.LeftDefault(ds))
 
   /** Left join on a two-column composite key — see [[leftJoinDefault]], e.g.
     * `df.leftJoinDefault(cats, col.id, col.date, (category = Unknown))`.
@@ -1850,7 +1962,7 @@ class DataFrame[T](
   ): DataFrame[JoinResult2[T, U, K1, K2]] =
     val ref = DataFrame.Ref[T]()
     val ds = defaults.asInstanceOf[Tuple].toIArray
-    joinRaw(other, IArray(on1(using ref).name, on2(using ref).name), defaults = Some(ds))
+    joinRaw(other, IArray(on1(using ref).name, on2(using ref).name), DataFrame.JoinMode.LeftDefault(ds))
 
   /** Left join on a three-column composite key — see [[leftJoinDefault]]. */
   def leftJoinDefault[
@@ -1881,13 +1993,74 @@ class DataFrame[T](
     joinRaw(
       other,
       IArray(on1(using ref).name, on2(using ref).name, on3(using ref).name),
-      defaults = Some(ds)
+      DataFrame.JoinMode.LeftDefault(ds)
+    )
+
+  /** Left join keeping every left row, the right side's non-key columns
+    * wrapped in `Option` (`None` where no match) — coalesce downstream with
+    * `col.x.orElse(col.y)`/`col.x.getOrElse(col.z)` instead of inventing
+    * sentinel defaults: `df.leftJoin(cats, col.id)`.
+    */
+  def leftJoin[U, F <: DataFrame.ColExpr](
+      other: DataFrame[U],
+      on: DataFrame.Ref[T] ?=> F
+  )[K <: String: {DataFrame.ColName[F], SubName[T], SubName[U]}](using
+    Tuple.Disjoint[
+      Names[NamedTuple.From[T]],
+      DropName[Names[NamedTuple.From[U]], K]
+    ] =:= true
+  ): DataFrame[OptJoinResult[T, U, K]] =
+    joinRaw(other, IArray(on(using DataFrame.Ref[T]()).name), DataFrame.JoinMode.LeftOption)
+
+  /** Left join on a two-column composite key — see [[leftJoin]]. */
+  def leftJoin[U, F1 <: DataFrame.ColExpr, F2 <: DataFrame.ColExpr](
+      other: DataFrame[U],
+      on1: DataFrame.Ref[T] ?=> F1,
+      on2: DataFrame.Ref[T] ?=> F2
+  )[
+      K1 <: String: {DataFrame.ColName[F1], SubName[T], SubName[U]},
+      K2 <: String: {DataFrame.ColName[F2], SubName[T], SubName[U]}
+  ](using
+    Tuple.Disjoint[
+      Names[NamedTuple.From[T]],
+      DropName[DropName[Names[NamedTuple.From[U]], K1], K2]
+    ] =:= true
+  ): DataFrame[OptJoinResult2[T, U, K1, K2]] =
+    val ref = DataFrame.Ref[T]()
+    joinRaw(other, IArray(on1(using ref).name, on2(using ref).name), DataFrame.JoinMode.LeftOption)
+
+  /** Left join on a three-column composite key — see [[leftJoin]]. */
+  def leftJoin[
+      U,
+      F1 <: DataFrame.ColExpr,
+      F2 <: DataFrame.ColExpr,
+      F3 <: DataFrame.ColExpr
+  ](
+      other: DataFrame[U],
+      on1: DataFrame.Ref[T] ?=> F1,
+      on2: DataFrame.Ref[T] ?=> F2,
+      on3: DataFrame.Ref[T] ?=> F3
+  )[
+      K1 <: String: {DataFrame.ColName[F1], SubName[T], SubName[U]},
+      K2 <: String: {DataFrame.ColName[F2], SubName[T], SubName[U]},
+      K3 <: String: {DataFrame.ColName[F3], SubName[T], SubName[U]}
+  ](using
+    Tuple.Disjoint[
+      Names[NamedTuple.From[T]],
+      DropName[DropName[DropName[Names[NamedTuple.From[U]], K1], K2], K3]
+    ] =:= true
+  ): DataFrame[OptJoinResult3[T, U, K1, K2, K3]] =
+    val ref = DataFrame.Ref[T]()
+    joinRaw(
+      other,
+      IArray(on1(using ref).name, on2(using ref).name, on3(using ref).name),
+      DataFrame.JoinMode.LeftOption
     )
 
   private def joinRaw[R](
       other: DataFrame[?],
       keyNames: IArray[String],
-      defaults: Option[IArray[AnyRef]]
+      mode: DataFrame.JoinMode
   ): DataFrame[R] =
     val keySet = keyNames.toSet
     val rightKey = keyNames.map(n => DataFrame.compile[Any](other, DataFrame.ColRef(n)))
@@ -1910,7 +2083,7 @@ class DataFrame[T](
           leftIdxs += i
           rightIdxs += r
         case None =>
-          if defaults.isDefined then
+          if mode != DataFrame.JoinMode.Inner then
             leftIdxs += i
             rightIdxs += -1
       i += 1
@@ -1927,16 +2100,32 @@ class DataFrame[T](
         c.tag match
           case given ClassTag[c2] =>
             val get = DataFrame.compile(other, DataFrame.ColRef[Any, c2](c.name))
-            val default: c2 = defaults match
-              case Some(ds) => ds(di).asInstanceOf[c2]
-              case None     => null.asInstanceOf[c2]
-            val arr = new Array[c2](n)
-            var r = 0
-            while r < n do
-              arr(r) = if rIdx(r) >= 0 then get(rIdx(r)) else default
-              r += 1
-            cBuf += c.copy(isDense = true)
-            dBuf += arr
+            mode match
+              case DataFrame.JoinMode.LeftOption =>
+                val arr = new Array[Option[c2]](n)
+                var r = 0
+                while r < n do
+                  arr(r) = if rIdx(r) >= 0 then Some(get(rIdx(r))) else None
+                  r += 1
+                val optTag = reflect.ClassTag[Option[c2]](classOf[Option[?]])
+                cBuf += Col[Option[c2]](
+                  c.name,
+                  isDense = true,
+                  optTag,
+                  DFShow.optionShow(using c.dfShow.asInstanceOf[DFShow[c2]])
+                )
+                dBuf += arr
+              case _ =>
+                val default: c2 = mode match
+                  case DataFrame.JoinMode.LeftDefault(ds) => ds(di).asInstanceOf[c2]
+                  case _                                  => null.asInstanceOf[c2]
+                val arr = new Array[c2](n)
+                var r = 0
+                while r < n do
+                  arr(r) = if rIdx(r) >= 0 then get(rIdx(r)) else default
+                  r += 1
+                cBuf += c.copy(isDense = true)
+                dBuf += arr
         di += 1
       ci += 1
     DataFrame(cBuf.result(), n, dBuf.result())

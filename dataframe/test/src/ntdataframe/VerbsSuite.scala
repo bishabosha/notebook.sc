@@ -2,7 +2,7 @@ package ntdataframe
 
 import java.time.{LocalDate, YearMonth}
 
-import ntdataframe.DataFrame.{col, fun, lit, sum, max, count, cumSum, scan, row, ===, =!=, map, map2, map3, map4, map5, containsSubstring, nonEmpty, unary_!, &&, ||, <, >=, isIn}
+import ntdataframe.DataFrame.{col, fun, lit, sum, max, count, cumSum, scan, row, ===, !==, map, map2, map3, map4, map5, containsSubstring, nonEmpty, unary_!, unary_-, &&, ||, <, >, >=, +, -, `*`, orElse, getOrElse, isIn}
 
 /** select / aggregate / expression operators / cumSum / multi-column sort /
   * toVector / writeCSV round-trip — the 0.1.13 ceremony-reduction batch.
@@ -52,21 +52,21 @@ class VerbsSuite extends munit.FunSuite:
     assertEquals(stats.n, txs.length)
 
   test("expression operators: === and logical ops in filter"):
-    val rents = frame.filter(col.name === "rent")
+    val rents = frame.filter(col.name === lit("rent"))
     assertEquals(rents.len, 2)
-    val notRentA = frame.filter((col.name =!= "rent") && (col.kind === "A"))
+    val notRentA = frame.filter((col.name !== lit("rent")) && (col.kind === lit("A")))
     assertEquals(notRentA.len, 3)
-    val either = frame.filter((col.name === "coffee") || (col.name === "salary"))
+    val either = frame.filter((col.name === lit("coffee")) || (col.name === lit("salary")))
     assertEquals(either.len, 2)
-    val negated = frame.filter(!(col.name === "rent"))
+    val negated = frame.filter(!(col.name === lit("rent")))
     assertEquals(negated.len, 3)
 
   test("expression operators: ordering, string ops, isIn, map"):
-    val feb = frame.filter(col.date >= d("2024-02-01"))
+    val feb = frame.filter(col.date >= lit(d("2024-02-01")))
     assertEquals(feb.len, 3)
-    val early = frame.filter(col.date < d("2024-01-10"))
+    val early = frame.filter(col.date < lit(d("2024-01-10")))
     assertEquals(early.len, 1)
-    val f = frame.filter(col.name.containsSubstring("off"))
+    val f = frame.filter(col.name.containsSubstring(lit("off")))
     assertEquals(f.len, 1)
     val ne = frame.filter(col.name.nonEmpty)
     assertEquals(ne.len, txs.length)
@@ -155,7 +155,7 @@ class VerbsSuite extends munit.FunSuite:
     )
 
   test("partition splits both sides in one pass"):
-    val (negatives, positives) = frame.partition(col.amount < BigDecimal(0))
+    val (negatives, positives) = frame.partition(col.amount < lit(BigDecimal(0)))
     assertEquals(negatives.len, 4)
     assertEquals(positives.len, 1)
     assertEquals(positives.materialiseRows.next().name, "salary")
@@ -163,7 +163,7 @@ class VerbsSuite extends munit.FunSuite:
   test("requireRows passes through and names the failing row"):
     assertEquals(frame.requireRows("has name")(col.name.nonEmpty).len, frame.len)
     val err = intercept[IllegalStateException]:
-      frame.requireRows("all positive")(col.amount >= BigDecimal(0))
+      frame.requireRows("all positive")(col.amount >= lit(BigDecimal(0)))
     assert(err.getMessage.nn.contains("all positive"), err.getMessage)
     assert(err.getMessage.nn.contains("coffee"), err.getMessage)
 
@@ -178,7 +178,7 @@ class VerbsSuite extends munit.FunSuite:
   test("headOption and lastOption"):
     assertEquals(frame.headOption.map(_.name), Some("coffee"))
     assertEquals(frame.lastOption.map(_.name), Some("rent"))
-    val empty = frame.filter(col.name === "nope")
+    val empty = frame.filter(col.name === lit("nope"))
     assertEquals(empty.headOption, None)
     assertEquals(empty.lastOption, None)
 
@@ -210,4 +210,75 @@ class VerbsSuite extends munit.FunSuite:
     assertEquals(g.get(("B", "rent")).map(_.len), Some(2))
     val gs = g.groups.toSeq
     assertEquals(gs.map(_(0)), Seq(("A", "coffee"), ("B", "rent"), ("A", "salary"), ("A", "flowers")))
+
+  test("reified arithmetic on numeric columns"):
+    val computed = frame.withComputed(
+      (
+        twice = col.amount * lit(BigDecimal(2)),
+        negated = -col.amount,
+        shifted = col.amount + lit(BigDecimal(1)),
+        zero = col.amount - col.amount
+      )
+    )
+    val first = computed.materialiseRows.next()
+    assertEquals(first.twice, BigDecimal("-7.00"))
+    assertEquals(first.negated, BigDecimal("3.50"))
+    assertEquals(first.shifted, BigDecimal("-2.50"))
+    assertEquals(first.zero, BigDecimal(0))
+
+  test("column-vs-column comparisons"):
+    val tagged = frame.withComputed((cutoff = lit(d("2024-02-01"))))
+    assertEquals(tagged.filter(col.date >= col.cutoff).len, 3)
+    assertEquals(tagged.filter(col.date < col.cutoff).len, 2)
+
+  test("leftJoin wraps right columns in Option; orElse/getOrElse coalesce"):
+    case class Cat(name: String, category: String)
+    val cats = DataFrame.from(List(Cat("rent", "housing"), Cat("coffee", "drinks")))
+    val joined = frame.leftJoin(cats, col.name)
+    assertEquals(
+      Seq.from(joined.materialiseRows.map(_.category)),
+      Seq(Some("drinks"), Some("housing"), None, None, Some("housing"))
+    )
+    case class Fallback(name: String, alt: String)
+    val alts = DataFrame.from(List(Fallback("salary", "income")))
+    val j2 = joined.leftJoin(alts, col.name)
+    val chained = j2.withComputed((chosen = col.category.orElse(col.alt).getOrElse(lit("?"))))
+    assertEquals(
+      Seq.from(chained.materialiseRows.map(_.chosen)),
+      Seq("drinks", "housing", "income", "?", "housing")
+    )
+
+  test("concat joins string expressions with a separator"):
+    val labelled = frame.withComputed((label = DataFrame.concat("/")(col.kind, col.name)))
+    assertEquals(labelled.materialiseRows.next().label, "A/coffee")
+
+  test("of and empty frame literals"):
+    assertEquals(DataFrame.of(txs(0), txs(1)).toVector, Vector(txs(0), txs(1)))
+    assertEquals(DataFrame.empty[Tx].len, 0)
+
+  test("groupBy transform maps groups and merges in group order"):
+    val sorted: DataFrame[Tx] = frame.sort(col.date)
+    val ranked = sorted
+      .groupBy(col.kind)
+      .transform((_, g) => g.withScan((nth = DataFrame.occurrence(col.kind))))
+    assertEquals(
+      Seq.from(ranked.materialiseRows.map(r => (r.kind, r.nth))),
+      Seq(("A", 1), ("A", 2), ("A", 3), ("B", 1), ("B", 2))
+    )
+    val none = DataFrame.empty[Tx].groupBy(col.kind).transform((_, g) => g)
+    assertEquals(none.len, 0)
+
+  test("withScanBy folds each key independently"):
+    val sorted: DataFrame[Tx] = frame.sort(col.date)
+    val bal = sorted.withScanBy(col.kind, (running = cumSum(col.amount)))
+    assertEquals(
+      Seq.from(bal.materialiseRows.map(_.running)),
+      Seq(
+        BigDecimal("-3.50"),
+        BigDecimal("-900"),
+        BigDecimal("2996.50"),
+        BigDecimal("2976.50"),
+        BigDecimal("-1800")
+      )
+    )
 end VerbsSuite

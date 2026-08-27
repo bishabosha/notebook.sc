@@ -24,7 +24,7 @@ row hashes), composite-key `join`/`leftJoinDefault` (two key columns),
 
 0.1.13 is the ceremony/efficiency batch: `select` (projection + rename +
 derivation in one verb; plain col refs are zero-copy), expression operators
-(`===`/`=!=`/`<`/`>=`/`&&`/`||`/`!`/`map`/`isIn`/`containsSubstring`/
+(`===`/`!==`/`<`/`>=`/`&&`/`||`/`!`/`map`/`isIn`/`containsSubstring`/
 `startsWith`/`isEmpty`/`nonEmpty` — no more `fun((s: String) => …)` for the
 common cases), whole-frame `aggregate` returning values directly (with
 `count`), `cumSum`, multi-column `sort` + `sortDesc` (the `descending` flag
@@ -82,3 +82,18 @@ gather), and `foreach` (so `for row <- df do …` iterates frames directly).
 immutable `ArraySeq` view, primitives included), a sparse column is one
 inflating pass, and only genuine computed expressions pay the per-row
 evaluation into a `Vector`.
+
+0.1.20 (breaking): every binary expression helper now takes an `Expr` rhs —
+a literal is written explicitly as `lit(v)` (`col.name === lit("rent")`,
+`col.date > lit(cutoff)`), and a second column needs no extra API
+(`col.date > col.seedDate`). `=!=` is renamed `!==` (note: it parses at
+assignment precedence, so parenthesise inside `&&`/`||` chains). New in the
+same batch: reified arithmetic (`+`/`-`/`*`/unary minus build plan-visible
+`Arith` nodes — `amount = col.credit - col.debit`), `leftJoin` (right
+columns arrive as `Option`, `None` on no match) with expression-level
+`orElse`/`getOrElse` coalescing, `concat(sep)(exprs*)` for string labels,
+`DataFrame.of(rows*)`/`DataFrame.empty[T]` frame literals,
+`GroupBy.transform` (map groups, merge in group order, empty-safe), and
+`withScanBy(key, scans)` — scans folded independently per key value, SQL's
+`OVER (PARTITION BY ...)`. The dead `ColRef.*` tuple-lift sugar is removed
+(write `columns(Tuple1(col.x))` for a single column).
