@@ -97,3 +97,32 @@ columns arrive as `Option`, `None` on no match) with expression-level
 `withScanBy(key, scans)` — scans folded independently per key value, SQL's
 `OVER (PARTITION BY ...)`. The dead `ColRef.*` tuple-lift sugar is removed
 (write `columns(Tuple1(col.x))` for a single column).
+
+0.1.21 (breaking) aligns the vocabulary with the pandas/polars/Spark
+mainstream where our name was a trap or an outlier, and folds one redundant
+verb away:
+
+- `merge` -> `concat` (pandas/polars `concat`, Spark `union`). The old name
+  was actively dangerous: pandas `merge` is a JOIN.
+- `withComputed` -> `withColumns` (polars `with_columns`, Spark
+  `withColumn`). A top-level `lit(v)` entry now builds an RLE-sparse column
+  (one cell, not `len` copies) — which made `withValue` redundant: it is
+  gone, `withColumns((kind = lit(k)))` is the same thing, plan-visible.
+- string `concat` -> `concatStr` (polars `concat_str`), freeing the frame
+  verb name.
+- `head(n)` / `tail(n)` frame slices (pandas/polars).
+
+Reviewed against the same yardstick and deliberately KEPT as-is:
+`distinctOn` (it is exactly postgres `DISTINCT ON` — first row per key in
+frame order; polars `unique` and Spark `dropDuplicates` don't promise
+which row survives); `sort`/`sortDesc` as separate verbs (a `descending`
+flag crashes dotc 3.8 default-arg lifting on def receivers, and same-arity
+overloads break `col` given-injection); `leftJoinDefault` (join +
+fill-defaults in one pass — two verbs in every mainstream API);
+`withUnpacked` (shaped around an expression producing a named tuple, not a
+struct column, so polars' `unnest` name would mislead); `materialiseRows`
+(the name is the cost warning `collect`/`iter_rows` don't give);
+`requireRows`, `occurrence`, `values`, `fun`/`mapN` (no mainstream analog
+or deliberately Scala-shaped); `columns` (projection without restating
+names — polars select-by-name, but typed); `of`/`from`/`column`
+(constructors all pull weight: varargs literals, iterables, single-column).

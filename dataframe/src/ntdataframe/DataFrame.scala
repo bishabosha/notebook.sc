@@ -205,10 +205,10 @@ object DataFrame:
     def getOrElse(rhs: Expr[?, A]): Expr[Any, A] =
       fun((a: Option[A], b: A) => a.getOrElse(b))(e, rhs)
 
-  /** String expressions joined with a separator:
-    * `name = concat(" - ")(col.kind, col.merchant)`.
+  /** String expressions joined with a separator (polars `concat_str`):
+    * `name = concatStr(" - ")(col.kind, col.merchant)`.
     */
-  def concat(sep: String)(exprs: Expr[?, String]*): Expr[Any, String] =
+  def concatStr(sep: String)(exprs: Expr[?, String]*): Expr[Any, String] =
     val opt: IArray[ExprFunc[?]] => ExprFunc[String] = args =>
       i => args.map(a => a(i).asInstanceOf[String]).mkString(sep)
     Splice(opt, IArray.from(exprs))
@@ -369,13 +369,13 @@ object DataFrame:
     )[R <: AnyNamedTuple: {IsGExprRes[F], TagsOf}]: DataFrame[R]
 
     /** Transform each group and merge the results in group order — the
-      * `groups.map(f).reduce(_.merge(_))` idiom, empty-safe:
+      * `groups.map(f).reduce(_.concat(_))` idiom, empty-safe:
       * `byKind.transform((_, g) => g.withScan(...))`.
       */
     def transform[U: {Mirror.ProductOf, TagsOf}](
         f: (GroupKey[A], DataFrame[T]) => DataFrame[U]
     ): DataFrame[U] =
-      groups.map(f(_, _)).reduceLeftOption(_.merge(_)).getOrElse(DataFrame.empty[U])
+      groups.map(f(_, _)).reduceLeftOption(_.concat(_)).getOrElse(DataFrame.empty[U])
 
   private class GroupByImpl[N <: String, V: ClassTag, T](
       upstream: DataFrame[?],
@@ -1278,7 +1278,11 @@ class DataFrame[T](
       dBuf += data(i)
     DataFrame(cBuf.result(), len, dBuf.result())
 
-  def merge[U](
+  /** Rows of `other` appended below this frame's (both schemas equal) —
+    * pandas/polars `concat`, Spark `union`. (NOT pandas `merge`, which is a
+    * join — see [[join]]/[[leftJoin]].)
+    */
+  def concat[U](
       other: DataFrame[U]
   )(using NamedTuple.From[T] =:= NamedTuple.From[U]): DataFrame[T] = {
     require(cols.length == other.cols.length && cols.corresponds(other.cols)(_ == _))
@@ -1411,6 +1415,12 @@ class DataFrame[T](
   /** Iterate the rows: `for b <- balances do report(b)`. */
   def foreach(f: T => Unit)(using Mirror.ProductOf[T]): Unit = materialiseRows.foreach(f)
 
+  /** The first `n` rows (fewer when the frame is shorter). */
+  def head(n: Int): DataFrame[T] = selectRows(Array.range(0, n.min(len).max(0)))
+
+  /** The last `n` rows (fewer when the frame is shorter). */
+  def tail(n: Int): DataFrame[T] = selectRows(Array.range((len - n).max(0), len))
+
   /** The first row, when any. */
   def headOption(using Mirror.ProductOf[T]): Option[T] = materialiseRows.nextOption()
 
@@ -1454,36 +1464,23 @@ class DataFrame[T](
     Files.writeString(Paths.get(path), writeCSV)
     ()
 
-  def withValue[F <: AnyNamedTuple: {TagsOf as ts}](f: F)(using
-      Tuple.Disjoint[Names[F], Names[NamedTuple.From[T]]] =:= true
-  ): DataFrame[NamedTuple.Concat[NamedTuple.From[T], F]] =
-    val vs = f.asInstanceOf[Tuple].toIArray
-    val cBuf = IArray.newBuilder[Col[?]] ++= cols
-    val dBuf = IArray.newBuilder[AnyRef] ++= data
-    val dfShows = ts.shows
-    val names = ts.names
-    def showOf[T](i: Int): DFShow[T] = dfShows(i).asInstanceOf[DFShow[T]]
-    DataFrame.loop(ts.tags):
-      case (tag @ given ClassTag[t8], i) =>
-        val v: t8 = vs(i).asInstanceOf[t8]
-        cBuf += Col[t8](names(i), isDense = false, tag, showOf(i))
-        dBuf += SparseArr[t8](IArray(len), IArray(v))
-    DataFrame(cBuf.result(), len, dBuf.result())
-
-  def withComputed[F <: AnyNamedTuple](
+  /** This frame widened with computed columns (polars `with_columns`,
+    * Spark `withColumn`): `df.withColumns((month = col.date.map(YearMonth.from)))`.
+    * A plain [[DataFrame.lit]] constant is stored RLE-sparse (one cell for
+    * the whole column) instead of materialising `len` copies.
+    */
+  def withColumns[F <: AnyNamedTuple](
       f: DataFrame.Ref[T] ?=> F
   )[
       R <: AnyNamedTuple: {IsExprRes[F], TagsOf as ts},
       C <: AnyNamedTuple: IsConcat[NamedTuple.From[T], R]
   ]: DataFrame[C] =
     val ref = new DataFrame.Ref[T]
-    val exprFuncs =
+    val exprs =
       f(using ref)
         .asInstanceOf[Tuple]
         .toIArray
-        .map: e =>
-          val e0 = e.asInstanceOf[DataFrame.Expr[?, ?]]
-          DataFrame.compile(this, e0)
+        .map(_.asInstanceOf[DataFrame.Expr[?, ?]])
     val names = ts.names
     val cBuf = IArray.newBuilder[Col[?]] ++= cols
     val dBuf = IArray.newBuilder[AnyRef] ++= data
@@ -1491,18 +1488,23 @@ class DataFrame[T](
     def showOf[T](i: Int): DFShow[T] = dfShows(i).asInstanceOf[DFShow[T]]
     DataFrame.loop(ts.tags):
       case (tag @ given ClassTag[t9], i) =>
-        val idxToValue = exprFuncs(i).asInstanceOf[ExprFunc[t9]]
-        cBuf += Col[t9](names(i), isDense = true, tag, showOf[t9](i))
-        dBuf += {
-          val arr = new Array[t9](len)
-          var j = 0
-          while j < len do
-            arr(j) = idxToValue(j)
-            j += 1
-          arr
-        }
+        exprs(i) match
+          case DataFrame.Lit(v) =>
+            cBuf += Col[t9](names(i), isDense = false, tag, showOf[t9](i))
+            dBuf += SparseArr[t9](IArray(len), IArray(v.asInstanceOf[t9]))
+          case e0 =>
+            val idxToValue = DataFrame.compile(this, e0).asInstanceOf[ExprFunc[t9]]
+            cBuf += Col[t9](names(i), isDense = true, tag, showOf[t9](i))
+            dBuf += {
+              val arr = new Array[t9](len)
+              var j = 0
+              while j < len do
+                arr(j) = idxToValue(j)
+                j += 1
+              arr
+            }
     DataFrame(cBuf.result(), len, dBuf.result())
-  end withComputed
+  end withColumns
 
   /** Running columns: each entry is a [[DataFrame.scan]] fold evaluated
     * strictly in row order, inclusive of the current row — running balances,

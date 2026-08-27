@@ -48,7 +48,7 @@ object ExprBench:
 
     println("-- computed: Int * Double column")
     val c1 = time("expr    (col.x, col.y).map2(_ * _)"):
-      df.withComputed((z = (col.x, col.y).map2(_ * _)))
+      df.withColumns((z = (col.x, col.y).map2(_ * _)))
     val c2 = time("manual  fused loop into Array[Double]"):
       val out = new Array[Double](N)
       var i = 0

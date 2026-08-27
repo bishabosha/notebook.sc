@@ -72,7 +72,7 @@ class VerbsSuite extends munit.FunSuite:
     assertEquals(ne.len, txs.length)
     val chosen = frame.filter(col.name.isIn(Set("rent", "salary")))
     assertEquals(chosen.len, 3)
-    val upper = frame.withComputed((up = col.name.map(_.toUpperCase)))
+    val upper = frame.withColumns((up = col.name.map(_.toUpperCase)))
     assertEquals(upper.materialiseRows.next().up, "COFFEE")
 
   test("cumSum is the running-sum scan"):
@@ -124,7 +124,7 @@ class VerbsSuite extends munit.FunSuite:
     assertEquals(back.toVector, rows.toVector)
 
   test("map2/map3 infer input types from the columns"):
-    val labelled = frame.withComputed(
+    val labelled = frame.withColumns(
       (
         pair = (col.kind, col.name).map2((k, n) => s"$k/$n"),
         triple = (col.kind, col.date, col.amount).map3((k, d, a) => s"$k$d$a")
@@ -135,7 +135,7 @@ class VerbsSuite extends munit.FunSuite:
     assertEquals(first.triple, s"A${d("2024-01-05")}-3.50")
 
   test("map4/map5 infer input types from the columns"):
-    val labelled = frame.withComputed(
+    val labelled = frame.withColumns(
       (
         four = (col.kind, col.date, col.name, col.amount).map4((k, d, n, a) => s"$k$d$n$a"),
         five = (col.kind, col.date, col.name, col.amount, col.kind).map5((k, d, n, a, k2) =>
@@ -191,8 +191,8 @@ class VerbsSuite extends munit.FunSuite:
     // bare dense col refs wrap the backing array (primitive columns included)
     val nth = frame.withScan((nth = DataFrame.occurrence(col.kind)))
     assertEquals(nth.values(col.nth), Vector(1, 1, 2, 3, 2))
-    // withValue columns are RLE-sparse — values inflates them
-    val tagged = frame.withValue((source = "test"))
+    // lit columns are RLE-sparse — values inflates them
+    val tagged = frame.withColumns((source = lit("test")))
     assertEquals(tagged.values(col.source), Vector.fill(txs.length)("test"))
     assertEquals(
       frame.values((col.kind, col.name).map2((k, n) => s"$k/$n")).take(2),
@@ -212,7 +212,7 @@ class VerbsSuite extends munit.FunSuite:
     assertEquals(gs.map(_(0)), Seq(("A", "coffee"), ("B", "rent"), ("A", "salary"), ("A", "flowers")))
 
   test("reified arithmetic on numeric columns"):
-    val computed = frame.withComputed(
+    val computed = frame.withColumns(
       (
         twice = col.amount * lit(BigDecimal(2)),
         negated = -col.amount,
@@ -227,7 +227,7 @@ class VerbsSuite extends munit.FunSuite:
     assertEquals(first.zero, BigDecimal(0))
 
   test("column-vs-column comparisons"):
-    val tagged = frame.withComputed((cutoff = lit(d("2024-02-01"))))
+    val tagged = frame.withColumns((cutoff = lit(d("2024-02-01"))))
     assertEquals(tagged.filter(col.date >= col.cutoff).len, 3)
     assertEquals(tagged.filter(col.date < col.cutoff).len, 2)
 
@@ -242,14 +242,14 @@ class VerbsSuite extends munit.FunSuite:
     case class Fallback(name: String, alt: String)
     val alts = DataFrame.from(List(Fallback("salary", "income")))
     val j2 = joined.leftJoin(alts, col.name)
-    val chained = j2.withComputed((chosen = col.category.orElse(col.alt).getOrElse(lit("?"))))
+    val chained = j2.withColumns((chosen = col.category.orElse(col.alt).getOrElse(lit("?"))))
     assertEquals(
       Seq.from(chained.materialiseRows.map(_.chosen)),
       Seq("drinks", "housing", "income", "?", "housing")
     )
 
   test("concat joins string expressions with a separator"):
-    val labelled = frame.withComputed((label = DataFrame.concat("/")(col.kind, col.name)))
+    val labelled = frame.withColumns((label = DataFrame.concatStr("/")(col.kind, col.name)))
     assertEquals(labelled.materialiseRows.next().label, "A/coffee")
 
   test("of and empty frame literals"):

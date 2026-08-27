@@ -24,7 +24,7 @@ class AggregationSuite extends munit.FunSuite:
 
   def withMonth: DataFrame[TxMonth] = DataFrame
     .from(txs)
-    .withComputed((month = fun((d: LocalDate) => YearMonth.from(d))(col.date)))
+    .withColumns((month = fun((d: LocalDate) => YearMonth.from(d))(col.date)))
 
   test("fincalc monthly aggregation: multi-key groupBy + sum"):
     val aggregated = withMonth

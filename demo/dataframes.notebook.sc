@@ -26,7 +26,7 @@
       kind = (
         Code = null
       ),
-      source = "import ntdataframe.DataFrame.{col, fun, group, sum, mean, min, max}\nimport java.time.{LocalDate, YearMonth}\n\n// computed column: derive the month; filter: rows by predicate\nval withMonth = frame.withComputed((month = fun(YearMonth.from)(col.date)))\nwithMonth.filter(fun((_: String) == \"food\")(col.category))",
+      source = "import ntdataframe.DataFrame.{col, fun, group, sum, mean, min, max}\nimport java.time.{LocalDate, YearMonth}\n\n// computed column: derive the month; filter: rows by predicate\nval withMonth = frame.withColumns((month = fun(YearMonth.from)(col.date)))\nwithMonth.filter(fun((_: String) == \"food\")(col.category))",
       managedBy = null,
       widget = null,
       registeredUnder = null

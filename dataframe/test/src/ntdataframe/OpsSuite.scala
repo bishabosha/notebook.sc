@@ -2,7 +2,7 @@ package ntdataframe
 
 import java.time.LocalDate
 
-import ntdataframe.DataFrame.col
+import ntdataframe.DataFrame.{col, lit}
 
 /** distinctOn / rename / join / leftJoinDefault — the relational ops the
   * fincalc ledger pipeline needs (merge accounts, unify vendor schemas,
@@ -36,7 +36,7 @@ class OpsSuite extends munit.FunSuite:
     )
 
   test("distinct on all columns"):
-    val doubled = frame.merge(frame)
+    val doubled = frame.concat(frame)
     assertEquals(doubled.len, rows.length * 2)
     assertEquals(doubled.distinct.len, rows.length)
 
@@ -51,7 +51,7 @@ class OpsSuite extends munit.FunSuite:
       frame.rename(col.amount, "name")
 
   test("inner join appends right columns and drops unmatched"):
-    val cats = DataFrame.column((id = Seq("a", "b"))).withValue((category = "spend"))
+    val cats = DataFrame.column((id = Seq("a", "b"))).withColumns((category = lit("spend")))
     val joined = frame.join(cats, col.id)
     assertEquals(joined.columnNames.toSeq, Seq("id", "date", "name", "amount", "category"))
     // "c" has no match and is dropped; all four a/b rows survive
@@ -61,7 +61,7 @@ class OpsSuite extends munit.FunSuite:
   test("leftJoinDefault keeps unmatched rows with defaults"):
     val cats = DataFrame
       .column((id = Seq("a", "b")))
-      .withComputed((category = DataFrame.fun((i: String) => s"cat-$i")(col.id)))
+      .withColumns((category = DataFrame.fun((i: String) => s"cat-$i")(col.id)))
     val joined = frame.leftJoinDefault(cats, col.id, (category = "unknown"))
     assertEquals(joined.len, rows.length)
     val byId = Seq.from(joined.materialiseRows.map(r => r.id -> r.category))
@@ -71,7 +71,7 @@ class OpsSuite extends munit.FunSuite:
     )
 
   test("join rejects a non-unique right side"):
-    val dup = DataFrame.column((id = Seq("a", "a"))).withValue((category = "x"))
+    val dup = DataFrame.column((id = Seq("a", "a"))).withColumns((category = lit("x")))
     intercept[IllegalArgumentException]:
       frame.join(dup, col.id)
 end OpsSuite

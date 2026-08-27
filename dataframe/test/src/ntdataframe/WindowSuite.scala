@@ -2,7 +2,7 @@ package ntdataframe
 
 import java.time.LocalDate
 
-import ntdataframe.DataFrame.{col, fun, group, scan, sum, first, last, row}
+import ntdataframe.DataFrame.{col, fun, group, lit, scan, sum, first, last, row}
 
 /** groups / withScan / withUnpacked / row / composite-key joins / first-last —
   * the windowed and row-level ops that keep the fincalc pipeline (running
@@ -40,7 +40,7 @@ class WindowSuite extends munit.FunSuite:
     // intermediate vals: dotc 3.8.x crashes on chained calls with inferred
     // trailing type-parameter clauses
     val sorted: DataFrame[Tx] = frame.sort(col.date)
-    val monthly = sorted.withComputed((month = fun((d: LocalDate) => d.getMonthValue)(col.date)))
+    val monthly = sorted.withColumns((month = fun((d: LocalDate) => d.getMonthValue)(col.date)))
     val gs = monthly.groupBy(col.month, col.kind).groups.toSeq
     assertEquals(gs.map(_(0)), Seq((1, "A"), (1, "B"), (2, "A"), (3, "B")))
     val febA = gs(2)(1)
@@ -53,7 +53,7 @@ class WindowSuite extends munit.FunSuite:
 
   test("groups works on a sparse (RLE) grouping column"):
     val sorted: DataFrame[Tx] = frame.sort(col.kind)
-    val tagged = sorted.withValue((source = "test")) // withValue columns are RLE-sparse
+    val tagged = sorted.withColumns((source = lit("test"))) // lit columns are RLE-sparse
     val sparse = tagged.groupBy(col.source)
     val gs = sparse.groups.toSeq
     assertEquals(gs.map(_(0)), Seq("test"))
@@ -83,7 +83,7 @@ class WindowSuite extends munit.FunSuite:
         g.withScan(
           (note = scan("")((acc: String, k: String, n: String) => s"$acc/$k:$n")(col.kind, col.name))
         )
-      .reduce(_.merge(_))
+      .reduce(_.concat(_))
     assertEquals(
       Seq.from(perKind.materialiseRows.map(_.note)),
       Seq("/A:coffee", "/A:coffee/A:salary", "/A:coffee/A:salary/A:flowers", "/B:rent", "/B:rent/B:rent")
@@ -106,7 +106,7 @@ class WindowSuite extends munit.FunSuite:
     )
 
   test("row exposes the whole row in schema order"):
-    val hashed = frame.withComputed(
+    val hashed = frame.withColumns(
       (rowHash = fun((r: NamedTuple.From[Tx]) => r.toTuple.toList.mkString("|"))(row))
     )
     val first = hashed.materialiseRows.next()
@@ -164,7 +164,7 @@ class WindowSuite extends munit.FunSuite:
     )
 
   test("fun arity 4 and 5"):
-    val f4 = frame.withComputed(
+    val f4 = frame.withColumns(
       (
         combo = fun((k: String, dt: LocalDate, n: String, a: BigDecimal) => s"$k$dt$n$a")(
           col.kind,
