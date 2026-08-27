@@ -2,13 +2,12 @@ package ntdataframe
 
 import java.time.{LocalDate, YearMonth}
 
-import ntdataframe.DataFrame.{col, fun, sum, max, count, cumSum, scan, row, ===, =!=, map, map2, map3, containsSubstring, nonEmpty, unary_!, &&, ||, <, >=, isIn}
+import ntdataframe.DataFrame.{col, fun, lit, sum, max, count, cumSum, scan, row, ===, =!=, map, map2, map3, map4, map5, containsSubstring, nonEmpty, unary_!, &&, ||, <, >=, isIn}
 
 /** select / aggregate / expression operators / cumSum / multi-column sort /
   * toVector / writeCSV round-trip — the 0.1.13 ceremony-reduction batch.
   */
 class VerbsSuite extends munit.FunSuite:
-  import TupleUtils.{given scala.deriving.Mirror}
 
   case class Tx(kind: String, date: LocalDate, name: String, amount: BigDecimal)
 
@@ -134,6 +133,26 @@ class VerbsSuite extends munit.FunSuite:
     val first = labelled.materialiseRows.next()
     assertEquals(first.pair, "A/coffee")
     assertEquals(first.triple, s"A${d("2024-01-05")}-3.50")
+
+  test("map4/map5 infer input types from the columns"):
+    val labelled = frame.withComputed(
+      (
+        four = (col.kind, col.date, col.name, col.amount).map4((k, d, n, a) => s"$k$d$n$a"),
+        five = (col.kind, col.date, col.name, col.amount, col.kind).map5((k, d, n, a, k2) =>
+          s"$k$d$n$a$k2"
+        )
+      )
+    )
+    val first = labelled.materialiseRows.next()
+    assertEquals(first.four, s"A${d("2024-01-05")}coffee-3.50")
+    assertEquals(first.five, s"A${d("2024-01-05")}coffee-3.50A")
+
+  test("lit is a plan-visible constant column"):
+    val tagged = frame.select((name = col.name, source = lit("import"), n = lit(1)))
+    assertEquals(
+      Seq.from(tagged.materialiseRows.map(r => (r.name, r.source, r.n))).take(2),
+      Seq(("coffee", "import", 1), ("rent", "import", 1))
+    )
 
   test("partition splits both sides in one pass"):
     val (negatives, positives) = frame.partition(col.amount < BigDecimal(0))

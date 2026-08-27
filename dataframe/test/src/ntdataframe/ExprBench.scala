@@ -8,7 +8,6 @@ import ntdataframe.DataFrame.{col, map2, sum, <}
   * `./mill dataframe.test.runMain ntdataframe.ExprBench`.
   */
 object ExprBench:
-  import TupleUtils.{given scala.deriving.Mirror}
 
   case class Row(id: Int, x: Int, y: Double, b: BigDecimal)
 

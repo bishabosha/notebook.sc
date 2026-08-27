@@ -8,7 +8,6 @@ import ntdataframe.DataFrame.col
   * series color domains, folding past the palette size.
   */
 class PlotSuite extends munit.FunSuite:
-  import TupleUtils.{given scala.deriving.Mirror}
 
   case class Row(month: YearMonth, category: String, total: BigDecimal)
 

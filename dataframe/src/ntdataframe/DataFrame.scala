@@ -136,6 +136,19 @@ object DataFrame:
     /** Ternary column function with input types inferred from the columns. */
     def map3[D](f: (A, B, C) => D): Expr[Any, D] = fun(f)(t(0), t(1), t(2))
 
+  extension [A, B, C, D](t: (Expr[?, A], Expr[?, B], Expr[?, C], Expr[?, D]))
+    /** 4-ary column function with input types inferred from the columns. */
+    def map4[E](f: (A, B, C, D) => E): Expr[Any, E] = fun(f)(t(0), t(1), t(2), t(3))
+
+  extension [A, B, C, D, E](t: (Expr[?, A], Expr[?, B], Expr[?, C], Expr[?, D], Expr[?, E]))
+    /** 5-ary column function with input types inferred from the columns. */
+    def map5[F](f: (A, B, C, D, E) => F): Expr[Any, F] = fun(f)(t(0), t(1), t(2), t(3), t(4))
+
+  /** Plan-visible constant column: `series = lit("Total Spending")` — the
+    * reified [[Lit]] node, where `fun(v)` would hide the constant in a splice.
+    */
+  def lit[A](v: A): Expr[Any, A] = Lit(v)
+
   /** 1-based running count of equal values seen so far in the column — the
     * disambiguator for repeated keys (same-day transactions etc.):
     * `df.withScan((dateIdx = occurrence(col.date)))`.

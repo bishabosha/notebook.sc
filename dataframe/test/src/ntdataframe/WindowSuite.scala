@@ -10,7 +10,6 @@ import ntdataframe.DataFrame.{col, fun, group, scan, sum, first, last, row}
   * the frame world.
   */
 class WindowSuite extends munit.FunSuite:
-  import TupleUtils.{given scala.deriving.Mirror}
 
   case class Tx(kind: String, date: LocalDate, name: String, amount: BigDecimal)
 

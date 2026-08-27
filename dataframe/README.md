@@ -53,3 +53,18 @@ within 2x of a hand loop; the gap is 10-70x only on primitive columns).
 Next steps recorded in the notebook TODO: reify arithmetic, batch-compute
 `select`/`withComputed`, and ultimately stage expression trees through the
 resident compiler.
+
+0.1.16 drops the 3.6-era compat layer from `TupleUtils`: the
+`Mirror.ProductOf` bridge given for named tuples (Scala 3.8 synthesizes
+named-tuple mirrors natively), the `Summoned` opaque helper, and the unused
+`Strings`/`UpperBounded`/`SubLabels`/`LookupName` type machinery. No user
+code changes beyond deleting `import TupleUtils.{given scala.deriving.Mirror}`
+— the type-level helpers that back the public API (`FilterNames`, `Project`,
+rename/join schema types) are unchanged.
+
+0.1.17: `lit(v)` — a plan-visible constant column (the reified `Lit` node;
+`fun(v)` hid the constant in a splice) — and `map4`/`map5` completing the
+inferred-input mapN family. fincalc's last two annotated `fun` lambdas (the
+5-ary id hashes) are now inferred `map5` calls, and every constant column
+(`kind = lit(Token.toString)`, `category = lit("")`, chart series labels)
+reads as data instead of a nullary function splice.

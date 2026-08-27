@@ -9,7 +9,6 @@ import ntdataframe.DataFrame.col
   * apply id → category lookups).
   */
 class OpsSuite extends munit.FunSuite:
-  import TupleUtils.{given scala.deriving.Mirror}
 
   case class Row(id: String, date: LocalDate, name: String, amount: BigDecimal)
 

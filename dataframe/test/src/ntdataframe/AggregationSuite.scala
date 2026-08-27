@@ -8,7 +8,6 @@ import ntdataframe.DataFrame.{col, group, fun, sum, mean, min, max}
   * totals over BigDecimal amounts) expressed as dataframe operations.
   */
 class AggregationSuite extends munit.FunSuite:
-  import TupleUtils.{given scala.deriving.Mirror}
 
   case class Tx(date: LocalDate, category: String, diff: BigDecimal)
 

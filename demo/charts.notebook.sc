@@ -16,7 +16,7 @@
       kind = (
         Code = null
       ),
-      source = "import java.time.YearMonth\nimport ntdataframe.DataFrame\nimport ntdataframe.TupleUtils.given\n\nval sales = DataFrame.from(\n  for\n    m <- 1 to 12\n    (product, base) <- List((\"widgets\", 40.0), (\"gears\", 25.0), (\"sprockets\", 10.0))\n  yield (\n    month = YearMonth.of(2024, m),\n    product = product,\n    total = BigDecimal(base + 12 * math.sin(base + m / 2.0))\n  )\n)",
+      source = "import java.time.YearMonth\nimport ntdataframe.DataFrame\n\nval sales = DataFrame.from(\n  for\n    m <- 1 to 12\n    (product, base) <- List((\"widgets\", 40.0), (\"gears\", 25.0), (\"sprockets\", 10.0))\n  yield (\n    month = YearMonth.of(2024, m),\n    product = product,\n    total = BigDecimal(base + 12 * math.sin(base + m / 2.0))\n  )\n)",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -69,14 +69,14 @@
           )
         )
       ),
-      registeredUnder = "c80dd76bfac5a910"
+      registeredUnder = "d026e9e4123e1fc0"
     ),
     (
       id = "c6",
       kind = (
         Code = null
       ),
-      source = "import ntdataframe.DataFrame\nimport ntdataframe.DataFrame.col\nimport ntdataframe.TupleUtils.given\n\nval wave = DataFrame.from(\n  (0 until points).map(i => (x = i / 20.0, y = math.sin(i / 20.0) * math.exp(-i / 200.0)))\n)\nwave.plot.titled(s\"damped sine, $points points\").line(x = col.x, y = col.y)",
+      source = "import ntdataframe.DataFrame\nimport ntdataframe.DataFrame.col\n\nval wave = DataFrame.from(\n  (0 until points).map(i => (x = i / 20.0, y = math.sin(i / 20.0) * math.exp(-i / 200.0)))\n)\nwave.plot.titled(s\"damped sine, $points points\").line(x = col.x, y = col.y)",
       managedBy = null,
       widget = null,
       registeredUnder = null
