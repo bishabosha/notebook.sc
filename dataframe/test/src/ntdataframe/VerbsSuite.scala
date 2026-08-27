@@ -1,0 +1,133 @@
+package ntdataframe
+
+import java.time.{LocalDate, YearMonth}
+
+import ntdataframe.DataFrame.{col, fun, sum, max, count, cumSum, scan, row, ===, =!=, map, containsSubstring, nonEmpty, unary_!, &&, ||, <, >=, isIn}
+
+/** select / aggregate / expression operators / cumSum / multi-column sort /
+  * toVector / writeCSV round-trip — the 0.1.13 ceremony-reduction batch.
+  */
+class VerbsSuite extends munit.FunSuite:
+  import TupleUtils.{given scala.deriving.Mirror}
+
+  case class Tx(kind: String, date: LocalDate, name: String, amount: BigDecimal)
+
+  def d(s: String): LocalDate = LocalDate.parse(s)
+
+  val txs = List(
+    Tx("A", d("2024-01-05"), "coffee", BigDecimal("-3.50")),
+    Tx("B", d("2024-01-10"), "rent", BigDecimal("-900")),
+    Tx("A", d("2024-02-01"), "salary", BigDecimal("3000")),
+    Tx("A", d("2024-02-14"), "flowers", BigDecimal("-20")),
+    Tx("B", d("2024-03-01"), "rent", BigDecimal("-900"))
+  )
+
+  val frame: DataFrame[Tx] = DataFrame.from(txs)
+
+  test("select projects, renames, and computes in one verb"):
+    val slim = frame.select(
+      (
+        account = col.kind,
+        month = col.date.map(YearMonth.from),
+        amount = col.amount
+      )
+    )
+    assertEquals(slim.columnNames.toSeq, Seq("account", "month", "amount"))
+    val first = slim.materialiseRows.next()
+    assertEquals(first.account, "A")
+    assertEquals(first.month, YearMonth.of(2024, 1))
+
+  test("select of plain col refs is zero-copy rename"):
+    val slim = frame.select((who = col.kind, what = col.name))
+    assertEquals(
+      Seq.from(slim.materialiseRows.map(r => (r.who, r.what))).take(2),
+      Seq(("A", "coffee"), ("B", "rent"))
+    )
+
+  test("aggregate returns whole-frame values directly"):
+    val stats = frame.aggregate(
+      (total = sum(col.amount), latest = max(col.date), n = count)
+    )
+    assertEquals(stats.total, BigDecimal("1176.50"))
+    assertEquals(stats.latest, d("2024-03-01"))
+    assertEquals(stats.n, txs.length)
+
+  test("expression operators: === and logical ops in filter"):
+    val rents = frame.filter(col.name === "rent")
+    assertEquals(rents.len, 2)
+    val notRentA = frame.filter((col.name =!= "rent") && (col.kind === "A"))
+    assertEquals(notRentA.len, 3)
+    val either = frame.filter((col.name === "coffee") || (col.name === "salary"))
+    assertEquals(either.len, 2)
+    val negated = frame.filter(!(col.name === "rent"))
+    assertEquals(negated.len, 3)
+
+  test("expression operators: ordering, string ops, isIn, map"):
+    val feb = frame.filter(col.date >= d("2024-02-01"))
+    assertEquals(feb.len, 3)
+    val early = frame.filter(col.date < d("2024-01-10"))
+    assertEquals(early.len, 1)
+    val f = frame.filter(col.name.containsSubstring("off"))
+    assertEquals(f.len, 1)
+    val ne = frame.filter(col.name.nonEmpty)
+    assertEquals(ne.len, txs.length)
+    val chosen = frame.filter(col.name.isIn(Set("rent", "salary")))
+    assertEquals(chosen.len, 3)
+    val upper = frame.withComputed((up = col.name.map(_.toUpperCase)))
+    assertEquals(upper.materialiseRows.next().up, "COFFEE")
+
+  test("cumSum is the running-sum scan"):
+    val sorted: DataFrame[Tx] = frame.sort(col.date)
+    val cum = sorted.withScan((running = cumSum(col.amount)))
+    assertEquals(
+      Seq.from(cum.materialiseRows.map(_.running)),
+      Seq(
+        BigDecimal("-3.50"),
+        BigDecimal("-903.50"),
+        BigDecimal("2096.50"),
+        BigDecimal("2076.50"),
+        BigDecimal("1176.50")
+      )
+    )
+
+  test("multi-column sort is lexicographic and stable"):
+    val byKindDate = frame.sort(col.kind, col.date)
+    assertEquals(
+      Seq.from(byKindDate.materialiseRows.map(_.name)),
+      Seq("coffee", "salary", "flowers", "rent", "rent")
+    )
+    val desc = frame.sortDesc(col.kind, col.date)
+    assertEquals(
+      Seq.from(desc.materialiseRows.map(_.name)),
+      Seq("rent", "rent", "flowers", "salary", "coffee")
+    )
+
+  test("toVector materialises all rows"):
+    assertEquals(frame.toVector, txs.toVector)
+
+  test("writeCSV round-trips through readCSV"):
+    case class Tricky(name: String, note: String, amount: BigDecimal, when: LocalDate)
+    val rows = List(
+      Tricky("plain", "no escaping", BigDecimal("1.50"), d("2024-01-01")),
+      Tricky("comma, inside", "quote \" inside", BigDecimal("-2"), d("2024-02-02")),
+      Tricky("", "blank name above", BigDecimal("0"), d("2024-03-03"))
+    )
+    val df = DataFrame.from(rows)
+    val csv = df.writeCSV
+    val back = DataFrame.readCSV[Tricky](csv.linesIterator.toList)
+    assertEquals(back.toVector, rows.toVector)
+
+  test("writeCSV writes Option blanks that read back as None"):
+    case class Maybe(id: Int, tag: Option[String])
+    val rows = List(Maybe(1, Some("x")), Maybe(2, None))
+    val df = DataFrame.from(rows)
+    val back = DataFrame.readCSV[Maybe](df.writeCSV.linesIterator.toList)
+    assertEquals(back.toVector, rows.toVector)
+
+  test("composite-key groupBy still deduplicates and orders after key rework"):
+    val g = frame.groupBy(col.kind, col.name)
+    assertEquals(g.keys.len, 4) // (A,coffee) (B,rent) (A,salary) (A,flowers)
+    assertEquals(g.get(("B", "rent")).map(_.len), Some(2))
+    val gs = g.groups.toSeq
+    assertEquals(gs.map(_(0)), Seq(("A", "coffee"), ("B", "rent"), ("A", "salary"), ("A", "flowers")))
+end VerbsSuite

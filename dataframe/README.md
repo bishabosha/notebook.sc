@@ -5,7 +5,7 @@ Inlined sources of [dataframe-nt](https://github.com/bishabosha/scalar-2025)
 iterate on the library alongside its display integration. Improvements made
 here should flow back upstream.
 
-Vendored at upstream version 0.1.12 (Scala 3.8, no experimental
+Vendored at upstream version 0.1.13 (Scala 3.8, no experimental
 features): adds row `filter`, multi-column `groupBy`, `sum`/`mean`/`min`/`max`
 aggregations, deterministic (first-occurrence) group ordering,
 `BigDecimal`/`YearMonth` instances, CSV sniffing (`CSV.sniff`), blank-cell
@@ -21,3 +21,15 @@ the frame world: `GroupBy.groups` (ordered (key, frame) traversal),
 columns), `DataFrame.row` (the whole row as a named-tuple expression, e.g.
 row hashes), composite-key `join`/`leftJoinDefault` (two key columns),
 `first`/`last` aggregations, and `fun` arities 4–5.
+
+0.1.13 is the ceremony/efficiency batch: `select` (projection + rename +
+derivation in one verb; plain col refs are zero-copy), expression operators
+(`===`/`=!=`/`<`/`>=`/`&&`/`||`/`!`/`map`/`isIn`/`containsSubstring`/
+`startsWith`/`isEmpty`/`nonEmpty` — no more `fun((s: String) => …)` for the
+common cases), whole-frame `aggregate` returning values directly (with
+`count`), `cumSum`, multi-column `sort` + `sortDesc` (the `descending` flag
+is gone: same-arity overloads broke `col` given-injection and a default arg
+on a def receiver crashed dotc 3.8), `toVector`, and `writeCSV` with
+`DFCSVWriter` duals of the parsers (round-trips through `readCSV`; `Option`
+writes blank). Composite keys in `join`/`groupBy`/`distinctOn` now allocate a
+bare value/small tuple per row instead of a `List`.

@@ -52,3 +52,33 @@ object DFCSVParser:
       */
     def orBlank(default: A): DFCSVParser[A] =
       cell => if cell.trim.isEmpty then default else p.parse(cell)
+
+/** Cell encoders for [[DataFrame.writeCSV]] — duals of [[DFCSVParser]], so a
+  * written frame reads back with the standard parsers (round-trip).
+  */
+trait DFCSVWriter[T]:
+  def write(v: T): String
+
+object DFCSVWriter:
+  given int: DFCSVWriter[Int] = _.toString
+  given long: DFCSVWriter[Long] = _.toString
+  given double: DFCSVWriter[Double] = _.toString
+  given string: DFCSVWriter[String] = identity(_)
+  given boolean: DFCSVWriter[Boolean] = _.toString
+  given localDate: DFCSVWriter[LocalDate] = _.toString // ISO, what the parser reads
+  given yearMonth: DFCSVWriter[java.time.YearMonth] = _.toString
+  given bigDecimal: DFCSVWriter[BigDecimal] = _.toString
+
+  /** None writes as a blank cell — the dual of the blank-as-None parser. */
+  given option[A](using w: DFCSVWriter[A]): DFCSVWriter[Option[A]] with
+    def write(v: Option[A]): String = v.fold("")(w.write)
+
+trait WritersOf[T <: AnyNamedTuple]:
+  def writers: IArray[DFCSVWriter[?]]
+
+object WritersOf:
+  final class WritersOfNT[T <: AnyNamedTuple](ws: Tuple) extends WritersOf[T]:
+    val writers = ws.toIArray.map(_.asInstanceOf[DFCSVWriter[?]])
+
+  transparent inline given [T <: AnyNamedTuple]: WritersOf[T] =
+    new WritersOfNT[T](compiletime.summonAll[Tuple.Map[DropNames[T], DFCSVWriter]])

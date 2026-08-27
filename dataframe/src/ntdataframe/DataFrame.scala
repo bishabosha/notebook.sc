@@ -17,6 +17,7 @@ import scala.collection.mutable.ArrayBuilder
 import ntdataframe.DataFrame.Single
 import ntdataframe.DataFrame.IsExprRes
 import ntdataframe.DataFrame.IsScanRes
+import ntdataframe.DataFrame.IsGExprRes
 import ntdataframe.DataFrame.IsConcat
 import ntdataframe.DataFrame.ExprFunc
 
@@ -98,6 +99,44 @@ object DataFrame:
   def mean[A: {Fractional as frac}](ref: ColRef[?, A]): GExpr[A] = GMean(ref.name, frac)
   def first[A](ref: ColRef[?, A]): GExpr[A] = GFirst(ref.name)
   def last[A](ref: ColRef[?, A]): GExpr[A] = GLast(ref.name)
+  /** Row count — usable in [[DataFrame.aggregate]] (grouped `agg` has `group.size`). */
+  def count: GExpr[Int] = GCount
+
+  /** Running sum of a column — the common [[scan]]:
+    * `df.withScan((cum = cumSum(col.gain)))`.
+    */
+  def cumSum[A: {Numeric as num}](ref: ColRef[?, A]): ScanExpr[A] =
+    scan(num.zero)((acc: A, v: A) => num.plus(acc, v))(ref)
+
+  /** Comparison/logic/mapping operators on column expressions, so the common
+    * cases need no `fun` ceremony: `df.filter(col.State === "COMPLETED")`,
+    * `col.date.map(YearMonth.from)`, `col.Debit.nonEmpty && !col.flag`.
+    */
+  extension [A](e: Expr[?, A])
+    /** Unary column function with the input type inferred from the column. */
+    def map[B](f: A => B): Expr[Any, B] = fun(f)(e)
+    def ===(v: A): Expr[Any, Boolean] = fun((a: A) => a == v)(e)
+    def =!=(v: A): Expr[Any, Boolean] = fun((a: A) => a != v)(e)
+    def isIn(vs: Set[A]): Expr[Any, Boolean] = fun((a: A) => vs(a))(e)
+
+  extension [A](e: Expr[?, A])(using ord: Ordering[A])
+    def <(v: A): Expr[Any, Boolean] = fun((a: A) => ord.lt(a, v))(e)
+    def <=(v: A): Expr[Any, Boolean] = fun((a: A) => ord.lteq(a, v))(e)
+    def >(v: A): Expr[Any, Boolean] = fun((a: A) => ord.gt(a, v))(e)
+    def >=(v: A): Expr[Any, Boolean] = fun((a: A) => ord.gteq(a, v))(e)
+
+  extension (e: Expr[?, String])
+    def isEmpty: Expr[Any, Boolean] = fun((s: String) => s.isEmpty)(e)
+    def nonEmpty: Expr[Any, Boolean] = fun((s: String) => s.nonEmpty)(e)
+    def containsSubstring(v: String): Expr[Any, Boolean] = fun((s: String) => s.contains(v))(e)
+    def startsWith(v: String): Expr[Any, Boolean] = fun((s: String) => s.startsWith(v))(e)
+
+  extension (e: Expr[?, Boolean])
+    def unary_! : Expr[Any, Boolean] = fun((b: Boolean) => !b)(e)
+    def &&(other: Expr[?, Boolean]): Expr[Any, Boolean] =
+      fun((a: Boolean, b: Boolean) => a && b)(e, other)
+    def ||(other: Expr[?, Boolean]): Expr[Any, Boolean] =
+      fun((a: Boolean, b: Boolean) => a || b)(e, other)
 
   inline def loop[T](arr: IArray[T])(inline f: (T, Int) => Unit): Unit =
     var i = 0
@@ -406,7 +445,8 @@ object DataFrame:
     */
   private class GroupByNImpl[A <: AnyNamedTuple, T](
       upstream: DataFrame[?],
-      buckets: mutable.LinkedHashMap[List[Any], mutable.BitSet],
+      // keyed by the compositeKey representation, which matches GroupKey[A]
+      buckets: mutable.LinkedHashMap[Any, mutable.BitSet],
       val keys: DataFrame[A]
   ) extends GroupBy[A, T]:
 
@@ -422,15 +462,11 @@ object DataFrame:
       GroupByNImpl(upstream.columnsRaw(strings), buckets, keys)
 
     def get(filter: GroupKey[A]): Option[DataFrame[T]] =
-      val key = filter match
-        case p: Product if keyArity > 1 => p.productIterator.toList
-        case v                          => List(v)
-      buckets.get(key).map(rows => upstream.selectRows(rows.toArray).asInstanceOf[DataFrame[T]])
+      buckets.get(filter).map(rows => upstream.selectRows(rows.toArray).asInstanceOf[DataFrame[T]])
 
     def groups: Iterator[(GroupKey[A], DataFrame[T])] =
       buckets.iterator.map: (key, rows) =>
-        val k = if keyArity == 1 then key.head else Tuple.fromArray(key.toArray)
-        k.asInstanceOf[GroupKey[A]] ->
+        key.asInstanceOf[GroupKey[A]] ->
           upstream.selectRows(rows.toArray).asInstanceOf[DataFrame[T]]
 
     def agg[F <: AnyNamedTuple](
@@ -467,6 +503,26 @@ object DataFrame:
   @FunctionalInterface
   trait ExprFunc[T]:
     def apply(i: Int): T
+
+  /** Cheapest composite key per row: the bare value for one key column
+    * (no allocation beyond boxing), a small tuple for 2-3, a list beyond.
+    * The representation is also what [[GroupBy.get]]/[[GroupBy.groups]]
+    * expose as `GroupKey`, so multi-key lookups need no conversion.
+    */
+  private[ntdataframe] def compositeKey(getters: IArray[ExprFunc[Any]], i: Int): Any =
+    getters.length match
+      case 1 => getters(0)(i)
+      case 2 => (getters(0)(i), getters(1)(i))
+      case 3 => (getters(0)(i), getters(1)(i), getters(2)(i))
+      case n => List.tabulate(n)(k => getters(k)(i))
+
+  private[ntdataframe] def keyElem(key: Any, arity: Int, j: Int): Any =
+    if arity == 1 then key
+    else
+      key match
+        case l: List[?] => l(j) // the beyond-3-keys representation
+        case p: Product => p.productElement(j)
+        case other      => throw IllegalStateException(s"not a composite key: $other")
 
   @FunctionalInterface
   trait ExprAction:
@@ -949,6 +1005,110 @@ class DataFrame[T](
     DataFrame(cols, len + other.len, dBuf.result())
   }
 
+  /** Exactly these columns, in this order — projection, rename, and
+    * derivation in one verb: plain `col` references reuse storage zero-copy
+    * under the entry's label, computed expressions materialize, e.g.
+    * `df.select((kind = col.kind, month = col.date.map(YearMonth.from)))`.
+    */
+  def select[F <: AnyNamedTuple](
+      f: DataFrame.Ref[T] ?=> F
+  )[R <: AnyNamedTuple: {IsExprRes[F], TagsOf as ts}]: DataFrame[R] =
+    val exprs =
+      f(using DataFrame.Ref[T]())
+        .asInstanceOf[Tuple]
+        .toIArray
+        .map(_.asInstanceOf[DataFrame.Expr[?, ?]])
+    val names = ts.names
+    val cBuf = IArray.newBuilder[Col[?]]
+    val dBuf = IArray.newBuilder[AnyRef]
+    val dfShows = ts.shows
+    def showOf[A](i: Int): DFShow[A] = dfShows(i).asInstanceOf[DFShow[A]]
+    DataFrame.loop(ts.tags):
+      case (tag @ given ClassTag[t13], i) =>
+        exprs(i) match
+          case DataFrame.ColRef(name) =>
+            val idx = cols.indexWhere(_.name == name)
+            cBuf += cols(idx).copy(name = names(i))
+            dBuf += data(idx)
+          case e =>
+            val f0 = DataFrame.compile(this, e).asInstanceOf[ExprFunc[t13]]
+            cBuf += Col[t13](names(i), isDense = true, tag, showOf[t13](i))
+            dBuf += {
+              val arr = new Array[t13](len)
+              var j = 0
+              while j < len do
+                arr(j) = f0(j)
+                j += 1
+              arr
+            }
+    DataFrame(cBuf.result(), len, dBuf.result())
+  end select
+
+  /** Whole-frame aggregation, returning the values directly (not a frame):
+    * `val totals = df.aggregate((total = sum(col.value), n = count))`.
+    * Column aggregations require at least one row, like grouped `agg`.
+    */
+  def aggregate[F <: AnyNamedTuple](
+      f: DataFrame.Ref[T] ?=> F
+  ): DataFrame.GExprRes[F] =
+    val gexprs =
+      f(using DataFrame.Ref[T]())
+        .asInstanceOf[Tuple]
+        .toIArray
+        .map(_.asInstanceOf[DataFrame.GExpr[?]])
+    val foreachIdx: (Int, Int => Unit) => Unit = (_, g) =>
+      var i = 0
+      while i < len do
+        g(i)
+        i += 1
+    val out = gexprs.map[Any]:
+      case DataFrame.GCount => len
+      case DataFrame.GKeys(_) =>
+        throw IllegalArgumentException("group.key needs a grouping — use groupBy(...).agg")
+      case other =>
+        DataFrame
+          .materializeAggCol[Any](
+            other.asInstanceOf[DataFrame.GExpr[Any]],
+            this,
+            1,
+            foreachIdx
+          )(using reflect.ClassTag.Any)(0)
+    Tuple.fromIArray(out).asInstanceOf[DataFrame.GExprRes[F]]
+  end aggregate
+
+  /** All rows materialised — the `Seq.from(df.materialiseRows)` shorthand. */
+  def toVector(using Mirror.ProductOf[T]): Vector[T] = Vector.from(materialiseRows)
+
+  /** The frame as CSV text (header + rows), written with the [[DFCSVWriter]]
+    * duals of the read parsers so `readCSV` round-trips it. Cells are quoted
+    * only when needed (standard `""` escaping).
+    */
+  def writeCSV(using ws: WritersOf[NamedTuple.From[T]]): String =
+    writeCSV(CSVFormat.default)
+
+  def writeCSV(fmt: CSVFormat)(using ws: WritersOf[NamedTuple.From[T]]): String =
+    val writers = ws.writers
+    val getters = cols.map(c => DataFrame.compile[Any](this, DataFrame.ColRef(c.name)))
+    val sb = StringBuilder()
+    sb ++= CSV.encodeLine(cols.map(_.name), fmt) += '\n'
+    var i = 0
+    while i < len do
+      var j = 0
+      while j < cols.length do
+        if j > 0 then sb += fmt.separator
+        val cell = writers(j).asInstanceOf[DFCSVWriter[Any]].write(getters(j)(i))
+        sb ++= CSV.encodeCell(cell, fmt)
+        j += 1
+      sb += '\n'
+      i += 1
+    sb.result()
+
+  /** Write the frame to a CSV file (UTF-8). */
+  def writeCSV(path: String)(using WritersOf[NamedTuple.From[T]]): Unit =
+    import java.nio.file.{Paths, Files}
+    Files.writeString(Paths.get(path), writeCSV)
+    ()
+
   def withValue[F <: AnyNamedTuple: {TagsOf as ts}](f: F)(using
       Tuple.Disjoint[Names[F], Names[NamedTuple.From[T]]] =:= true
   ): DataFrame[NamedTuple.Concat[NamedTuple.From[T], F]] =
@@ -1072,40 +1232,118 @@ class DataFrame[T](
     DataFrame(cBuf.result(), len, dBuf.result())
   end withUnpacked
 
+  // NOTE the sort family deliberately has no `descending: Boolean` parameter:
+  // same-parameter-count overloads break Ref given-injection for the col
+  // shorthand, and a default arg on a def receiver crashes dotc 3.8 — the
+  // descending variants are their own verb, `sortDesc`.
+
+  /** Stable ascending sort, e.g. `df.sort(col.date)`. */
   def sort[F <: DataFrame.ColExpr](
-      f: DataFrame.Ref[T] ?=> F,
-      descending: Boolean = false
+      f: DataFrame.Ref[T] ?=> F
   )[
       Col <: String: {DataFrame.ColName[F], SubName[T]},
       V: {DataFrame.ColType[F], Ordering as ord}
   ]: DataFrame[T] =
-    val name = f(using DataFrame.Ref[T]()).name
-    val dataIdx = cols.indexWhere(_.name == name)
-    val col = cols(dataIdx)
+    sortRaw(IArray(f(using DataFrame.Ref[T]()).name), IArray(ord), descending = false)
 
-    // todo: use ranges if it is a sparse column
-    val indices =
-      col.tag match
-        case given ClassTag[V @unchecked] =>
-          val ord0 = if descending then ord.reverse else ord
-          // Get values from the sort column
-          val getElem =
-            if col.isDense then
-              val d = data(dataIdx).asInstanceOf[Array[V]]
-              (i: java.lang.Integer) => d(i.intValue)
-            else
-              val sparse = data(dataIdx).asInstanceOf[SparseArr[V]]
-              (i: java.lang.Integer) => sparse(i.intValue)
+  /** Stable lexicographic sort on a two-column key, e.g.
+    * `df.sort(col.year, col.month)`.
+    */
+  def sort[F1 <: DataFrame.ColExpr, F2 <: DataFrame.ColExpr](
+      f1: DataFrame.Ref[T] ?=> F1,
+      f2: DataFrame.Ref[T] ?=> F2
+  )[
+      L1 <: String: {DataFrame.ColName[F1], SubName[T]},
+      V1: {DataFrame.ColType[F1], Ordering as ord1},
+      L2 <: String: {DataFrame.ColName[F2], SubName[T]},
+      V2: {DataFrame.ColType[F2], Ordering as ord2}
+  ]: DataFrame[T] =
+    val ref = DataFrame.Ref[T]()
+    sortRaw(IArray(f1(using ref).name, f2(using ref).name), IArray(ord1, ord2), false)
 
-          // Create and sort indices based on column values
-          val indices = Array.tabulate(len)(java.lang.Integer.valueOf)
-          java.util.Arrays.sort(indices, ord0.on(getElem))
-          indices.map(_.intValue)
-    end indices
+  /** Stable lexicographic sort on a three-column key. */
+  def sort[F1 <: DataFrame.ColExpr, F2 <: DataFrame.ColExpr, F3 <: DataFrame.ColExpr](
+      f1: DataFrame.Ref[T] ?=> F1,
+      f2: DataFrame.Ref[T] ?=> F2,
+      f3: DataFrame.Ref[T] ?=> F3
+  )[
+      L1 <: String: {DataFrame.ColName[F1], SubName[T]},
+      V1: {DataFrame.ColType[F1], Ordering as ord1},
+      L2 <: String: {DataFrame.ColName[F2], SubName[T]},
+      V2: {DataFrame.ColType[F2], Ordering as ord2},
+      L3 <: String: {DataFrame.ColName[F3], SubName[T]},
+      V3: {DataFrame.ColType[F3], Ordering as ord3}
+  ]: DataFrame[T] =
+    val ref = DataFrame.Ref[T]()
+    sortRaw(
+      IArray(f1(using ref).name, f2(using ref).name, f3(using ref).name),
+      IArray(ord1, ord2, ord3),
+      false
+    )
 
-    // Remap all columns based on sorted indices
-    selectRows(indices)
-  end sort
+  /** Stable descending sort — `df.sortDesc(col.date)` replaces the old
+    * `sort(col.date, descending = true)`.
+    */
+  def sortDesc[F <: DataFrame.ColExpr](
+      f: DataFrame.Ref[T] ?=> F
+  )[
+      Col <: String: {DataFrame.ColName[F], SubName[T]},
+      V: {DataFrame.ColType[F], Ordering as ord}
+  ]: DataFrame[T] =
+    sortRaw(IArray(f(using DataFrame.Ref[T]()).name), IArray(ord), descending = true)
+
+  /** Stable descending lexicographic sort on a two-column key. */
+  def sortDesc[F1 <: DataFrame.ColExpr, F2 <: DataFrame.ColExpr](
+      f1: DataFrame.Ref[T] ?=> F1,
+      f2: DataFrame.Ref[T] ?=> F2
+  )[
+      L1 <: String: {DataFrame.ColName[F1], SubName[T]},
+      V1: {DataFrame.ColType[F1], Ordering as ord1},
+      L2 <: String: {DataFrame.ColName[F2], SubName[T]},
+      V2: {DataFrame.ColType[F2], Ordering as ord2}
+  ]: DataFrame[T] =
+    val ref = DataFrame.Ref[T]()
+    sortRaw(IArray(f1(using ref).name, f2(using ref).name), IArray(ord1, ord2), true)
+
+  /** Stable descending lexicographic sort on a three-column key. */
+  def sortDesc[F1 <: DataFrame.ColExpr, F2 <: DataFrame.ColExpr, F3 <: DataFrame.ColExpr](
+      f1: DataFrame.Ref[T] ?=> F1,
+      f2: DataFrame.Ref[T] ?=> F2,
+      f3: DataFrame.Ref[T] ?=> F3
+  )[
+      L1 <: String: {DataFrame.ColName[F1], SubName[T]},
+      V1: {DataFrame.ColType[F1], Ordering as ord1},
+      L2 <: String: {DataFrame.ColName[F2], SubName[T]},
+      V2: {DataFrame.ColType[F2], Ordering as ord2},
+      L3 <: String: {DataFrame.ColName[F3], SubName[T]},
+      V3: {DataFrame.ColType[F3], Ordering as ord3}
+  ]: DataFrame[T] =
+    val ref = DataFrame.Ref[T]()
+    sortRaw(
+      IArray(f1(using ref).name, f2(using ref).name, f3(using ref).name),
+      IArray(ord1, ord2, ord3),
+      true
+    )
+
+  private def sortRaw(
+      names: IArray[String],
+      ords: IArray[Ordering[?]],
+      descending: Boolean
+  ): DataFrame[T] =
+    val getters = names.map(n => DataFrame.compile[Any](this, DataFrame.ColRef(n)))
+    val cmp = new java.util.Comparator[Integer]:
+      def compare(a: Integer, b: Integer): Int =
+        var r = 0
+        var k = 0
+        while r == 0 && k < getters.length do
+          r = ords(k).asInstanceOf[Ordering[Any]].compare(getters(k)(a.intValue), getters(k)(b.intValue))
+          k += 1
+        if descending then -r else r
+    // boxed indices: Arrays.sort on objects is the stable sort
+    val indices = Array.tabulate(len)(java.lang.Integer.valueOf)
+    java.util.Arrays.sort(indices, cmp)
+    selectRows(indices.map(_.intValue))
+  end sortRaw
 
   /** Rows whose values satisfy the predicate, e.g.
     * `df.filter(fun((d: LocalDate) => range.contains(d))(col.date))`.
@@ -1181,11 +1419,11 @@ class DataFrame[T](
 
   private def distinctRaw(names: IArray[String]): DataFrame[T] =
     val getters = names.map(n => DataFrame.compile[Any](this, DataFrame.ColRef(n)))
-    val seen = mutable.HashSet.empty[List[Any]]
+    val seen = mutable.HashSet.empty[Any]
     val idxs = ArrayBuilder.ofInt()
     var i = 0
     while i < len do
-      if seen.add(List.tabulate(getters.length)(j => getters(j)(i))) then idxs += i
+      if seen.add(DataFrame.compositeKey(getters, i)) then idxs += i
       i += 1
     selectRows(idxs.result())
 
@@ -1344,16 +1582,14 @@ class DataFrame[T](
       defaults: Option[IArray[AnyRef]]
   ): DataFrame[R] =
     val keySet = keyNames.toSet
-    def keyOf(getters: IArray[ExprFunc[Any]], i: Int): List[Any] =
-      List.tabulate(getters.length)(k => getters(k)(i))
     val rightKey = keyNames.map(n => DataFrame.compile[Any](other, DataFrame.ColRef(n)))
-    val rightIdx = mutable.HashMap.empty[List[Any], Int]
+    val rightIdx = mutable.HashMap.empty[Any, Int]
     var j = 0
     while j < other.len do
-      val k = keyOf(rightKey, j)
+      val k = DataFrame.compositeKey(rightKey, j)
       require(
         rightIdx.put(k, j).isEmpty,
-        s"join right side is not unique on '${keyNames.mkString(", ")}': ${k.mkString(", ")}"
+        s"join right side is not unique on '${keyNames.mkString(", ")}': $k"
       )
       j += 1
     val leftKey = keyNames.map(n => DataFrame.compile[Any](this, DataFrame.ColRef(n)))
@@ -1361,7 +1597,7 @@ class DataFrame[T](
     val rightIdxs = ArrayBuilder.ofInt()
     var i = 0
     while i < len do
-      rightIdx.get(keyOf(leftKey, i)) match
+      rightIdx.get(DataFrame.compositeKey(leftKey, i)) match
         case Some(r) =>
           leftIdxs += i
           rightIdxs += r
@@ -1504,10 +1740,10 @@ class DataFrame[T](
   private def groupByRaw[K <: AnyNamedTuple](names: IArray[String]): DataFrame.GroupBy[K, T] =
     import scala.collection.mutable
     val getters = names.map(n => DataFrame.compile[Any](this, DataFrame.ColRef(n)))
-    val buckets = mutable.LinkedHashMap.empty[List[Any], mutable.BitSet]
+    val buckets = mutable.LinkedHashMap.empty[Any, mutable.BitSet]
     var i = 0
     while i < len do
-      val key = List.tabulate(getters.length)(j => getters(j)(i))
+      val key = DataFrame.compositeKey(getters, i)
       buckets.getOrElseUpdate(key, mutable.BitSet.empty).add(i)
       i += 1
     val nGroups = buckets.size
@@ -1522,7 +1758,7 @@ class DataFrame[T](
           val arr = Array.ofDim[k](nGroups)
           var g = 0
           while g < nGroups do
-            arr(g) = keyRows(g)(j).asInstanceOf[k]
+            arr(g) = DataFrame.keyElem(keyRows(g), names.length, j).asInstanceOf[k]
             g += 1
           kBuf += arr
     }

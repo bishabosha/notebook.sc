@@ -80,6 +80,20 @@ object CSV:
   def parseAll(src: IterableOnce[String], fmt: CSVFormat = CSVFormat.default): Vector[IArray[String]] =
     src.iterator.map(parseLine(_, fmt)).toVector
 
+  /** Encode one cell: quoted (with `""` escaping) only when it contains the
+    * separator, a quote, or a line break — the dual of [[parseLine]] under
+    * the standard (non-nested-quote) format.
+    */
+  def encodeCell(cell: String, fmt: CSVFormat = CSVFormat.default): String =
+    if cell.exists(c => c == fmt.separator || c == fmt.quote || c == '\n' || c == '\r') then
+      val q = fmt.quote.toString
+      q + cell.replace(q, q + q) + q
+    else cell
+
+  /** Encode one row of cells as a line. */
+  def encodeLine(cells: IterableOnce[String], fmt: CSVFormat = CSVFormat.default): String =
+    cells.iterator.map(encodeCell(_, fmt)).mkString(fmt.separator.toString)
+
   /** Structurally parse a CSV file, locating the column header as the first
     * row that contains every name in `requiredColumns` (cells trimmed for the
     * match). Everything above is [[CSVDocument.prelude]]; the last
