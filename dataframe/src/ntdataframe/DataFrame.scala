@@ -119,6 +119,34 @@ object DataFrame:
     def =!=(v: A): Expr[Any, Boolean] = fun((a: A) => a != v)(e)
     def isIn(vs: Set[A]): Expr[Any, Boolean] = fun((a: A) => vs(a))(e)
 
+  extension [A, B](t: (Expr[?, A], Expr[?, B]))
+    /** Binary column function with input types inferred from the columns:
+      * `(col.amount, col.currency).map2((a, c) => Money(a, Currency.valueOf(c)))`.
+      */
+    def map2[C](f: (A, B) => C): Expr[Any, C] = fun(f)(t(0), t(1))
+
+  extension [A, B, C](t: (Expr[?, A], Expr[?, B], Expr[?, C]))
+    /** Ternary column function with input types inferred from the columns. */
+    def map3[D](f: (A, B, C) => D): Expr[Any, D] = fun(f)(t(0), t(1), t(2))
+
+  /** 1-based running count of equal values seen so far in the column — the
+    * disambiguator for repeated keys (same-day transactions etc.):
+    * `df.withScan((dateIdx = occurrence(col.date)))`.
+    */
+  def occurrence[A](e: Expr[?, A]): ScanExpr[Int] =
+    ScanExpr(
+      0,
+      args =>
+        val x = args(0).asInstanceOf[ExprFunc[A]]
+        val counts = scala.collection.mutable.Map.empty[A, Int].withDefaultValue(0)
+        (_, i) =>
+          val k = x(i)
+          val next = counts(k) + 1
+          counts(k) = next
+          next,
+      IArray(e)
+    )
+
   extension [A](e: Expr[?, A])(using ord: Ordering[A])
     def <(v: A): Expr[Any, Boolean] = fun((a: A) => ord.lt(a, v))(e)
     def <=(v: A): Expr[Any, Boolean] = fun((a: A) => ord.lteq(a, v))(e)
@@ -1079,6 +1107,9 @@ class DataFrame[T](
   /** All rows materialised — the `Seq.from(df.materialiseRows)` shorthand. */
   def toVector(using Mirror.ProductOf[T]): Vector[T] = Vector.from(materialiseRows)
 
+  /** The first row, when any. */
+  def headOption(using Mirror.ProductOf[T]): Option[T] = materialiseRows.nextOption()
+
   /** The frame as CSV text (header + rows), written with the [[DFCSVWriter]]
     * duals of the read parsers so `readCSV` round-trips it. Cells are quoted
     * only when needed (standard `""` escaping).
@@ -1346,7 +1377,7 @@ class DataFrame[T](
   end sortRaw
 
   /** Rows whose values satisfy the predicate, e.g.
-    * `df.filter(fun((d: LocalDate) => range.contains(d))(col.date))`.
+    * `df.filter(col.date.map(range.contains))`.
     */
   def filter(f: DataFrame.Ref[T] ?=> DataFrame.Expr[?, Boolean]): DataFrame[T] =
     val pred = DataFrame.compile(this, f(using DataFrame.Ref[T]()))
@@ -1356,6 +1387,38 @@ class DataFrame[T](
       if pred(i) then idxs += i
       i += 1
     selectRows(idxs.result())
+
+  /** Both sides of a predicate in one pass:
+    * `val (balances, txs) = df.partition(col.kind.map(isBalance))`.
+    */
+  def partition(
+      f: DataFrame.Ref[T] ?=> DataFrame.Expr[?, Boolean]
+  ): (matches: DataFrame[T], rest: DataFrame[T]) =
+    val pred = DataFrame.compile(this, f(using DataFrame.Ref[T]()))
+    val yes = ArrayBuilder.ofInt()
+    val no = ArrayBuilder.ofInt()
+    var i = 0
+    while i < len do
+      (if pred(i) then yes else no) += i
+      i += 1
+    (matches = selectRows(yes.result()), rest = selectRows(no.result()))
+
+  /** Assert a row-level invariant: the frame unchanged when every row
+    * satisfies the predicate, otherwise throws naming the first failing
+    * row's rendered cells — replaces asserts smuggled into value functions:
+    * `df.requireRows("debit xor credit")((col.debit === "") || (col.credit === ""))`.
+    */
+  def requireRows(label: String)(
+      f: DataFrame.Ref[T] ?=> DataFrame.Expr[?, Boolean]
+  ): DataFrame[T] =
+    val pred = DataFrame.compile(this, f(using DataFrame.Ref[T]()))
+    var i = 0
+    while i < len do
+      if !pred(i) then
+        val cells = rowStrings(i, i + 1).headOption.fold("")(_.mkString("[", ", ", "]"))
+        throw IllegalStateException(s"requireRows '$label' failed at row $i: $cells")
+      i += 1
+    this
 
   /** A new frame of the given row indices, in order; all columns densify. */
   private def selectRows(indices: Array[Int]): DataFrame[T] =

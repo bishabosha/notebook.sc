@@ -2,7 +2,7 @@ package ntdataframe
 
 import java.time.{LocalDate, YearMonth}
 
-import ntdataframe.DataFrame.{col, fun, sum, max, count, cumSum, scan, row, ===, =!=, map, containsSubstring, nonEmpty, unary_!, &&, ||, <, >=, isIn}
+import ntdataframe.DataFrame.{col, fun, sum, max, count, cumSum, scan, row, ===, =!=, map, map2, map3, containsSubstring, nonEmpty, unary_!, &&, ||, <, >=, isIn}
 
 /** select / aggregate / expression operators / cumSum / multi-column sort /
   * toVector / writeCSV round-trip — the 0.1.13 ceremony-reduction batch.
@@ -123,6 +123,42 @@ class VerbsSuite extends munit.FunSuite:
     val df = DataFrame.from(rows)
     val back = DataFrame.readCSV[Maybe](df.writeCSV.linesIterator.toList)
     assertEquals(back.toVector, rows.toVector)
+
+  test("map2/map3 infer input types from the columns"):
+    val labelled = frame.withComputed(
+      (
+        pair = (col.kind, col.name).map2((k, n) => s"$k/$n"),
+        triple = (col.kind, col.date, col.amount).map3((k, d, a) => s"$k$d$a")
+      )
+    )
+    val first = labelled.materialiseRows.next()
+    assertEquals(first.pair, "A/coffee")
+    assertEquals(first.triple, s"A${d("2024-01-05")}-3.50")
+
+  test("partition splits both sides in one pass"):
+    val (negatives, positives) = frame.partition(col.amount < BigDecimal(0))
+    assertEquals(negatives.len, 4)
+    assertEquals(positives.len, 1)
+    assertEquals(positives.materialiseRows.next().name, "salary")
+
+  test("requireRows passes through and names the failing row"):
+    assertEquals(frame.requireRows("has name")(col.name.nonEmpty).len, frame.len)
+    val err = intercept[IllegalStateException]:
+      frame.requireRows("all positive")(col.amount >= BigDecimal(0))
+    assert(err.getMessage.nn.contains("all positive"), err.getMessage)
+    assert(err.getMessage.nn.contains("coffee"), err.getMessage)
+
+  test("occurrence counts equal values 1-based in row order"):
+    val sorted: DataFrame[Tx] = frame.sort(col.date)
+    val idx = sorted.withScan((nth = DataFrame.occurrence(col.kind)))
+    assertEquals(
+      Seq.from(idx.materialiseRows.map(r => (r.kind, r.nth))),
+      Seq(("A", 1), ("B", 1), ("A", 2), ("A", 3), ("B", 2))
+    )
+
+  test("headOption"):
+    assertEquals(frame.headOption.map(_.name), Some("coffee"))
+    assertEquals(frame.filter(col.name === "nope").headOption, None)
 
   test("composite-key groupBy still deduplicates and orders after key rework"):
     val g = frame.groupBy(col.kind, col.name)

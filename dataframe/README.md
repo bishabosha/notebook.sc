@@ -5,7 +5,7 @@ Inlined sources of [dataframe-nt](https://github.com/bishabosha/scalar-2025)
 iterate on the library alongside its display integration. Improvements made
 here should flow back upstream.
 
-Vendored at upstream version 0.1.13 (Scala 3.8, no experimental
+Vendored at upstream version 0.1.14 (Scala 3.8, no experimental
 features): adds row `filter`, multi-column `groupBy`, `sum`/`mean`/`min`/`max`
 aggregations, deterministic (first-occurrence) group ordering,
 `BigDecimal`/`YearMonth` instances, CSV sniffing (`CSV.sniff`), blank-cell
@@ -33,3 +33,10 @@ on a def receiver crashed dotc 3.8), `toVector`, and `writeCSV` with
 `DFCSVWriter` duals of the parsers (round-trips through `readCSV`; `Option`
 writes blank). Composite keys in `join`/`groupBy`/`distinctOn` now allocate a
 bare value/small tuple per row instead of a `List`.
+
+0.1.14: `map2`/`map3` on expr tuples (input types inferred from the columns
+— retires most annotated `fun((a: A, b: B) => …)` lambdas), `partition`
+(both sides of a predicate in one pass, named-tuple result), `requireRows`
+(row-level invariants that throw naming the failing row — no more asserts
+smuggled into value functions), `occurrence` (1-based per-value running
+count, the same-day-transaction disambiguator), and `headOption`.
