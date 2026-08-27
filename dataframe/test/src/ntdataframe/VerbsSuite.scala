@@ -175,9 +175,34 @@ class VerbsSuite extends munit.FunSuite:
       Seq(("A", 1), ("B", 1), ("A", 2), ("A", 3), ("B", 2))
     )
 
-  test("headOption"):
+  test("headOption and lastOption"):
     assertEquals(frame.headOption.map(_.name), Some("coffee"))
-    assertEquals(frame.filter(col.name === "nope").headOption, None)
+    assertEquals(frame.lastOption.map(_.name), Some("rent"))
+    val empty = frame.filter(col.name === "nope")
+    assertEquals(empty.headOption, None)
+    assertEquals(empty.lastOption, None)
+
+  test("reverse flips row order"):
+    assertEquals(frame.reverse.toVector, txs.reverse.toVector)
+    assertEquals(frame.reverse.reverse.toVector, txs.toVector)
+
+  test("values extracts one expression's column"):
+    assertEquals(frame.values(col.name), txs.map(_.name).toVector)
+    // bare dense col refs wrap the backing array (primitive columns included)
+    val nth = frame.withScan((nth = DataFrame.occurrence(col.kind)))
+    assertEquals(nth.values(col.nth), Vector(1, 1, 2, 3, 2))
+    // withValue columns are RLE-sparse — values inflates them
+    val tagged = frame.withValue((source = "test"))
+    assertEquals(tagged.values(col.source), Vector.fill(txs.length)("test"))
+    assertEquals(
+      frame.values((col.kind, col.name).map2((k, n) => s"$k/$n")).take(2),
+      Vector("A/coffee", "B/rent")
+    )
+
+  test("foreach iterates rows in order"):
+    val seen = collection.mutable.ListBuffer.empty[String]
+    for tx <- frame do seen += tx.name
+    assertEquals(seen.toList, txs.map(_.name))
 
   test("composite-key groupBy still deduplicates and orders after key rework"):
     val g = frame.groupBy(col.kind, col.name)

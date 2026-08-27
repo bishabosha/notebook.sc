@@ -68,3 +68,17 @@ inferred-input mapN family. fincalc's last two annotated `fun` lambdas (the
 5-ary id hashes) are now inferred `map5` calls, and every constant column
 (`kind = lit(Token.toString)`, `category = lit("")`, chart series labels)
 reads as data instead of a nullary function splice.
+
+0.1.18 closes the frame-exit gaps: `values(expr)` extracts one expression's
+column as a `Vector` with no row materialisation (`df.values(col.kind)`,
+`df.values(row.map(render))` — a separate verb, not a `toVector` overload,
+because overload resolution breaks `col` given-injection), `reverse` (row
+order flipped via index gather — latest-first traversal of a sorted frame),
+`lastOption` (built from a shared single-row builder, not a full-frame
+gather), and `foreach` (so `for row <- df do …` iterates frames directly).
+
+0.1.19: `values` returns `IndexedSeq` and inspects its expression — a bare
+`col` ref on a dense column is O(1) (the backing array wrapped as an
+immutable `ArraySeq` view, primitives included), a sparse column is one
+inflating pass, and only genuine computed expressions pay the per-row
+evaluation into a `Vector`.

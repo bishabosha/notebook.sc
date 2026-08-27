@@ -1312,8 +1312,50 @@ class DataFrame[T](
   /** All rows materialised — the `Seq.from(df.materialiseRows)` shorthand. */
   def toVector(using Mirror.ProductOf[T]): Vector[T] = Vector.from(materialiseRows)
 
+  /** One expression's values, no row materialisation:
+    * `df.values(col.kind)`, `df.values(row.map(render))`. (Not a `toVector`
+    * overload — overload resolution would break `col` given-injection.)
+    *
+    * A bare column ref is O(1) on a dense column — the backing array wrapped
+    * as an immutable `ArraySeq` view — and a single inflating pass on a
+    * sparse one; other expressions evaluate per row.
+    */
+  def values[A](expr: DataFrame.Ref[T] ?=> DataFrame.Expr[?, A]): IndexedSeq[A] =
+    expr(using DataFrame.Ref[T]()) match
+      case DataFrame.ColRef(name) =>
+        val idx = cols.indexWhere(_.name == name)
+        val col = cols(idx).asInstanceOf[Col[A]]
+        col.tag match
+          case given ClassTag[A] =>
+            if col.isDense then
+              val arr = data(idx).asInstanceOf[Array[A]]
+              if arr.length == len then scala.collection.immutable.ArraySeq.unsafeWrapArray(arr)
+              else scala.collection.immutable.ArraySeq.unsafeWrapArray(arr.take(len))
+            else
+              val sparse = data(idx).asInstanceOf[SparseArr[A]]
+              val arr = new Array[A](len)
+              DataFrame.loop(sparse)((v, i) => arr(i) = v)
+              scala.collection.immutable.ArraySeq.unsafeWrapArray(arr)
+        end match
+      case e =>
+        val getter = DataFrame.compile(this, e)
+        Vector.tabulate(len)(getter(_))
+
+  /** Iterate the rows: `for b <- balances do report(b)`. */
+  def foreach(f: T => Unit)(using Mirror.ProductOf[T]): Unit = materialiseRows.foreach(f)
+
   /** The first row, when any. */
   def headOption(using Mirror.ProductOf[T]): Option[T] = materialiseRows.nextOption()
+
+  /** The last row, when any — the latest entry of a sorted frame. */
+  def lastOption(using Mirror.ProductOf[T]): Option[T] =
+    if len == 0 then None else Some(rowBuilder(len - 1))
+
+  /** The rows in reverse order — latest-first traversal of a sorted frame:
+    * `for m <- monthAgg.reverse do …`.
+    */
+  def reverse: DataFrame[T] =
+    selectRows(Array.tabulate(len)(i => len - 1 - i))
 
   /** The frame as CSV text (header + rows), written with the [[DFCSVWriter]]
     * duals of the read parsers so `readCSV` round-trips it. Cells are quoted
@@ -2088,15 +2130,17 @@ class DataFrame[T](
 
   def show(n: Int = 10): String = DataFrame.showDF(this, n)
 
-  def materialiseRows(using m: Mirror.ProductOf[T]): Iterator[T] =
+  private def rowBuilder(using m: Mirror.ProductOf[T]): Int => T =
     val colGetters = cols.map(c => DataFrame.compile[Any](this, DataFrame.ColRef(c.name)))
     class arrProduct(arr: IArray[Any]) extends Product:
       def productArity: Int = arr.length
       def productElement(i: Int): Any = arr(i)
       def canEqual(that: Any): Boolean = false
 
-    Iterator.tabulate(len): i =>
-      val rowData = colGetters.map(_(i))
-      m.fromProduct(arrProduct(rowData))
+    i => m.fromProduct(arrProduct(colGetters.map(_(i))))
+
+  def materialiseRows(using Mirror.ProductOf[T]): Iterator[T] =
+    val build = rowBuilder
+    Iterator.tabulate(len)(build)
 
 end DataFrame
