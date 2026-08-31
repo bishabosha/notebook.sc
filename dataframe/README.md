@@ -126,3 +126,16 @@ struct column, so polars' `unnest` name would mislead); `materialiseRows`
 or deliberately Scala-shaped); `columns` (projection without restating
 names — polars select-by-name, but typed); `of`/`from`/`column`
 (constructors all pull weight: varargs literals, iterables, single-column).
+
+0.1.22: `crossJoin` (Spark `crossJoin`, polars `join(how="cross")`) —
+left-major cartesian product. With a distinct-values axis frame on the
+right it composes into per-group axis completion:
+`kinds.crossJoin(months).leftJoinDefault(aggs, col.kind, col.month, defs)`
+— chosen over a bespoke `complete` verb precisely because the mainstream
+primitive plus existing verbs covers it.
+
+0.1.23: `concat` treats column density (dense array vs RLE-sparse) as
+REPRESENTATION, not schema — mixed-density siblings concat by inflating
+the sparse side (a `lit`-built column meets a computed one all the time
+after 0.1.21). Also: the schema-mismatch failure now reports both sides'
+columns instead of a bare "requirement failed".

@@ -281,4 +281,36 @@ class VerbsSuite extends munit.FunSuite:
         BigDecimal("-1800")
       )
     )
+
+  test("crossJoin pairs every left row with every right row, left-major"):
+    case class K(team: String)
+    case class M(round: Int)
+    val ks = DataFrame.of(K("A"), K("B"))
+    val ms = DataFrame.of(M(1), M(2), M(3))
+    val grid = ks.crossJoin(ms)
+    assertEquals(grid.len, 6)
+    assertEquals(
+      Seq.from(grid.materialiseRows.map(r => (r.team, r.round))),
+      Seq(("A", 1), ("A", 2), ("A", 3), ("B", 1), ("B", 2), ("B", 3))
+    )
+    assertEquals(ks.crossJoin(DataFrame.empty[M]).len, 0)
+
+  test("crossJoin + leftJoinDefault is per-group axis completion"):
+    case class Agg(team: String, round: Int, pts: Int)
+    val aggs = DataFrame.of(Agg("A", 1, 5), Agg("B", 3, 7))
+    val ks = DataFrame.of((team = "A"), (team = "B"))
+    val ms = DataFrame.of((round = 1), (round = 2), (round = 3))
+    val dense = ks.crossJoin(ms).leftJoinDefault(aggs, col.team, col.round, (pts = 0))
+    assertEquals(
+      Seq.from(dense.materialiseRows.map(r => (r.team, r.round, r.pts))),
+      Seq(("A", 1, 5), ("A", 2, 0), ("A", 3, 0), ("B", 1, 0), ("B", 2, 0), ("B", 3, 7))
+    )
+
+  test("concat aligns mixed density (lit-sparse + dense)"):
+    val a = frame.head(2).withColumns((source = lit("x"))) // sparse source col
+    val b = frame.tail(2).withColumns((source = col.name.map(_ => "y"))) // dense
+    val both = a.concat(b)
+    assertEquals(both.values(col.source), Vector("x", "x", "y", "y"))
+    val bothRev = b.concat(a)
+    assertEquals(bothRev.values(col.source), Vector("y", "y", "x", "x"))
 end VerbsSuite

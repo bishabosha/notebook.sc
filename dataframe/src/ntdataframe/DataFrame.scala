@@ -1285,28 +1285,43 @@ class DataFrame[T](
   def concat[U](
       other: DataFrame[U]
   )(using NamedTuple.From[T] =:= NamedTuple.From[U]): DataFrame[T] = {
-    require(cols.length == other.cols.length && cols.corresponds(other.cols)(_ == _))
+    // density (dense array vs RLE-sparse) is REPRESENTATION, not schema —
+    // a lit-built sparse column concats with a dense sibling by inflating
+    require(
+      cols.length == other.cols.length
+        && cols.corresponds(other.cols)((a, b) => a.copy(isDense = true) == b.copy(isDense = true)),
+      s"concat schema mismatch:\n  left:  ${cols.mkString(" | ")}\n  right: ${other.cols.mkString(" | ")}"
+    )
+    val cBuf = IArray.newBuilder[Col[?]]
     val dBuf = IArray.newBuilder[AnyRef]
     DataFrame.loop(data) { (row, i) =>
-      val col = cols(i)
-      cols(i).tag match
+      val cl = cols(i)
+      val cr = other.cols(i)
+      cl.tag match
         case given ClassTag[t7] =>
-          if col.isDense then {
-            val colInit = row.asInstanceOf[Array[t7]]
-            val colRest = other.data(i).asInstanceOf[Array[t7]]
-            val merged = colInit ++ colRest
-            dBuf += merged
-          } else {
+          def inflate(src: AnyRef, dense: Boolean, n: Int): Array[t7] =
+            if dense then src.asInstanceOf[Array[t7]]
+            else
+              val sparse = src.asInstanceOf[SparseArr[t7]]
+              val arr = new Array[t7](n)
+              DataFrame.loop(sparse)((v, j) => arr(j) = v)
+              arr
+          if cl.isDense && cr.isDense then
+            cBuf += cl
+            dBuf += (row.asInstanceOf[Array[t7]] ++ other.data(i).asInstanceOf[Array[t7]])
+          else if !cl.isDense && !cr.isDense then
             val sparse = row.asInstanceOf[SparseArr[t7]]
             val sparseRest = other.data(i).asInstanceOf[SparseArr[t7]]
-            val merged = SparseArr(
+            cBuf += cl
+            dBuf += SparseArr(
               sparse.untils ++ sparseRest.untils.map(_ + len),
               sparse.values ++ sparseRest.values
             )
-            dBuf += merged
-          }
+          else
+            cBuf += cl.copy(isDense = true)
+            dBuf += (inflate(row, cl.isDense, len) ++ inflate(other.data(i), cr.isDense, other.len))
     }
-    DataFrame(cols, len + other.len, dBuf.result())
+    DataFrame(cBuf.result(), len + other.len, dBuf.result())
   }
 
   /** Exactly these columns, in this order — projection, rename, and
@@ -1872,6 +1887,52 @@ class DataFrame[T](
     * key. The right frame's columns (minus the key) are appended to the left
     * schema — their names must not clash with the left's.
     */
+  /** Cartesian product (Spark `crossJoin`, polars `join(how="cross")`):
+    * every row of this frame paired with every row of `other`, left-major
+    * (for each left row, all right rows in order). With a distinct-values
+    * axis frame on the right, this is per-group axis completion:
+    * `kinds.crossJoin(months).leftJoinDefault(aggs, col.kind, col.month, defaults)`.
+    */
+  def crossJoin[U](
+      other: DataFrame[U]
+  )(using
+    Tuple.Disjoint[Names[NamedTuple.From[T]], Names[NamedTuple.From[U]]] =:= true
+  ): DataFrame[NamedTuple.Concat[NamedTuple.From[T], NamedTuple.From[U]]] =
+    val n = len * other.len
+    val leftIdx = new Array[Int](n)
+    val rightIdx = new Array[Int](n)
+    var k = 0
+    var i = 0
+    while i < len do
+      var j = 0
+      while j < other.len do
+        leftIdx(k) = i
+        rightIdx(k) = j
+        k += 1
+        j += 1
+      i += 1
+    val cBuf = IArray.newBuilder[Col[?]]
+    val dBuf = IArray.newBuilder[AnyRef]
+    def emit(src: DataFrame[?], idxs: Array[Int]): Unit =
+      var ci = 0
+      while ci < src.cols.length do
+        val c = src.cols(ci)
+        c.tag match
+          case given ClassTag[c2] =>
+            val get = DataFrame.compile(src, DataFrame.ColRef[Any, c2](c.name))
+            val arr = new Array[c2](n)
+            var r = 0
+            while r < n do
+              arr(r) = get(idxs(r))
+              r += 1
+            cBuf += c.copy(isDense = true)
+            dBuf += arr
+        ci += 1
+    emit(this, leftIdx)
+    emit(other, rightIdx)
+    DataFrame(cBuf.result(), n, dBuf.result())
+  end crossJoin
+
   def join[U, F <: DataFrame.ColExpr](
       other: DataFrame[U],
       on: DataFrame.Ref[T] ?=> F
