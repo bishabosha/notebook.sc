@@ -286,6 +286,9 @@ object NotebookView:
   ): HtmlElement =
     // raw element handles per field: read on submit, write on external change
     var elems = Map.empty[String, org.scalajs.dom.Element]
+    // per-field default restorers, for the reset button (local draft only —
+    // like typing, nothing is sent until submit)
+    var resets = List.empty[() => Unit]
     def readOf(el: org.scalajs.dom.Element): String = el match
       case i: org.scalajs.dom.html.Input  => i.value
       case s: org.scalajs.dom.html.Select => s.value
@@ -296,10 +299,15 @@ object NotebookView:
       case _                              => ()
 
     def fieldEl(f: FormField): HtmlElement =
+      val default = WidgetSpec.defaultValue(FieldSpec.widen(f.spec))
       val init = WidgetSpec
         .decodeFields(latest())
-        .getOrElse(f.name, WidgetSpec.defaultValue(FieldSpec.widen(f.spec)))
+        .getOrElse(f.name, default)
       val localSlider = Var(init)
+      resets ::= { () =>
+        elems.get(f.name).foreach(writeTo(_, default))
+        localSlider.set(default)
+      }
       val control: HtmlElement = f.spec match
         case FieldSpec.Select(options, _) =>
           select(
@@ -345,7 +353,11 @@ object NotebookView:
     div(
       cls := "widget-form",
       formFields.map(fieldEl),
-      button("submit", cls := "form-submit", Main.keepFocus, onClick --> (_ => submit())),
+      div(
+        cls := "form-buttons",
+        button("reset", cls := "form-reset", Main.keepFocus, onClick --> (_ => resets.foreach(_()))),
+        button("submit", cls := "form-submit", Main.keepFocus, onClick --> (_ => submit()))
+      ),
       // a submit from elsewhere (another client) resets fields not being edited
       valueSig --> { encoded =>
         val vals = WidgetSpec.decodeFields(encoded)
