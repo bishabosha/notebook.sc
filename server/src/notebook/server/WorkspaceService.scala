@@ -241,6 +241,23 @@ final class WorkspaceService(
             c.source.contains("Vars.set") || c.source.contains("Vars.update")
           }
 
+        // cells whose top-level imports scope every cell below them
+        // (notebook-order, REPL-style). The kernel folds an import layer only
+        // for cells EVALUATED this session, and import-provided names never
+        // create DAG edges (dependsOn reports resolved cell-object members
+        // only) — so on a cold session a dependent could compile before its
+        // import provider ever ran ("Not found: Widgets" from a button
+        // press). Same safety-net shape as varDeclarers above.
+        def importProviders(cid: CellId): Vector[CellId] =
+          val cellsNow = workspace.cells
+          val idx = cellsNow.indexWhere(_.id == cid)
+          if idx <= 0 then Vector.empty
+          else
+            cellsNow
+              .take(idx)
+              .filter(c => CellScan.imports(c.source).nonEmpty)
+              .map(_.id)
+
         def ensureEvaluated(cid: CellId, force: Boolean): Boolean =
           if sessionOk.contains(cid) && !force then true
           else if !visiting.add(cid) then false // dependency cycle
@@ -248,9 +265,12 @@ final class WorkspaceService(
             try
               val depsOk = dag.dependenciesOf(cid).toVector.sorted
                 .forall(dep => ensureEvaluated(dep, force = false))
+              val importsOk = importProviders(cid)
+                .filterNot(_ == cid)
+                .forall(d => ensureEvaluated(d, force = false))
               val declarersOk = !looksLikeVarWriter(cid)
                 || varDeclarers.filterNot(_ == cid).forall(d => ensureEvaluated(d, force = false))
-              depsOk && declarersOk && evalOne(cid)
+              depsOk && importsOk && declarersOk && evalOne(cid)
             finally visiting -= cid
 
         // cascade: re-evaluate transitive dependents; the DAG can gain edges

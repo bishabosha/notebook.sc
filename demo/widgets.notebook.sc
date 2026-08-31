@@ -26,7 +26,7 @@
       kind = (
         Code = null
       ),
-      source = "val count: Int = 10",
+      source = "val count: Int = 3",
       managedBy = "c2",
       widget = (
         name = "count",
@@ -125,7 +125,7 @@
       kind = (
         Code = null
       ),
-      source = "val reroll: Int = 1",
+      source = "val reroll: Int = 22",
       managedBy = "c6",
       widget = (
         name = "reroll",
@@ -142,7 +142,7 @@
       kind = (
         Code = null
       ),
-      source = "// the button's value is its click count — perfect as a reproducible seed:\n// every press is a new deterministic roll, re-running only this cell\nval rolls = ((1 to count).map(i => new scala.util.Random(reroll * 1000 + i).nextInt(6) + 1))\nval total = rolls.sum\nprintln(rolls.map(r => \"⚀⚁⚂⚃⚄⚅\"(r - 1)).mkString(\" \"))\ns\"rolled $total after $reroll re-roll(s)\" ",
+      source = "// the button's value is its click count — perfect as a reproducible seed:\n// every press is a new deterministic roll, re-running only this cell\nval rolls = ((1 to count).map(i => new scala.util.Random(reroll * 1000 + i).nextInt(6) + 1))\nval total = rolls.sum\nobject dice:\n  val faces = \"1️⃣2️⃣3️⃣4️⃣5️⃣6️⃣\"\n  val faceSize = faces.length / 6\n  def apply(n: Int) =\n    val idx = (n - 1)*faceSize\n    faces.subSequence(idx, idx+faceSize)\nprintln(rolls.map(dice(_)).mkString(\" \"))\ns\"rolled $total after $reroll re-roll(s)\" ",
       managedBy = null,
       widget = null,
       registeredUnder = null
