@@ -125,7 +125,7 @@
       kind = (
         Code = null
       ),
-      source = "val reroll: Int = 11",
+      source = "val reroll: Int = 17",
       managedBy = "c6",
       widget = (
         name = "reroll",
@@ -142,7 +142,7 @@
       kind = (
         Code = null
       ),
-      source = "// the count is a reproducible seed; the HANDLE (rerollBtn, from c6) carries\n// `.pressed` — true exactly when THIS press caused the run. Referencing the\n// count is what re-runs this cell on a press.\nif rerollBtn.pressed then println(\"(rolled because you pressed re-roll)\")\nval rolls = ((1 to count).map(i => new scala.util.Random(reroll * 1000 + i).nextInt(6) + 1))\nval total = rolls.sum\nobject dice:\n  val faces = \"1️⃣2️⃣3️⃣4️⃣5️⃣6️⃣\"\n  val faceSize = faces.length / 6\n  def apply(n: Int) =\n    val idx = (n - 1)*faceSize\n    faces.subSequence(idx, idx+faceSize)\nprintln(rolls.map(dice(_)).mkString(\" \"))\ns\"rolled $total after $reroll re-roll(s)\" ",
+      source = "// the count is a reproducible seed; the HANDLE (rerollBtn, from c6) carries\n// `.pressed` — true exactly when THIS press caused the run. Referencing the\n// count is what re-runs this cell on a press.\nif rerollBtn.pressed then println(\"(rolled because you pressed re-roll)\")\nval rolls = ((1 to count).map(i => new scala.util.Random(reroll * 1000 + i).nextInt(6) + 1))\nval total = rolls.sum\nobject dice:\n  val faces = \"1️⃣2️⃣3️⃣4️⃣5️⃣6️⃣\"\n  val faceSize = faces.length / 6\n  def apply(n: Int) =\n    val idx = (n - 1)*faceSize\n    faces.subSequence(idx, idx+faceSize)\nval rolled = rolls.map(dice(_)).mkString(\" \")\nprintln(rolled)\ns\"rolled $total after $reroll re-roll(s)\" ",
       managedBy = null,
       widget = null,
       registeredUnder = null

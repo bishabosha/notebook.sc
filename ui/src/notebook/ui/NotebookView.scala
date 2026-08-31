@@ -478,7 +478,7 @@ object NotebookView:
               cls := "var-chip",
               Main.keepFocus,
               cls("selected") <-- Main.inspectVar.signal.map(_.contains((state.id, key))),
-              onClick --> (_ => Main.inspectVar.set(Some((state.id, key)))),
+              onClick --> (_ => Main.inspect(state.id, key)),
               code(name),
               if tpe.nonEmpty then span(cls := "tpe", tpe) else emptyNode
             )

@@ -13,6 +13,9 @@ import notebook.core.*
 enum LayoutMode derives CanEqual:
   case Notebook, Graph
 
+enum Dock derives CanEqual:
+  case Right, Bottom
+
 object Main:
 
   val viewVar: Var[Option[WorkspaceView]] = Var(None)
@@ -20,6 +23,38 @@ object Main:
   val statusVar: Var[String] = Var("")
   /** globally selected variable shown in the sidebar inspector: (cell, binding key) */
   val inspectVar: Var[Option[(CellId, String)]] = Var(None)
+  /** pinned watch cards, each a (cell, binding key) rendered live from
+    * current states — a mini dashboard riding the ordinary view updates
+    */
+  val pinnedVar: Var[Vector[(CellId, String)]] = Var(Vector.empty)
+  /** follow: focus the live slot on each run's result; locked: never steal */
+  val followVar: Var[Boolean] = Var(true)
+  val dockVar: Var[Dock] =
+    Var(if lsGet("nb.sidebar.dock").contains("bottom") then Dock.Bottom else Dock.Right)
+  val collapsedVar: Var[Boolean] = Var(lsGet("nb.sidebar.collapsed").contains("1"))
+  /** dragged sizes in px; 0 = the CSS default (27rem wide / 320px tall) */
+  val sidebarWVar: Var[Double] = Var(lsGet("nb.sidebar.w").flatMap(_.toDoubleOption).getOrElse(0))
+  val sidebarHVar: Var[Double] = Var(lsGet("nb.sidebar.h").flatMap(_.toDoubleOption).getOrElse(0))
+  private val cardCollapsedVar: Var[Set[(CellId, String)]] = Var(Set.empty)
+  // last seen display hash per pin, for the value-change flash
+  private var watchSeen = Map.empty[(CellId, String), Int]
+
+  private def lsGet(k: String): Option[String] =
+    Option(dom.window.localStorage.getItem(k))
+  private def lsSet(k: String, v: String): Unit =
+    try dom.window.localStorage.setItem(k, v)
+    catch case _: Throwable => ()
+
+  /** Select a binding in the live slot; reopens a collapsed inspector so
+    * click-to-inspect never dead-ends.
+    */
+  def inspect(cid: CellId, key: String): Unit =
+    inspectVar.set(Some((cid, key)))
+    setCollapsed(false)
+
+  def setCollapsed(c: Boolean): Unit =
+    collapsedVar.set(c)
+    lsSet("nb.sidebar.collapsed", if c then "1" else "0")
   /** heartbeat: "ok" | "kernel-dead" | "down" | "unknown" */
   val healthVar: Var[String] = Var("unknown")
   /** cells currently evaluating, with their start time (for the elapsed timer) */
@@ -32,7 +67,7 @@ object Main:
   /** Bumped on UI behavior fixes; check the browser console to confirm which
     * bundle is actually loaded.
     */
-  val BuildTag = "notebook-ui 2026-08-19 stable-cells"
+  val BuildTag = "notebook-ui 2026-08-31 inspector-dock"
 
   def main(args: Array[String]): Unit =
     dom.console.log(BuildTag)
@@ -40,6 +75,14 @@ object Main:
     refresh(ApiClient.workspace())
     startHeartbeat()
     Events.start()
+    // Cmd+\ / Ctrl+\ toggles the inspector
+    dom.document.addEventListener(
+      "keydown",
+      (e: dom.KeyboardEvent) =>
+        if (e.metaKey || e.ctrlKey) && e.key == "\\" then
+          e.preventDefault()
+          setCollapsed(!collapsedVar.now())
+    )
     timers.setInterval(250) {
       if runningVar.now().nonEmpty then nowVar.set(scala.scalajs.js.Date.now())
     }
@@ -219,8 +262,10 @@ object Main:
         })
         // the run may have materialized widget cells this client hasn't seen
         ensureKnownCells(r.states.map(_.id))
-        // focus the run cell's first value in the sidebar inspector
+        // focus the run cell's first value in the sidebar inspector — only
+        // in follow mode; locked (and pinned cards, always) keep their view
         for
+          _ <- Option.when(followVar.now())(())
           cid <- focus
           state <- r.states.find(_.id == cid)
           key <- (if state.display.isDefined then Some("__result") else None)
@@ -335,6 +380,12 @@ object Main:
           }
         ),
         button(
+          child.text <-- collapsedVar.signal.map(c => if c then "inspector" else "inspector ✕"),
+          keepFocus,
+          title := "toggle the inspector sidebar (Cmd+\\)",
+          onClick --> (_ => setCollapsed(!collapsedVar.now()))
+        ),
+        button(
           "⟳ kernel",
           keepFocus,
           title := "force-restart the kernel — stops stuck evaluations; session bindings are lost and evaluated cells become stale",
@@ -353,6 +404,7 @@ object Main:
       ),
       div(
         cls := "layout",
+        cls("dock-bottom") <-- dockVar.signal.map(_ == Dock.Bottom),
         div(
           cls := "main",
           preserveScroll(mainScroll = _, () => mainScroll),
@@ -362,14 +414,153 @@ object Main:
           }
         ),
         div(
+          cls := "sidebar-resizer",
+          cls("hidden") <-- collapsedVar.signal,
+          title := "drag to resize; double-click to reset",
+          onDblClick --> { _ =>
+            sidebarWVar.set(0); sidebarHVar.set(0)
+            lsSet("nb.sidebar.w", "0"); lsSet("nb.sidebar.h", "0")
+          },
+          onMouseDown --> (e => startSidebarResize(e))
+        ),
+        div(
           cls := "sidebar",
+          cls("hidden") <-- collapsedVar.signal,
+          styleAttr <-- dockVar.signal
+            .combineWith(sidebarWVar.signal, sidebarHVar.signal)
+            .map { (d, w, h) =>
+              d match
+                case Dock.Right  => if w > 0 then s"width:${w.toInt}px" else ""
+                case Dock.Bottom => if h > 0 then s"height:${h.toInt}px" else ""
+            },
           preserveScroll(sidebarScroll = _, () => sidebarScroll),
-          child <-- inspectVar.signal.combineWith(viewSig).map { (sel, v) =>
-            sidebarContent(v, v.states.map(s => s.id -> s).toMap, sel)
-          }
+          sidebarToolbar,
+          div(
+            cls := "live-slot",
+            child <-- inspectVar.signal.combineWith(viewSig).map { (sel, v) =>
+              sidebarContent(v, v.states.map(s => s.id -> s).toMap, sel)
+            }
+          ),
+          children <-- pinnedVar.signal
+            .combineWith(viewSig, cardCollapsedVar.signal)
+            .map { (pins, v, folded) =>
+              val states = v.states.map(s => s.id -> s).toMap
+              pins.map(p => watchCard(states, p, folded(p)))
+            }
         )
       )
     )
+
+  /** Sticky inspector controls: follow/lock, pin the live selection, flip
+    * the dock edge, collapse.
+    */
+  private lazy val sidebarToolbar: HtmlElement =
+    div(
+      cls := "sidebar-toolbar",
+      button(
+        child.text <-- followVar.signal.map(f => if f then "following" else "locked"),
+        cls("active") <-- followVar.signal,
+        title := "follow: each run focuses its result here; locked: keep the current selection",
+        keepFocus,
+        onClick --> (_ => followVar.update(!_))
+      ),
+      button(
+        "pin",
+        title := "pin the current selection as a live watch card",
+        keepFocus,
+        onClick --> { _ =>
+          inspectVar.now().foreach(sel => pinnedVar.update(p => if p.contains(sel) then p else p :+ sel))
+        }
+      ),
+      span(cls := "toolbar-spacer"),
+      button(
+        child.text <-- dockVar.signal.map {
+          case Dock.Right  => "dock ↓"
+          case Dock.Bottom => "dock →"
+        },
+        title := "move the inspector between the right and bottom edges",
+        keepFocus,
+        onClick --> { _ =>
+          val next = if dockVar.now() == Dock.Right then Dock.Bottom else Dock.Right
+          dockVar.set(next)
+          lsSet("nb.sidebar.dock", if next == Dock.Bottom then "bottom" else "right")
+        }
+      ),
+      button(
+        "✕",
+        title := "collapse the inspector (Cmd+\\ toggles)",
+        keepFocus,
+        onClick --> (_ => setCollapsed(true))
+      )
+    )
+
+  /** One pinned watch: the same live lookup the live slot uses, so every
+    * card repaints as cascades land; a value change flashes the card edge.
+    */
+  private def watchCard(
+      states: Map[CellId, CellState],
+      pin: (CellId, String),
+      folded: Boolean
+  ): HtmlElement =
+    val (cid, key) = pin
+    val entry = states.get(cid).flatMap(entryFor(_, key))
+    val hash = entry.map(_._3.hashCode)
+    val changed = hash.exists(h => watchSeen.get(pin).exists(_ != h))
+    hash.foreach(h => watchSeen = watchSeen.updated(pin, h))
+    div(
+      cls := "watch-card",
+      cls("flash") := changed,
+      div(
+        cls := "watch-head",
+        span(cls := "cellref", cid),
+        code(entry.map(_._1).getOrElse(key)),
+        span(cls := "toolbar-spacer"),
+        button(
+          if folded then "▸" else "▾",
+          title := "collapse this watch",
+          keepFocus,
+          onClick --> (_ => cardCollapsedVar.update(f => if f(pin) then f - pin else f + pin))
+        ),
+        button(
+          "✕",
+          title := "unpin this watch",
+          keepFocus,
+          onClick --> { _ =>
+            pinnedVar.update(_.filterNot(_ == pin))
+            watchSeen -= pin
+          }
+        )
+      ),
+      if folded then emptyNode
+      else
+        entry match
+          case None => div(cls := "sidebar-hint", s"$key is not available — re-run $cid")
+          case Some((_, _, dv)) =>
+            div(cls := "sidebar-body output", DisplayView(dv, slice = Some((cid, key))))
+    )
+
+  private def startSidebarResize(e: org.scalajs.dom.MouseEvent): Unit =
+    e.preventDefault()
+    val bottom = dockVar.now() == Dock.Bottom
+    val move: scala.scalajs.js.Function1[dom.MouseEvent, Unit] = ev =>
+      if bottom then
+        val h = (dom.window.innerHeight - ev.clientY - 12)
+          .max(140.0)
+          .min(dom.window.innerHeight * 0.7)
+        sidebarHVar.set(h)
+      else
+        val w = (dom.window.innerWidth - ev.clientX - 12)
+          .max(288.0)
+          .min(dom.window.innerWidth * 0.6)
+        sidebarWVar.set(w)
+    lazy val up: scala.scalajs.js.Function1[dom.MouseEvent, Unit] = { (_: dom.MouseEvent) =>
+      dom.document.removeEventListener("mousemove", move)
+      dom.document.removeEventListener("mouseup", up)
+      lsSet("nb.sidebar.w", sidebarWVar.now().toString)
+      lsSet("nb.sidebar.h", sidebarHVar.now().toString)
+    }
+    dom.document.addEventListener("mousemove", move)
+    dom.document.addEventListener("mouseup", up)
 
   private def lastCellId(): Option[CellId] =
     viewVar.now().flatMap(_.workspace.cells.lastOption).map(_.id)
@@ -383,6 +574,11 @@ object Main:
   /** Sidebar inspector: renders the globally selected variable from current
     * state (so it refreshes automatically when cells re-run).
     */
+  private def entryFor(state: CellState, key: String): Option[(String, TypeInfo, DisplayValue)] =
+    if key == "__result" then
+      state.display.map(dv => ("(result)", state.resultType.getOrElse(TypeInfo.empty), dv))
+    else state.bindings.find(_.name == key).map(b => (b.name, b.tpe, b.display))
+
   private def sidebarContent(
       view: WorkspaceView,
       states: Map[CellId, CellState],
@@ -395,10 +591,7 @@ object Main:
         states.get(cid) match
           case None => hint
           case Some(state) =>
-            val entry: Option[(String, TypeInfo, DisplayValue)] =
-              if key == "__result" then
-                state.display.map(dv => ("(result)", state.resultType.getOrElse(TypeInfo.empty), dv))
-              else state.bindings.find(_.name == key).map(b => (b.name, b.tpe, b.display))
+            val entry = entryFor(state, key)
             entry match
               case None => div(cls := "sidebar-hint", s"$key is not available — re-run $cid")
               case Some((name, tpe, dv)) =>
