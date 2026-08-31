@@ -58,6 +58,14 @@ final case class Dag(deps: Map[CellId, Set[CellId]]):
   def evaluationPlan(changed: CellId): Either[Set[CellId], Vector[CellId]] =
     topologicalOrder(transitiveDependents(changed) + changed)
 
+  /** One merged, topologically-ordered plan for a SET of roots — a cascade
+    * with several origins (a widget press touches the managed value cell AND
+    * the declaring cell's handle observers) is one transaction: every
+    * affected cell appears once, ordered across the whole union.
+    */
+  def evaluationPlan(changed: Set[CellId]): Either[Set[CellId], Vector[CellId]] =
+    topologicalOrder(changed.flatMap(c => transitiveDependents(c) + c))
+
 object Dag:
   val empty: Dag = Dag(Map.empty)
 

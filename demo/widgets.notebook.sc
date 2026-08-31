@@ -16,7 +16,7 @@
       kind = (
         Code = null
       ),
-      source = "import notebook.kernel.Widgets\n\nWidgets.slider(\"count\", min = 1, max = 20, default = 6)\nWidgets.select(\"shape\", List(\"★\", \"●\", \"▲\"))",
+      source = "import notebook.kernel.Widgets\n\nval countH = Widgets.slider(\"count\", min = 1, max = 20, default = 6)\nWidgets.select(\"shape\", List(\"★\", \"●\", \"▲\"))",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -26,7 +26,7 @@
       kind = (
         Code = null
       ),
-      source = "val count: Int = 3",
+      source = "val count: Int = 6",
       managedBy = "c2",
       widget = (
         name = "count",
@@ -39,14 +39,14 @@
           )
         )
       ),
-      registeredUnder = "a3e4aef4f34393f7"
+      registeredUnder = "b441f4c3a5e75f3b"
     ),
     (
       id = "c2--shape",
       kind = (
         Code = null
       ),
-      source = "val shape: String = \"▲\"",
+      source = "val shape: String = \"★\"",
       managedBy = "c2",
       widget = (
         name = "shape",
@@ -61,7 +61,7 @@
           )
         )
       ),
-      registeredUnder = "a3e4aef4f34393f7"
+      registeredUnder = "b441f4c3a5e75f3b"
     ),
     (
       id = "c3",
@@ -115,7 +115,7 @@
       kind = (
         Code = null
       ),
-      source = "Widgets.button(\"reroll\", label = \"re-roll\")",
+      source = "val rerollBtn = Widgets.button(\"reroll\", label = \"re-roll\")",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -125,7 +125,7 @@
       kind = (
         Code = null
       ),
-      source = "val reroll: Int = 22",
+      source = "val reroll: Int = 11",
       managedBy = "c6",
       widget = (
         name = "reroll",
@@ -135,14 +135,14 @@
           )
         )
       ),
-      registeredUnder = "966a01cbb7ab93f4"
+      registeredUnder = "ce86809c35e82635"
     ),
     (
       id = "c7",
       kind = (
         Code = null
       ),
-      source = "// the button's value is its click count — perfect as a reproducible seed:\n// every press is a new deterministic roll, re-running only this cell\nval rolls = ((1 to count).map(i => new scala.util.Random(reroll * 1000 + i).nextInt(6) + 1))\nval total = rolls.sum\nobject dice:\n  val faces = \"1️⃣2️⃣3️⃣4️⃣5️⃣6️⃣\"\n  val faceSize = faces.length / 6\n  def apply(n: Int) =\n    val idx = (n - 1)*faceSize\n    faces.subSequence(idx, idx+faceSize)\nprintln(rolls.map(dice(_)).mkString(\" \"))\ns\"rolled $total after $reroll re-roll(s)\" ",
+      source = "// the count is a reproducible seed; the HANDLE (rerollBtn, from c6) carries\n// `.pressed` — true exactly when THIS press caused the run. Referencing the\n// count is what re-runs this cell on a press.\nif rerollBtn.pressed then println(\"(rolled because you pressed re-roll)\")\nval rolls = ((1 to count).map(i => new scala.util.Random(reroll * 1000 + i).nextInt(6) + 1))\nval total = rolls.sum\nobject dice:\n  val faces = \"1️⃣2️⃣3️⃣4️⃣5️⃣6️⃣\"\n  val faceSize = faces.length / 6\n  def apply(n: Int) =\n    val idx = (n - 1)*faceSize\n    faces.subSequence(idx, idx+faceSize)\nprintln(rolls.map(dice(_)).mkString(\" \"))\ns\"rolled $total after $reroll re-roll(s)\" ",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -182,7 +182,7 @@
       kind = (
         Code = null
       ),
-      source = "Widgets.form(\"order\")(\n  Widgets.field.select(\"item\", List(\"espresso\", \"flat white\", \"cortado\")),\n  Widgets.field.slider(\"qty\", min = 1, max = 12, default = 2),\n  Widgets.field.text(\"note\", default = \"to go\")\n)",
+      source = "val orderH = Widgets.form(\"order\")(\n  Widgets.field.select(\"item\", List(\"espresso\", \"flat white\", \"cortado\")),\n  Widgets.field.slider(\"qty\", min = 1, max = 12, default = 2),\n  Widgets.field.text(\"note\", default = \"to go\")\n)",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -192,7 +192,7 @@
       kind = (
         Code = null
       ),
-      source = "val order: (item: String, qty: Int, note: String) = (item = \"flat white\", qty = 1, note = \"typed handles\")",
+      source = "val order: (item: String, qty: Int, note: String) = (item = \"cortado\", qty = 3, note = \"scala\")",
       managedBy = "c15",
       widget = (
         name = "order",
@@ -235,7 +235,7 @@
           )
         )
       ),
-      registeredUnder = "de593801e0112923"
+      registeredUnder = "d1f2a7fb1a9633e3"
     ),
     (
       id = "c16",
@@ -289,7 +289,7 @@
       kind = (
         Code = null
       ),
-      source = "// every new receipt appends to the log via the typed handle; the write\n// cascades into the orderLog cell and its readers after this cell finishes\nlog.update(_ :+ receipt)\nval logged = receipt",
+      source = "// every new receipt appends to the log via the typed handle; the write\n// cascades into the orderLog cell and its readers after this cell finishes\nif orderH.submitted then\n  log.update(_ :+ receipt)\nval logged = receipt",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -300,6 +300,43 @@
         Code = null
       ),
       source = "println(orderLog.mkString(\"\\n\"))\ns\"${orderLog.size} order(s) so far\"",
+      managedBy = null,
+      widget = null,
+      registeredUnder = null
+    ),
+    (
+      id = "c23",
+      kind = (
+        Code = null
+      ),
+      source = "// write-side handles: the reset button writes ANOTHER widget through\n// the slider handle from c2 — applied after this cell's cascade\nval resetH = Widgets.button(\"reset\", label = \"reset count\")",
+      managedBy = null,
+      widget = null,
+      registeredUnder = null
+    ),
+    (
+      id = "c23--reset",
+      kind = (
+        Code = null
+      ),
+      source = "val reset: Int = 3",
+      managedBy = "c23",
+      widget = (
+        name = "reset",
+        spec = (
+          Button = (
+            label = "reset count"
+          )
+        )
+      ),
+      registeredUnder = "72991519569035d3"
+    ),
+    (
+      id = "c25",
+      kind = (
+        Code = null
+      ),
+      source = "if resetH.pressed then countH.set(6)\ns\"count resets to 6 on press #$reset (currently $count)\"",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -320,6 +357,10 @@
     ),
     (
       from = "c19",
+      to = "c15"
+    ),
+    (
+      from = "c19",
       to = "c16"
     ),
     (
@@ -337,6 +378,26 @@
     (
       from = "c20",
       to = "c18--orderLog"
+    ),
+    (
+      from = "c23--reset",
+      to = "c23"
+    ),
+    (
+      from = "c25",
+      to = "c2"
+    ),
+    (
+      from = "c25",
+      to = "c2--count"
+    ),
+    (
+      from = "c25",
+      to = "c23"
+    ),
+    (
+      from = "c25",
+      to = "c23--reset"
     ),
     (
       from = "c3",
@@ -372,6 +433,10 @@
     ),
     (
       from = "c7",
+      to = "c6"
+    ),
+    (
+      from = "c7",
       to = "c6--reroll"
     ),
     (
@@ -402,7 +467,10 @@
       "c18",
       "c18--orderLog",
       "c19",
-      "c20"
+      "c20",
+      "c23",
+      "c23--reset",
+      "c25"
     ),
     graph = Vector(
       (
@@ -514,6 +582,21 @@
         id = "c18--orderLog",
         x = 1300.0,
         y = 1720.0
+      ),
+      (
+        id = "c23",
+        x = 1360.0,
+        y = 1800.0
+      ),
+      (
+        id = "c23--reset",
+        x = 1420.0,
+        y = 1880.0
+      ),
+      (
+        id = "c25",
+        x = 1480.0,
+        y = 1960.0
       )
     )
   )

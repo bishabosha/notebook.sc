@@ -12,6 +12,13 @@ object KernelProtocol:
 
   final case class Diagnostic(message: String, line: Int, col: Int, severity: String)
 
+  /** A programmatic widget write made from kernel code (a widget handle's
+    * `set`/`press`): applied by the server after the writer's cascade, like
+    * a reactive-var write, but durable (rewrites the managed cell's source).
+    * `value` uses the same wire encoding as SetWidget ("+1" = button press).
+    */
+  final case class WidgetWrite(name: String, value: String)
+
   enum KernelRequest:
     case Ping
     /** Evaluate a cell. `visible` lists the cells whose bindings are in
@@ -21,9 +28,23 @@ object KernelProtocol:
       * The references that actually resolved into another cell come back in
       * `dependsOn`/`usedNames` so the server can maintain the DAG.
       */
-    case Eval(id: CellId, source: String, visible: Vector[CellId] = Vector.empty)
+    case Eval(
+        id: CellId,
+        source: String,
+        visible: Vector[CellId] = Vector.empty,
+        /** the managed (widget) cell whose change initiated this cascade —
+          * provenance for `Press.pressed` / `FormHandle.submitted`
+          */
+        trigger: Option[CellId] = None
+    )
     /** Forget a cell's bindings (cell deleted). */
     case Invalidate(id: CellId)
+    /** Seed a NOT-yet-evaluated cell's top-level imports (parse-level) so
+      * cells below compile against them without the cell running — a
+      * compile-scope dependency satisfied without evaluation. A later real
+      * evaluation supersedes the seed.
+      */
+    case SeedImports(id: CellId, imports: Vector[String])
     /** Drop all state; next evals start from scratch. */
     case Reset
     /** Read a slice of an evaluated binding's live value — on-demand display
@@ -77,6 +98,11 @@ object KernelProtocol:
           * their managed cells (and dependents) after this cell's cascade
           */
         varWrites: Vector[String] = Vector.empty,
+        /** widgets the cell wrote through a handle (`h.set`/`h.press`) — the
+          * server applies them after this cell's cascade via the SetWidget
+          * path (rewrite managed source + run)
+          */
+        widgetWrites: Vector[WidgetWrite] = Vector.empty,
         /** non-fatal kernel findings, e.g. a write to another cell's `var`
           * that the DAG cannot see
           */

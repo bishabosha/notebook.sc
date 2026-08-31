@@ -56,6 +56,13 @@ final class WorkspaceService(
   // re-run (with their dependents) after the primary cascade. Guarded by the
   // run lock.
   private val pendingVarRuns = mutable.LinkedHashSet.empty[CellId]
+  // imports seeded into the kernel for not-yet-evaluated cells this session
+  // (the compile-scope dependency, satisfied without evaluation)
+  private val sessionSeeded = mutable.Map.empty[CellId, Vector[String]]
+  // programmatic widget writes (handle.set/press) recorded during the current
+  // run; applied after the primary cascade like var writes. Guarded by the
+  // run lock.
+  private val pendingWidgetWrites = mutable.LinkedHashMap.empty[CellId, String]
   // last cell that wrote each pending var cell — names the culprit when a
   // write fails to converge
   private val lastVarWriter = mutable.Map.empty[CellId, CellId]
@@ -204,13 +211,35 @@ final class WorkspaceService(
     * the kernel session are evaluated first; transitive dependents are
     * re-evaluated after; dependents of a failed cell are marked stale.
     */
-  def run(id: CellId, sources: Vector[CellSource] = Vector.empty): Either[String, RunResponse] = synchronized {
+  def run(
+      id: CellId,
+      sources: Vector[CellSource] = Vector.empty,
+      trigger: Option[CellId] = None,
+      /** an extra cascade root whose DEPENDENTS re-run (the root itself is
+        * not re-evaluated): on a button press / form submit this is the
+        * declaring cell, so cells that observe only the HANDLE
+        * (`if btnH.pressed then ...`) re-run without referencing the count
+        */
+      alsoDependentsOf: Option[CellId] = None
+  ): Either[String, RunResponse] = synchronized {
     runActive = true
+    currentTrigger = trigger
+    currentExtraCascade = alsoDependentsOf
     try runImpl(id, sources)
     finally
       runActive = false
+      currentTrigger = None
+      currentExtraCascade = None
       pendingCancels.clear() // cancels are scoped to the run they interrupt
   }
+
+  private var currentExtraCascade: Option[CellId] = None
+
+  /** The managed cell whose SetWidget initiated the current run — threaded
+    * into every Eval of the cascade so `Press.pressed`/`submitted` can see
+    * their own press (cascade provenance).
+    */
+  private var currentTrigger: Option[CellId] = None
 
   private def runImpl(id: CellId, sources: Vector[CellSource]): Either[String, RunResponse] = {
     // apply the client's current editor contents first, atomically with the
@@ -222,6 +251,7 @@ final class WorkspaceService(
       case None => Left(s"no such cell: $id")
       case Some(_) =>
         pendingVarRuns.clear()
+        pendingWidgetWrites.clear()
         lastVarWriter.clear()
         val visiting = mutable.Set.empty[CellId]
 
@@ -258,6 +288,22 @@ final class WorkspaceService(
               .filter(c => CellScan.imports(c.source).nonEmpty)
               .map(_.id)
 
+        // satisfy a compile-scope dependency WITHOUT evaluating the provider:
+        // seed its parse-level imports into the kernel as an imports-only
+        // context layer (re-typed at injection; a real evaluation supersedes
+        // the seed). This is what lets a cold-start button press compile its
+        // dependents while heavy import-bearing cells above stay un-run.
+        def seedImportsFor(pid: CellId): Unit =
+          if !sessionOk.contains(pid) then
+            workspace.cell(pid).foreach { c =>
+              val imports = importsIn(c.source)
+              if !sessionSeeded.get(pid).contains(imports) then
+                try
+                  kernel.request(KernelRequest.SeedImports(pid, imports))
+                  sessionSeeded(pid) = imports
+                catch case NonFatal(_) => ()
+            }
+
         def ensureEvaluated(cid: CellId, force: Boolean): Boolean =
           if sessionOk.contains(cid) && !force then true
           else if !visiting.add(cid) then false // dependency cycle
@@ -265,22 +311,27 @@ final class WorkspaceService(
             try
               val depsOk = dag.dependenciesOf(cid).toVector.sorted
                 .forall(dep => ensureEvaluated(dep, force = false))
-              val importsOk = importProviders(cid)
-                .filterNot(_ == cid)
-                .forall(d => ensureEvaluated(d, force = false))
+              importProviders(cid).filterNot(_ == cid).foreach(seedImportsFor)
               val declarersOk = !looksLikeVarWriter(cid)
                 || varDeclarers.filterNot(_ == cid).forall(d => ensureEvaluated(d, force = false))
-              depsOk && importsOk && declarersOk && evalOne(cid)
+              depsOk && declarersOk && evalOne(cid)
             finally visiting -= cid
 
         // cascade: re-evaluate transitive dependents; the DAG can gain edges
         // as evaluations report their true dependencies, so recompute.
-        def cascadeFrom(root: CellId): Unit =
-          var done = Set(root)
+        // one cascade = one TRANSACTION over a root set (Jamie's framing):
+        // a press/submit touches the managed value cell AND the declaring
+        // cell (whose dependents observe the handle) — one merged plan,
+        // every affected cell evaluated at most once, topologically ordered
+        // ACROSS both subtrees. Roots are pre-marked done: the managed cell
+        // was force-evaluated by the caller; the declaring cell must not
+        // re-run at all.
+        def cascadeFrom(roots: Set[CellId]): Unit =
+          var done = roots
           var failedOrSkipped = Set.empty[CellId]
           var continue = true
           while continue do
-            dag.evaluationPlan(root) match
+            dag.evaluationPlan(roots) match
               case Left(_) => continue = false
               case Right(plan) =>
                 plan.find(cid => !done(cid) && !failedOrSkipped(cid)) match
@@ -295,7 +346,7 @@ final class WorkspaceService(
                     else failedOrSkipped += cid
 
         val rootOk = ensureEvaluated(id, force = true)
-        if rootOk then cascadeFrom(id)
+        if rootOk then cascadeFrom(Set(id) ++ currentExtraCascade.filterNot(_ == id))
 
         // import-change sweep: an edited import line above re-scopes every
         // cell below it; their session state was already dropped when the
@@ -337,7 +388,46 @@ final class WorkspaceService(
             sessionOk -= w
           else
             processedVars += w
-            if ensureEvaluated(w, force = true) then cascadeFrom(w)
+            if ensureEvaluated(w, force = true) then cascadeFrom(Set(w))
+
+        // programmatic widget writes (handle.set / handle.press) are the
+        // durable twin of var writes: rewrite the managed source and cascade,
+        // AFTER the writer's own cascade. Convergence rule: a write whose
+        // rendered source equals the current source is a no-op (a button
+        // press always bumps the count, so presses always cascade). The
+        // written widget becomes the trigger for its own cascade.
+        var processedWidgets = Set.empty[CellId]
+        while pendingWidgetWrites.nonEmpty do
+          val (wid, value) = pendingWidgetWrites.head
+          pendingWidgetWrites.remove(wid)
+          if !processedWidgets(wid) then
+            processedWidgets += wid
+            workspace.cell(wid).foreach { c =>
+              c.widget.foreach { w =>
+                val resolved =
+                  if value == "+1" && w.spec.isInstanceOf[WidgetSpec.Button] then
+                    val cur =
+                      WidgetSpec.parseValue(w.name, w.spec, c.source).flatMap(_.toIntOption)
+                    (cur.getOrElse(0) + 1).toString
+                  else value
+                if WidgetSpec.validate(w.spec, resolved) then
+                  val source = WidgetSpec.sourceFor(w.name, w.spec, resolved, wid)
+                  if source != c.source then
+                    publish(WsEvent.CellSourceChanged(wid, source))
+                    applySource(wid, source)
+                    refreshStates()
+                    val saved = currentTrigger
+                    currentTrigger = Some(wid)
+                    try
+                      if ensureEvaluated(wid, force = true) then
+                        val intent = w.spec.isInstanceOf[WidgetSpec.Button]
+                          || w.spec.isInstanceOf[WidgetSpec.Form]
+                        val owners =
+                          if intent then c.managedBy.filterNot(_ == wid).toSet else Set.empty
+                        cascadeFrom(Set(wid) ++ owners)
+                    finally currentTrigger = saved
+              }
+            }
 
         refreshHashesAfterRun()
         Right(RunResponse(orderedStates, dag.edges))
@@ -382,6 +472,7 @@ final class WorkspaceService(
     kernel.forceRestart() // deliberately before synchronized: see above
     synchronized {
       sessionOk = Set.empty
+      sessionSeeded.clear()
       workspace.cells.foreach(c => markStale(c.id))
       publish(WsEvent.KernelRestarted)
       view
@@ -392,9 +483,16 @@ final class WorkspaceService(
     * them (the managed var cells and everything downstream of them).
     */
   private def volatileCells: Set[CellId] =
-    val roots = workspace.cells
+    val varRoots = workspace.cells
       .filter(_.widget.exists(_.spec.isInstanceOf[WidgetSpec.ReactiveVar]))
       .map(_.id)
+    // provenance-consulting cells (`.pressed`/`.submitted`) are impure
+    // w.r.t. their source hash: the same source computes differently
+    // depending on what triggered the cascade
+    val provenance = workspace.cells
+      .filter(c => c.source.contains(".pressed") || c.source.contains(".submitted"))
+      .map(_.id)
+    val roots = varRoots ++ provenance
     roots.toSet ++ roots.flatMap(dag.transitiveDependents)
 
   def save(): SaveResponse = synchronized {
@@ -450,7 +548,7 @@ final class WorkspaceService(
         publish(WsEvent.CellStarted(cid))
         currentEval = Some(cid)
         val response =
-          try kernel.request(KernelRequest.Eval(cid, cell.source, visibleAbove(cid)))
+          try kernel.request(KernelRequest.Eval(cid, cell.source, visibleAbove(cid), currentTrigger))
           finally currentEval = None
         response match
           case ev: KernelResponse.Evaluated =>
@@ -474,6 +572,15 @@ final class WorkspaceService(
                 pendingVarRuns += w
                 lastVarWriter(w) = cid
               }
+            ev.widgetWrites.foreach { ww =>
+              workspace.cells
+                .filter(c =>
+                  c.widget.exists(w =>
+                    w.name == ww.name && !w.spec.isInstanceOf[WidgetSpec.ReactiveVar]
+                  )
+                )
+                .foreach(c => pendingWidgetWrites(c.id) = ww.value)
+            }
             val valNames = ev.bindings.map(_.name).toSet
             setState(
               CellState(
@@ -502,6 +609,7 @@ final class WorkspaceService(
               CellState(cid, CellStatus.Error, hash, None, Vector.empty, "", Some(message), 0L)
             )
             sessionOk = Set.empty // kernel restarted; session bindings are gone
+            sessionSeeded.clear()
             false
           case _ => false
 
@@ -593,10 +701,18 @@ final class WorkspaceService(
       next.foreach { (id, value) =>
         // a release event re-sends the last streamed value; if that exact
         // source is already applied and evaluated, the run would be a no-op
+        // buttons and forms are INTENT updates: a press/resubmit must start
+        // a cascade (with provenance) even when the value — and therefore
+        // the source — is unchanged. The echo-skip stays for streaming
+        // widgets (slider drags re-send the last value on release).
         val alreadyApplied = synchronized {
           workspace.cell(id).exists(c =>
             sessionOk.contains(id)
-              && c.widget.exists(w => WidgetSpec.sourceFor(w.name, w.spec, value) == c.source)
+              && c.widget.exists(w =>
+                !w.spec.isInstanceOf[WidgetSpec.Button]
+                  && !w.spec.isInstanceOf[WidgetSpec.Form]
+                  && WidgetSpec.sourceFor(w.name, w.spec, value, id) == c.source
+              )
           )
         }
         if !alreadyApplied then
@@ -615,15 +731,29 @@ final class WorkspaceService(
           c.widget match
             case None => Left(s"$id is not a widget cell")
             case Some(w) =>
-              if !WidgetSpec.validate(w.spec, value) then
-                Left(s"invalid value for widget '${w.name}': $value")
-              else Right(WidgetSpec.sourceFor(w.name, w.spec, value))
+              // "+1" is the wire form of a programmatic button press
+              // (ButtonHandle.press): resolve against the current count
+              val resolved =
+                if value == "+1" && w.spec.isInstanceOf[WidgetSpec.Button] then
+                  val cur = WidgetSpec.parseValue(w.name, w.spec, c.source).flatMap(_.toIntOption)
+                  (cur.getOrElse(0) + 1).toString
+                else value
+              if !WidgetSpec.validate(w.spec, resolved) then
+                Left(s"invalid value for widget '${w.name}': $resolved")
+              else Right(WidgetSpec.sourceFor(w.name, w.spec, resolved, id))
     }
     prepared.flatMap { source =>
       // push the rewrite so every client's workspace copy (and any control
       // rendering the parsed value) tracks the new source
       publish(WsEvent.CellSourceChanged(id, source))
-      run(id, Vector(CellSource(id, source)))
+      val intentOwner = synchronized {
+        workspace.cell(id).filter(c =>
+          c.widget.exists(w =>
+            w.spec.isInstanceOf[WidgetSpec.Button] || w.spec.isInstanceOf[WidgetSpec.Form]
+          )
+        ).flatMap(_.managedBy)
+      }
+      run(id, Vector(CellSource(id, source)), trigger = Some(id), alsoDependentsOf = intentOwner)
     }
 
   private def markStale(cid: CellId): Unit =
@@ -644,6 +774,7 @@ final class WorkspaceService(
       toolchain = current
       onToolchainChanged(current._1, current._2, current._3)
       sessionOk = Set.empty
+      sessionSeeded.clear()
       workspace.cells.foreach(c => markStale(c.id))
 
   private def orderedStates: Vector[CellState] =

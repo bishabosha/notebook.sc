@@ -61,13 +61,15 @@ final class KernelLoop(input: BufferedReader, output: PrintStream, evaluator: Ev
           future.cancel(true)
         case _ => ()
 
-    case KernelRequest.Eval(id, source, visible) =>
+    case KernelRequest.Eval(id, source, visible, trigger) =>
       awaitEval()
       cancelRequested = false
       val task: Runnable = () =>
+        EvalContext.setTrigger(trigger)
         val response =
           try evaluator.eval(id, source, chunk => send(KernelResponse.StdoutChunk(id, chunk)), visible)
           catch case e: Throwable => KernelResponse.Crashed(s"kernel internal error: $e")
+          finally EvalContext.setTrigger(None)
         Thread.interrupted() // clear a late interrupt: it must not leak into protocol writes
         if cancelRequested then
           // the interrupt may have landed mid-compile: the resident
@@ -84,6 +86,8 @@ final class KernelLoop(input: BufferedReader, output: PrintStream, evaluator: Ev
           other match
             case KernelRequest.Ping           => KernelResponse.Pong
             case KernelRequest.Invalidate(id) => evaluator.invalidate(id); KernelResponse.Ack
+            case KernelRequest.SeedImports(id, imports) =>
+              evaluator.seedImports(id, imports); KernelResponse.Ack
             case KernelRequest.Reset          => evaluator.reset(); KernelResponse.Ack
             case KernelRequest.FetchSlice(id, binding, offset, count) =>
               evaluator.fetchSlice(id, binding, offset, count)

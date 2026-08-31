@@ -115,6 +115,11 @@ final class Evaluator(
   // the injection order for unrestricted evals, and the classpath assembly
   // order for a base rebuilt after a compiler-state discard
   private var evalOrder = Vector.empty[CellId]
+  // parse-level top-level imports seeded by the server for cells NOT yet
+  // evaluated this session (compile-scope dependencies): injected as
+  // imports-only layers (empty object name), re-typed at injection like any
+  // inherited import. A real evaluation supersedes the seed.
+  private var importSeeds = Map.empty[CellId, Vector[String]]
   // binding name -> owning cells, most recent evaluation first — parse-level
   // resolution for the bridge path (textual imports) and the
   // extraction-failure fallback for DAG edges
@@ -166,12 +171,14 @@ final class Evaluator(
     chainLoader = depsLoader
     units = Map.empty
     evalOrder = Vector.empty
+    importSeeds = Map.empty
     globalBindings = Map.empty
     Vars.clear()
     resident.discard()
 
   def invalidate(id: CellId): Unit =
     units -= id
+    importSeeds -= id
     evalOrder = evalOrder.filterNot(_ == id)
     globalBindings = globalBindings.view
       .mapValues(_.filterNot(_ == id))
@@ -182,6 +189,13 @@ final class Evaluator(
     * used to stream output while the evaluation is still running. The full
     * aggregated stdout is still returned in the response.
     */
+  /** Register a not-yet-evaluated cell's top-level imports (parse-level,
+    * from the server's scan) so cells below can compile against them without
+    * the cell ever running — evaluation later replaces the seed.
+    */
+  def seedImports(id: CellId, imports: Vector[String]): Unit =
+    if !units.contains(id) then importSeeds = importSeeds.updated(id, imports)
+
   def eval(
       id: CellId,
       source: String,
@@ -274,13 +288,21 @@ final class Evaluator(
     // position order (unrestricted evals fall back to evaluation order, most
     // recent innermost). Never the cell itself — a re-evaluation must not
     // resolve names against its own previous bindings.
-    val injectionUnits =
+    // full layers (bindings + imports) for evaluated cells; imports-only
+    // layers (empty object name) for cells whose imports were seeded but
+    // never evaluated
+    val injectionLayers: Vector[(String, Vector[String])] =
       (if visible.nonEmpty then visible else evalOrder)
-        .filter(v => v != id && units.contains(v))
-        .map(units(_))
+        .filter(_ != id)
+        .flatMap(v =>
+          units.get(v).map(u => (u.objectName, u.imports))
+            .orElse(importSeeds.get(v).filter(_.nonEmpty).map(("", _)))
+        )
     // the compile inputs beyond the cell's own source: upstream object
     // names, API hashes and inherited imports, in injection order
-    val snapshot = injectionUnits.map(u => (u.objectName, u.apiHash, u.imports))
+    val snapshot = injectionLayers.map((obj, im) =>
+      (obj, units.values.find(_.objectName == obj).map(_.apiHash).getOrElse(""), im)
+    )
     // recompile-skip: same source compiled against the same upstream world —
     // the existing classfiles still link (binary compatibility IS "upstream
     // API hashes unchanged"), so re-running needs only a fresh loader layer
@@ -370,7 +392,7 @@ final class Evaluator(
               )
             else Vector.empty
           case None =>
-            val injectRoots = injectionUnits.map(u => (u.objectName, u.imports))
+            val injectRoots = injectionLayers
             val reporter = new CollectingReporter
             extracted = resident.compile(
               argsWith(classpath).toArray,
@@ -389,7 +411,7 @@ final class Evaluator(
 
     val loader = CellLayerLoader(outDir, chainLoader)
     val execStarted = System.nanoTime()
-    WidgetRuntime.begin() // registrations are a side effect of class init below
+    WidgetRuntime.begin(id) // registrations are a side effect of class init below
     Vars.beginWrites()
     val (initResult, stdout) = captureOutput(onStdout) {
       try
@@ -403,6 +425,7 @@ final class Evaluator(
 
     val execMs = (System.nanoTime() - execStarted) / 1_000_000
     val widgets = WidgetRuntime.end()
+    val widgetWrites = WidgetRuntime.endWrites().map(KernelProtocol.WidgetWrite(_, _))
     val varWrites = Vars.endWrites()
 
     initResult match
@@ -544,7 +567,7 @@ final class Evaluator(
         val durationMs = (System.nanoTime() - started) / 1_000_000
         KernelResponse.Evaluated(
           id, bindings, display, used, dependsOn, stdout, durationMs, objectName, outDir.toString,
-          exports, resultType, compileMs, execMs, widgets, varWrites, warnings
+          exports, resultType, compileMs, execMs, widgets, varWrites, widgetWrites, warnings
         )
 
   private def captureOutput[A](onChunk: String => Unit)(body: => A): (A, String) =

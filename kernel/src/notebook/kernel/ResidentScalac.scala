@@ -97,13 +97,19 @@ final class ResidentScalac:
               .fresh
               .setOwner(defn.EmptyPackageClass): Context
             roots.foldLeft(rootCtx) { case (c, (objName, importTexts)) =>
+              // an empty object name is an imports-only layer: a cell whose
+              // top-level imports were seeded without evaluating it (the
+              // compile-scope half of the dependency graph) — bindings stay
+              // invisible until the cell really runs
               val withCell: Context =
-                given Context = c
-                c.fresh
-                  .setNewScope
-                  .withRootImports(
-                    List(RootRef(() => requiredModuleRef(nme.EMPTY_PACKAGE ++ "." ++ objName)))
-                  )
+                if objName.isEmpty then c
+                else
+                  given Context = c
+                  c.fresh
+                    .setNewScope
+                    .withRootImports(
+                      List(RootRef(() => requiredModuleRef(nme.EMPTY_PACKAGE ++ "." ++ objName)))
+                    )
               importTexts.foldLeft(withCell)(inheritedImportLayer)
             }
 

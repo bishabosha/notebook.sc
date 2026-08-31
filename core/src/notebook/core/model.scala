@@ -87,20 +87,21 @@ object WidgetSpec:
     * exception is ReactiveVar, whose value deliberately lives in kernel
     * memory: its source is a store read and it opts out of output caching.)
     */
-  def sourceFor(name: String, spec: WidgetSpec, value: String): String = spec match
-    case Select(_, _) | TextInput(_) => s"val $name: String = ${literal(spec, value)}"
-    case IntSlider(_, _, _, _) | Button(_) =>
-      s"val $name: Int = ${literal(spec, value)}"
-    case Form(fields) =>
-      val got = decodeFields(value)
-      val specs = fields.map(f => f.name -> FieldSpec.widen(f.spec))
-      val tpe = specs.map((n, sp) => s"$n: ${scalarType(sp)}").mkString("(", ", ", ")")
-      val rhs = specs
-        .map((n, sp) => s"$n = ${literal(sp, got.getOrElse(n, defaultValue(sp)))}")
-        .mkString("(", ", ", ")")
-      s"val $name: $tpe = $rhs"
-    case ReactiveVar(tpe) =>
-      s"val $name: $tpe = notebook.kernel.Vars.get[$tpe](\"$name\")"
+  def sourceFor(name: String, spec: WidgetSpec, value: String, cellId: String = ""): String =
+    spec match
+      case Select(_, _) | TextInput(_) => s"val $name: String = ${literal(spec, value)}"
+      case IntSlider(_, _, _, _) | Button(_) =>
+        s"val $name: Int = ${literal(spec, value)}"
+      case Form(fields) =>
+        val got = decodeFields(value)
+        val specs = fields.map(f => f.name -> FieldSpec.widen(f.spec))
+        val tpe = specs.map((n, sp) => s"$n: ${scalarType(sp)}").mkString("(", ", ", ")")
+        val rhs = specs
+          .map((n, sp) => s"$n = ${literal(sp, got.getOrElse(n, defaultValue(sp)))}")
+          .mkString("(", ", ", ")")
+        s"val $name: $tpe = $rhs"
+      case ReactiveVar(tpe) =>
+        s"val $name: $tpe = notebook.kernel.Vars.get[$tpe](\"$name\")"
 
   /** Read the current value back out of a managed cell's source (the inverse
     * of [[sourceFor]]; None when the source was edited out of shape).
