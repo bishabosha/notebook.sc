@@ -1,0 +1,13 @@
+notebook
+Copyright 2026 Jamie Thompson
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository vendors two kinds of third-party material:
+
+- dataframe/ — the dataframe-nt library by the same author
+  (https://github.com/bishabosha/scalar-2025), Apache License 2.0.
+- ui/vendor/ — minified JavaScript bundles of CodeMirror (MIT) and of
+  vega-embed with Vega and Vega-Lite (BSD-3-Clause), including their
+  bundled dependencies. Their copyright notices and license texts are
+  reproduced in ui/vendor/THIRD-PARTY-NOTICES.md.

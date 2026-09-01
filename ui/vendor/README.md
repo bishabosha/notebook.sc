@@ -17,3 +17,12 @@ npm install codemirror @codemirror/view @codemirror/state @codemirror/autocomple
 npx esbuild entry.mjs --bundle --format=esm --minify --outfile=codemirror.js
 npx esbuild entry-vega.mjs --bundle --format=esm --minify --outfile=vega.js
 ```
+
+## Licensing
+
+The bundled packages are third-party code: CodeMirror and its dependencies
+under the MIT License, the Vega projects under BSD-3-Clause, with ISC
+D3/topojson modules inside `vega.js`. Minification strips their header
+comments, so the notices and full license texts are reproduced in
+`THIRD-PARTY-NOTICES.md` — keep that file in sync when regenerating the
+bundles with different inputs.

@@ -3,7 +3,8 @@
 Inlined sources of [dataframe-nt](https://github.com/bishabosha/scalar-2025)
 (`~/workspace/scalar-2025/dataframe`), kept in sync by hand so the notebook can
 iterate on the library alongside its display integration. Improvements made
-here should flow back upstream.
+here should flow back upstream. Licensed Apache-2.0, same as upstream (and as
+this repository — see the root `LICENSE`).
 
 Vendored at upstream version 0.1.15 (Scala 3.8, no experimental
 features): adds row `filter`, multi-column `groupBy`, `sum`/`mean`/`min`/`max`

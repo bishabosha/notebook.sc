@@ -155,3 +155,10 @@ recompile skipping, stdout capture, error diagnostics, tabular rendering).
   favour of full-state responses for now.
 - The kernel is one JVM per server; per-workspace kernels and hot dependency reload
   are straightforward extensions of `KernelClient`.
+
+## License
+
+Apache License 2.0 (see `LICENSE` and `NOTICE`). The vendored `dataframe/`
+module is Apache-2.0 like its upstream; the vendored JavaScript bundles in
+`ui/vendor/` contain third-party code under MIT, BSD-3-Clause and ISC
+licenses — notices in `ui/vendor/THIRD-PARTY-NOTICES.md`.
