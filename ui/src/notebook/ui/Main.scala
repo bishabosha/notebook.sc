@@ -67,7 +67,7 @@ object Main:
   /** Bumped on UI behavior fixes; check the browser console to confirm which
     * bundle is actually loaded.
     */
-  val BuildTag = "notebook-ui 2026-08-31 inspector-dock"
+  val BuildTag = "notebook-ui 2026-08-31 chart-fit-instant"
 
   def main(args: Array[String]): Unit =
     dom.console.log(BuildTag)

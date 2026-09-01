@@ -139,3 +139,12 @@ REPRESENTATION, not schema — mixed-density siblings concat by inflating
 the sparse side (a `lit`-built column meets a computed one all the time
 after 0.1.21). Also: the schema-mismatch failure now reports both sides'
 columns instead of a bare "requirement failed".
+
+0.1.24: `df.plot.animate(over = col.phase, fps)` — looping charts with
+zero recomputation: rows for EVERY value of the animated column ship
+once, the spec filters on a param, and a `usermeta.animate` marker tells
+the display layer to step the param on a timer (the notebook's ChartView
+does; a standalone page needs three lines of view-API script).
+Quantitative axes are pinned to the whole column's extent so frames
+don't re-scale. The fps-less overload runs at 20fps — a default arg
+would crash dotc 3.8 on def receivers.

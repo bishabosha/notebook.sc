@@ -31,22 +31,44 @@ final class DataFramePlot[T] private[ntdataframe] (
     title: String,
     width: Int,
     height: Int,
-    seriesLimit: Int
+    seriesLimit: Int,
+    animateOver: Option[String] = None,
+    animateFps: Int = 20
 ):
   import VegaPlot.*
 
   /** The chart title. */
-  def titled(t: String): DataFramePlot[T] = DataFramePlot(df, t, width, height, seriesLimit)
+  def titled(t: String): DataFramePlot[T] =
+    DataFramePlot(df, t, width, height, seriesLimit, animateOver, animateFps)
 
   /** Explicit plot size in pixels (defaults 640x320). */
-  def sized(w: Int, h: Int): DataFramePlot[T] = DataFramePlot(df, title, w, h, seriesLimit)
+  def sized(w: Int, h: Int): DataFramePlot[T] =
+    DataFramePlot(df, title, w, h, seriesLimit, animateOver, animateFps)
+
+  /** Loop the chart over a precomputed column: rows for EVERY value of
+    * `over` ship once, the spec filters on a param, and the display layer
+    * steps the param at `fps` (a `usermeta.animate` marker) — a permanent
+    * animation with zero recomputation. Quantitative axes are pinned to the
+    * whole column's extent so frames don't re-scale. The no-fps overload
+    * runs at 20fps (a `fps` DEFAULT would crash dotc 3.8 on def receivers).
+    */
+  def animate[F <: ColExpr](
+      over: Ref[T] ?=> F
+  )[L <: String: {ColName[F], SubName[T]}]: DataFramePlot[T] =
+    DataFramePlot(df, title, width, height, seriesLimit, Some(name(over)), animateFps)
+
+  def animate[F <: ColExpr](
+      over: Ref[T] ?=> F,
+      fps: Int
+  )[L <: String: {ColName[F], SubName[T]}]: DataFramePlot[T] =
+    DataFramePlot(df, title, width, height, seriesLimit, Some(name(over)), fps.max(1).min(60))
 
   /** Series kept before folding the rest into "Other" (default 8, the size of
     * a categorical palette assigned in fixed order).
     */
   def maxSeries(n: Int): DataFramePlot[T] =
     require(n >= 2, s"maxSeries must be at least 2, got $n")
-    DataFramePlot(df, title, width, height, n)
+    DataFramePlot(df, title, width, height, n, animateOver, animateFps)
 
   def line[F1 <: ColExpr, F2 <: ColExpr](
       x: Ref[T] ?=> F1,
@@ -137,6 +159,23 @@ final class DataFramePlot[T] private[ntdataframe] (
     val xf = field(xName)
     val yf = field(yName)
     val sf = seriesName.map(field)
+    val af = animateOver.map(field)
+
+    // pin quantitative axes to the WHOLE column's extent when animating —
+    // per-frame filtering must not re-scale the axes every step
+    def extent(f: Field): Option[(Double, Double)] =
+      Option.when(af.isDefined && f.kind == FieldKind.Quantitative && df.len > 0) {
+        var lo = Double.MaxValue
+        var hi = Double.MinValue
+        var k = 0
+        while k < df.len do
+          val v = f.numValue(k)
+          if v < lo then lo = v
+          if v > hi then hi = v
+          k += 1
+        val pad = (hi - lo).abs * 0.05
+        (lo - pad, hi + pad)
+      }
 
     // Fold beyond seriesLimit into "Other": keep the largest series by summed
     // |y| (colors are assigned in fixed order, never cycled past the palette).
@@ -170,7 +209,11 @@ final class DataFramePlot[T] private[ntdataframe] (
         val withSeries = sf match
           case Some(s) => base :+ (s.col.name -> Json.Str(seriesLabel.get))
           case None    => base
-        values += Json.Obj(withSeries)
+        val withAnim = af match
+          case Some(a) if a.col.name != xName && a.col.name != yName =>
+            withSeries :+ (a.col.name -> a.jsonValue(i))
+          case _ => withSeries
+        values += Json.Obj(withAnim)
       i += 1
     for (xJson, ySum) <- otherRows do
       values += Json.Obj(
@@ -189,8 +232,8 @@ final class DataFramePlot[T] private[ntdataframe] (
         case None    => labels.toVector.sorted
     }
 
-    val xEnc = encoding(xName, xf, axis = true)
-    val yEnc = encoding(yName, yf, axis = true)
+    val xEnc = encoding(xName, xf, axis = true, domain = extent(xf))
+    val yEnc = encoding(yName, yf, axis = true, domain = extent(yf))
     val colorEnc = sf.zip(colorDomain).map { (s, domain) =>
       Json.Obj(
         Vector(
@@ -236,6 +279,36 @@ final class DataFramePlot[T] private[ntdataframe] (
     fields += "width" -> Json.num(if width > 0 then width else 640)
     fields += "height" -> Json.num(if height > 0 then height else 320)
     fields += "data" -> Json.Obj(Vector("values" -> Json.Arr(values.result())))
+    af.foreach { a =>
+      // ordered distinct values of the animated column, as JSON literals
+      val distinct = mutable.LinkedHashSet.empty[String]
+      var k = 0
+      while k < df.len do
+        distinct += a.jsonValue(k).render
+        k += 1
+      val vals = distinct.toVector
+      fields += "transform" -> Json.Arr(
+        Vector(Json.Obj(Vector("filter" -> Json.Str(s"datum['${a.col.name}'] == animate_value"))))
+      )
+      fields += "params" -> Json.Arr(
+        Vector(
+          Json.Obj(
+            Vector("name" -> Json.Str("animate_value"), "value" -> Json.Raw(vals.headOption.getOrElse("null")))
+          )
+        )
+      )
+      fields += "usermeta" -> Json.Obj(
+        Vector(
+          "animate" -> Json.Obj(
+            Vector(
+              "param" -> Json.Str("animate_value"),
+              "fps" -> Json.num(animateFps),
+              "values" -> Json.Arr(vals.map(Json.Raw(_)))
+            )
+          )
+        )
+      )
+    }
     fields += "mark" -> markJson
     fields += "encoding" -> Json.Obj(
       Vector("x" -> xEnc, "y" -> yEnc)
@@ -245,10 +318,20 @@ final class DataFramePlot[T] private[ntdataframe] (
     VegaChart(Json.Obj(fields.result()).render)
   end build
 
-  private def encoding(colName: String, f: Field, axis: Boolean): Json =
+  private def encoding(
+      colName: String,
+      f: Field,
+      axis: Boolean,
+      domain: Option[(Double, Double)] = None
+  ): Json =
     val fields = Vector.newBuilder[(String, Json)]
     fields += "field" -> Json.Str(colName)
     fields += "type" -> Json.Str(f.kind.vegaType)
+    domain.foreach((lo, hi) =>
+      fields += "scale" -> Json.Obj(
+        Vector("domain" -> Json.Arr(Vector(Json.num(lo), Json.num(hi))))
+      )
+    )
     f.temporalFormat.foreach(fmt => fields += "format" -> Json.Str(fmt))
     if axis then
       f.temporalFormat.foreach(fmt =>

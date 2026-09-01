@@ -51,7 +51,7 @@ object core extends Module {
   */
 object dataframe extends Common with PublishModule {
   def artifactName = "dataframe-nt"
-  def publishVersion = "0.1.23"
+  def publishVersion = "0.1.24"
   def pomSettings = PomSettings(
     description = "Typed columnar dataframes over named-tuple schemas",
     organization = "io.github.bishabosha",
