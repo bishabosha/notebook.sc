@@ -1,4 +1,4 @@
-# notebook
+# notebook.sc
 
 An interactive computing workspace for the browser, built on Scala 3.8.4 with Mill.
 

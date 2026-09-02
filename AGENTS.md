@@ -1,4 +1,4 @@
-# CLAUDE.md — notebook workspace
+# CLAUDE.md — notebook.sc workspace
 
 A reactive Scala 3 notebook: typed cells forming a dependency DAG, evaluated by a
 resident compiler in a kernel subprocess, served over HTTP+WebSocket to a Laminar
