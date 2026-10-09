@@ -124,3 +124,32 @@ object ui extends Common with ScalaJSModule {
     mvn"org.scala-js::scalajs-dom::${V.scalajsDom}"
   )
 }
+
+/** Facade API for frontend plugins (TODO §8, tier 2) — what a plugin author
+  * compiles against. Plugins are separately linked ES modules, so this is a
+  * set of JS-shaped facades (no Scala types cross the boundary) plus the
+  * `NotebookPlugin` entry point that exports `mount`.
+  * `./mill plugin-api.publishLocal` puts
+  * `io.github.bishabosha::notebook-plugin-api_sjs1:<version>` into ~/.ivy2/local.
+  * Built on Scala 3.3 LTS / Scala.js 1.16 (Laminar 17.2.1's own baseline) so
+  * any newer Scala 3 / Scala.js toolchain can consume it.
+  */
+object `plugin-api` extends ScalaJSModule with PublishModule {
+  def scalaVersion = "3.3.7"
+  def scalaJSVersion = "1.16.0"
+  def scalacOptions = Seq("-deprecation", "-feature", "-unchecked")
+  def artifactName = "notebook-plugin-api"
+  def publishVersion = "0.1.0"
+  def mvnDeps = Seq(
+    mvn"com.raquo::laminar::${V.laminar}",
+    mvn"org.scala-js::scalajs-dom::${V.scalajsDom}"
+  )
+  def pomSettings = PomSettings(
+    description = "Facades for notebook.sc frontend plugins (Laminar widgets as ES modules)",
+    organization = "io.github.bishabosha",
+    url = "https://github.com/bishabosha/notebook.sc",
+    licenses = Seq(License.`Apache-2.0`),
+    versionControl = VersionControl.github("bishabosha", "notebook.sc"),
+    developers = Seq(Developer("bishabosha", "Jamie Thompson", "https://github.com/bishabosha"))
+  )
+}
