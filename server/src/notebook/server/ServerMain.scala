@@ -18,7 +18,8 @@ import sttp.tapir.server.netty.sync.{NettySyncServer, OxStreams}
 import notebook.core.*
 import notebook.core.Protocol.wsCommandCodec
 
-/** Local entrypoint: `./mill server.run [--port 8080] [--file workspace.notebook.sc]`
+/** Local entrypoint: `./mill server.run [--port 8080] [--file workspace.notebook.sc]
+  * [--plugins <dir>]`
   * hosts the web UI and the typed API around one workspace file.
   */
 object ServerMain:
@@ -329,6 +330,27 @@ object ServerMain:
       .out(htmlBodyUtf8)
       .serverLogic[Identity](_ => Right(indexHtml))
 
+    // --plugins <dir>: frontend plugin bundles at /plugins/<id>/... (TODO §8)
+    val pluginRoot: Option[Path] =
+      opts.get("plugins").orElse(sys.env.get("NOTEBOOK_PLUGINS")).map(d => Paths.get(d).toAbsolutePath.normalize)
+    pluginRoot.foreach { r =>
+      if Files.isDirectory(r) then
+        val ids = PluginFiles.installed(r)
+        println(s"[server] plugins from $r: ${if ids.isEmpty then "(none yet)" else ids.mkString(", ")}")
+      else println(s"[server] plugin directory $r does not exist (yet); /plugins will 404 until it does")
+    }
+    val pluginFiles: ServerEndpoint[Any, Identity] =
+      endpoint.get
+        .in("plugins")
+        .in(paths)
+        .out(header[String]("Content-Type"))
+        // read fresh per request, never cached: relink + browser refresh
+        // picks up new plugin code without a server restart
+        .out(header("Cache-Control", "no-store"))
+        .out(byteArrayBody)
+        .errorOut(statusCode(sttp.model.StatusCode.NotFound).and(stringBody))
+        .serverLogic[Identity](segments => PluginFiles.read(pluginRoot, segments))
+
     val static: List[ServerEndpoint[Any, Identity]] =
       staticRoute("assets", "NOTEBOOK_UI_ASSETS", probe = "assets/main.js") ++
         staticRoute("vendor", "NOTEBOOK_UI_VENDOR", probe = "vendor/codemirror.js")
@@ -341,7 +363,7 @@ object ServerMain:
       sttp.tapir.server.netty.NettyConfig.default.requestTimeout(15.minutes)
     NettySyncServer(nettyConfig)
       .port(port)
-      .addEndpoints((api ++ static :+ index :+ events): List[ServerEndpoint[OxStreams & WebSockets, Identity]])
+      .addEndpoints((api ++ static :+ pluginFiles :+ index :+ events): List[ServerEndpoint[OxStreams & WebSockets, Identity]])
       .startAndWait()
 
   private def loadWorkspace(filePath: Path): Workspace =
