@@ -6,3 +6,6 @@ out/
 .vscode/
 *.cache/
 .DS_Store
+.scala-build/
+# linked plugin bundles (build output of demo/plugins-src; see README "Plugins")
+demo/plugins/

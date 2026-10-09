@@ -29,7 +29,10 @@ server  JVM            tapir + netty-sync (Loom); kernel supervisor; coursier
 ui      Scala.js       Laminar app: notebook layout, draggable node-graph layout,
                        value/table visualiser; code cells use CodeMirror 6
                        (vendored bundle, ui/vendor) with Scala highlighting and
-                       compiler-backed lint / completions / hover
+                       compiler-backed lint / completions / hover;
+                       hosts frontend plugins (see "Plugins")
+plugin-api  Scala.js   facades a frontend plugin compiles against
+                       (io.github.bishabosha::notebook-plugin-api)
 ```
 
 ## Run
@@ -82,6 +85,103 @@ its users.
 Diagnostics come from a typer-only run of the real compiler frontend (the Scala 3
 presentation compiler's `didChange` does not report diagnostics), so squiggles
 match `./mill`-grade errors exactly.
+
+## Plugins
+
+Custom displays and widgets written as **separately linked Scala.js ES
+modules** (e.g. Laminar) and loaded into a running notebook. Design and
+reasoning: `TODO.md` §8 (tiers 0 + 2 shipped).
+
+**Serving.** `./mill server.run ... --plugins <dir>` (or `NOTEBOOK_PLUGINS`):
+each subdirectory of `<dir>` is a plugin id holding a linked `main.js` (plus any
+sibling files), served at `/plugins/<id>/<file>` with `Cache-Control: no-store`
+and read fresh per request — relink while the server runs, then refresh the
+browser. Ids match `[a-z0-9][a-z0-9_-]{0,63}`; hidden files, `..` and
+anything resolving outside `<dir>/<id>` are 404s. Symlinking an id to a build
+output directory is fine.
+
+**Kinds.** A renderer is addressed as `"<pluginId>/<name>"`: the id picks the
+bundle (`/plugins/<id>/main.js`), the name is passed in `ctx.name` so one bundle
+can serve several kinds.
+
+**From a cell** (`notebook.kernel`):
+
+```scala
+// display: payload is JSON; fallback renders wherever the plugin is unavailable
+Display.extension("potions/swatch", """{"r":40,"g":160,"b":90}""")      // fallback = the JSON
+Display.extension("potions/swatch", json, fallback = someValue)         // any value as fallback
+Display.extensionOf("potions/swatch", potion)                           // via JsonValueCodec; fallback = potion
+
+// widget: a managed cell exporting `val mix: Rgb` to the cells below
+case class Rgb(r: Int, g: Int, b: Int) derives ConfiguredJsonValueCodec  // jsoniter-scala
+val mixH = Widgets.custom[Rgb]("mix", "potions/mixer", configJson, Rgb(180, 40, 120))
+```
+
+The widget value is JSON stored in the managed cell's source
+(`val mix: Rgb = notebook.kernel.Widgets.fromJson[Rgb]("…")`), so the codec must
+be resolvable there — a `derives` clause or a given in that cell or above. Kinds,
+payloads, configs and values must be well-formed JSON (checked on both sides).
+The UI never fails on a plugin: an unknown kind, failed import, or throwing
+`mount`/`update` shows a red status line plus the fallback (for widgets: a raw
+JSON editor).
+
+**The JS contract** (version 1) — the module exports one function:
+
+```
+mount(container: Element, payload: string, ctx) -> { update(payload: string), unmount() }
+
+ctx = { apiVersion: 1, kind, pluginId, name, mode: "display" | "widget",
+        theme: { dark: boolean },
+        widgets: null | {                       // widget mode only
+          name,                                 // the exported binding
+          value(): string,                      // current JSON value
+          set(json: string): void,              // write; coalesced latest-wins
+          onChange(cb: (json) => void): () => void  // external changes; returns unsubscribe
+        } }
+```
+
+`payload` is the extension payload (display) or the config (widget); `update`
+receives new payloads (the host keeps one instance per inspector slot / widget
+cell and calls `update` rather than remounting), `unmount` runs when the view
+goes away. `onChange` does not echo the plugin's own recent writes.
+
+**The Scala side** — `./mill plugin-api.publishLocal` publishes
+`io.github.bishabosha::notebook-plugin-api::0.1.0` (Scala.js, built on Scala 3.3
+/ Scala.js 1.16, depends on Laminar 17.2.1). A plugin is a scala-cli project:
+
+```scala
+//> using scala 3.8.4
+//> using platform scala-js
+//> using jsModuleKind es
+//> using dep com.raquo::laminar::17.2.1
+//> using dep io.github.bishabosha::notebook-plugin-api::0.1.0
+
+import com.raquo.laminar.api.L.*
+import notebook.plugin.*
+
+object Main extends LaminarPlugin:              // or NotebookPlugin: def mount(container, payload, ctx): PluginHandle
+  def view(payload: Signal[String], ctx: PluginContext): HtmlElement =
+    div(child.text <-- payload)
+```
+
+The object must be the program's main class: its inherited `main` registers it
+at module init, and the API artifact exports the module's `mount`. Widget
+helpers: `ctx.widgetOpt: Option[WidgetBridge]`, `bridge.signal: Signal[String]`
+(value + external changes), `bridge.set(json)`. Link straight into the plugin
+directory (`--js-mode release` roughly halves it: ~730KB → ~410KB, ~64KB gzipped):
+
+```
+scala-cli --power package demo/plugins-src/potions -o demo/plugins/potions/main.js -f
+```
+
+**Demo.** `demo/plugins-src/potions` (one bundle, kinds `potions/mixer` — three
+sliders → a colour emitted as `{"r","g","b"}` — and `potions/swatch`):
+
+```
+./mill plugin-api.publishLocal
+scala-cli --power package demo/plugins-src/potions -o demo/plugins/potions/main.js -f
+./mill server.run --file demo/plugins.notebook.sc --plugins demo/plugins
+```
 
 ## Workspace format
 

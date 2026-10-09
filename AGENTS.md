@@ -15,7 +15,8 @@ their reasoning* and updated as they ship.
   protocol, display ADT) · `dataframe` (vendored dataframe-nt, also a
   PublishModule) · `kernel` (compiler + evaluation subprocess) · `server`
   (HTTP/WS, presentation compiler, workspace store) · `ui` (Laminar, ScalaJS) ·
-  `dist` (assembly jar).
+  `dist` (assembly jar) · `plugin-api` (Scala.js facades for frontend
+  plugins; Scala 3.3 / Scala.js 1.16 on purpose — see README "Plugins").
 - Run: `./mill server.run [--port 8080] --file <ws>.notebook.sc
   [--bsp <dir> --bsp-server scala-cli --module <name>]` — `--bsp` compiles a
   scala-cli/Mill project and adds its classpath to cells, e.g. to immediately use the classpath of a project without modifying the build.
@@ -108,6 +109,14 @@ options chain BEFORE the mark call). Library types are special-cased in
 `kernel/Render.scala`; extracting a `notebook-display-api` artifact to retire
 that seam is a standing TODO. `ValueDisplay[T]` derivation + `Inspect.of`
 handle compile-time display capture.
+
+Plugins (TODO §8, tier 0 + 2): `DisplayValue.Extension(kind, payload,
+fallback)` / `WidgetSpec.Custom` (JSON value in the managed source, decoded
+via `Widgets.fromJson[T]`); kinds are `"<pluginId>/<name>"`; the server
+serves `--plugins <dir>` at `/plugins/<id>/…` (no-store); `ui/PluginHost`
+imports `/plugins/<id>/main.js` and calls `mount(container, payload, ctx)`.
+Keep `DisplayValue.Table` the FIRST case (jsoniter macro forward-reference
+bug past 8 cases — comment in display.scala).
 
 ## Editor tooling (server-side)
 

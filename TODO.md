@@ -695,7 +695,65 @@ state sharing — real machinery, niche payoff.
 
 ### 8. Plugin system — middlewares, widgets, UI components
 
-Proposed 2026-08-25 (exploration; nothing committed). Guiding fact: the
+**SHIPPED 2026-10-09 — minimal tier 0 + tier 2** (for the ScalaDays 2026
+Laminar lab capstone; README "Plugins" documents the contract). What landed,
+and where it deviates from the proposal below:
+
+- **Tier 0**: `DisplayValue.Extension(kind, payload, fallback)` and
+  `WidgetSpec.Custom(kind, config, tpe, default)` — the widget's fallback is
+  NOT a spec field: a plugin-less frontend edits the raw JSON value instead
+  (a generic fallback that needs no per-widget data). `tpe` is the
+  macro-captured Scala type, exactly as `ReactiveVar` does it; the value is
+  JSON inside the managed source (`val mix: T = Widgets.fromJson[T]("…")`),
+  decoded by the codec resolvable THERE (`derives ConfiguredJsonValueCodec`
+  or a given at/above the declarer) — value-in-source holds, so SetWidget,
+  coalescing, hashing and caching needed no changes. Kernel producers:
+  `Display.extension(kind, json[, fallback])`, `Display.extensionOf(kind,
+  value)` (jsoniter codec, fallback = the value's own display),
+  `Widgets.custom[T](name, kind, configJson, initial)`. JSON validity is
+  checked by a hand-rolled strict validator in core (`Plugins.isJson`;
+  jsoniter's `skip()` only balances brackets).
+- **Kinds** are `"<pluginId>/<name>"`: the id picks the bundle, the name
+  rides `ctx.name` so one bundle serves several kinds.
+- **Delivery**: NOT the maven-coordinate/directive packaging yet — the server
+  serves a plain directory (`--plugins <dir>` / `NOTEBOOK_PLUGINS`, each
+  subdir an id with `main.js`) at `/plugins/<id>/…`, read fresh per request
+  with `no-store` so relink + browser refresh is the dev loop (lab-friendly;
+  the jar-resource + `//> using notebookPlugin` design stays the target for
+  distribution). Path safety: id regex, per-segment checks, normalized
+  containment; symlinks inside the trusted dir are followed.
+- **Tier 2 host** (`ui/PluginHost.scala`): same-realm `import()`, one per id
+  per page; `mount(container, payload, ctx) → {update, unmount}`; ctx v1 =
+  `{apiVersion, kind, pluginId, name, mode, theme.dark, widgets}` with
+  `widgets.value/set/onChange` (set → the existing WsCommand.SetWidget path,
+  latest-wins coalescing for free). Instances are kept per SLOT (inspector
+  live/watch × binding; widget cell) and re-attached across the inspector's
+  rebuild-on-every-view-change, so new payloads arrive via `update` instead
+  of remounts (verified: the plugin's DOM survives an upstream change).
+  `onChange` suppresses echoes of the plugin's own writes for 1.5s after its
+  last write (the same late-echo problem the native slider solves with its
+  activeElement guard). Unknown kind / failed import / throwing
+  mount-update → red status + fallback, never a broken view.
+- **plugin-api artifact** (`plugin-api/`, `io.github.bishabosha::
+  notebook-plugin-api`, Scala 3.3 LTS + Scala.js 1.16 so any newer
+  toolchain links it): js.native facades for ctx, a JS-trait `PluginHandle`,
+  `NotebookPlugin` (inherited `main` installs the object; the artifact
+  itself `@JSExportTopLevel("mount")`s — no annotation in user code),
+  `LaminarPlugin` (`view(payload: Signal[String], ctx)`), `bridge.signal`.
+- **Found on the way**: jsoniter-scala's macro (2.40 and 2.41.3, Scala 3.8)
+  emits a forward reference across a hoisted `val` once an ADT has >8 cases
+  and one with collection defaults (Table) follows recursive ones —
+  `DisplayValue` now lists `Table` first (comment in display.scala).
+- Demo: `demo/plugins.notebook.sc` + `demo/plugins-src/potions` (mixer
+  widget + swatch display). Verified end-to-end in headless Chrome via CDP:
+  mount, slider → SetWidget → cascade, external set → onChange, swatch
+  update-in-place, missing plugin → error + fallback.
+- Still open: ctx `vars`/`channels`/`state`/`run`, theming tokens beyond
+  `dark`, Tier 1 / `notebook-display-api`, packaging via directive, iframe
+  tier, hot reload without refresh (module map caching), customElements
+  namespacing guidance.
+
+Proposed 2026-08-25 (exploration). Guiding fact: the
 Scala.js separate-compilation constraint (no ABI, whole-program linking —
 two bundles cannot share Scala types, so a plugin's Laminar is not the
 host's Laminar) forces every host↔plugin boundary to be JS-shaped: DOM
