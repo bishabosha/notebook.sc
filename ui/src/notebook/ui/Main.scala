@@ -536,7 +536,10 @@ object Main:
         entry match
           case None => div(cls := "sidebar-hint", s"$key is not available — re-run $cid")
           case Some((_, _, dv)) =>
-            div(cls := "sidebar-body output", DisplayView(dv, slice = Some((cid, key))))
+            div(
+              cls := "sidebar-body output",
+              DisplayView(dv, slice = Some((cid, key)), pluginSlot = Some(s"watch:$cid:$key"))
+            )
     )
 
   private def startSidebarResize(e: org.scalajs.dom.MouseEvent): Unit =
@@ -614,5 +617,8 @@ object Main:
                       )
                     )
                   else emptyNode,
-                  div(cls := "sidebar-body output", DisplayView(dv, slice = Some((cid, key))))
+                  div(
+                    cls := "sidebar-body output",
+                    DisplayView(dv, slice = Some((cid, key)), pluginSlot = Some(s"live:$cid:$key"))
+                  )
                 )

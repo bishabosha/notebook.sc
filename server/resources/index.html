@@ -180,6 +180,16 @@
     .chart-output { padding: .5rem .6rem; }
     /* charts size themselves; never scroll-crop them inside the output box */
     .output:has(.chart-output) { max-height: none; }
+    /* frontend plugins (TODO §8): the mount container is the plugin's; the
+       host only draws the status line (loading / error) and the fallback */
+    .plugin-output { padding: .4rem .6rem; }
+    .output:has(.plugin-output) { max-height: none; }
+    .plugin-status { color: var(--muted); font-size: .8rem; padding-bottom: .3rem; }
+    .plugin-status.error { color: var(--err); white-space: pre-wrap; }
+    .widget-custom { display: flex; flex-direction: column; gap: .25rem; flex: 1; min-width: 0; }
+    .widget-custom .plugin-output { padding: 0; }
+    .widget-json { font-family: ui-monospace, monospace; min-width: 18rem; }
+    .widget-json.invalid { border-color: var(--err); }
     /* foreign HTML: sandboxed iframe, resizable since the parent cannot read
        the content height across the sandbox boundary */
     .html-output iframe { display: block; width: 100%; height: 420px; border: none;

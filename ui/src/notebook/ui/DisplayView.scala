@@ -11,11 +11,17 @@ import notebook.core.*
 /** Renders the display schema tree; the UI knows nothing about the original
   * JVM values. `slice` — present only on a binding's top-level display —
   * identifies the live kernel value backing this node, enabling on-demand
-  * "show all" expansion of truncated tables and sequences.
+  * "show all" expansion of truncated tables and sequences. `pluginSlot`
+  * names the view position (live inspector vs a pinned watch) so a plugin
+  * display survives re-renders of the same slot and receives `update`s.
   */
 object DisplayView:
 
-  def apply(dv: DisplayValue, slice: Option[(CellId, String)] = None): HtmlElement = dv match
+  def apply(
+      dv: DisplayValue,
+      slice: Option[(CellId, String)] = None,
+      pluginSlot: Option[String] = None
+  ): HtmlElement = dv match
     case DisplayValue.Atom(tpe, repr) =>
       if repr.contains('\n') then pre(repr)
       else
@@ -102,6 +108,10 @@ object DisplayView:
         ),
         div(cls := "meta", "sandboxed html")
       )
+
+    // a plugin renderer (TODO §8); unknown kinds and failures fall back
+    case DisplayValue.Extension(kind, payload, fallback) =>
+      PluginHost.display(kind, payload, () => apply(fallback, slice), pluginSlot)
 
     case DisplayValue.Failure(message, stack) =>
       div(cls := "error", pre((message +: stack).mkString("\n")))

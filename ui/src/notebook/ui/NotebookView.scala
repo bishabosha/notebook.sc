@@ -264,6 +264,52 @@ object NotebookView:
         case WidgetSpec.Form(formFields) => formControl(w.name, formFields, valueSig, latest, send)
         case WidgetSpec.ReactiveVar(tpe) =>
           span(cls := "widget-note", s"reactive var · ${shortTypeName(tpe)}")
+        case WidgetSpec.Custom(kind, config, tpe, _) =>
+          div(
+            cls := "widget-custom",
+            PluginHost.widget(
+              kind,
+              config,
+              () => jsonFallback(valueSig, latest, send),
+              slot = id,
+              PluginHost.WidgetBridge(w.name, latest, send),
+              valueSig
+            ),
+            span(cls := "widget-note", s"$kind · ${shortTypeName(tpe)}")
+          )
+    )
+
+  /** A custom widget whose plugin is unavailable degrades to editing its
+    * JSON value directly (Enter or blur applies; malformed JSON is refused
+    * locally — the server validates too).
+    */
+  private def jsonFallback(
+      valueSig: Signal[String],
+      latest: () => String,
+      send: String => Unit
+  ): HtmlElement =
+    val invalid = Var(false)
+    input(
+      typ := "text",
+      cls := "widget-json",
+      cls("invalid") <-- invalid.signal,
+      title := "plugin unavailable: edit the JSON value directly",
+      inContext { el =>
+        def commit(): Unit =
+          val v = el.ref.value
+          if !Plugins.isJson(v) then invalid.set(true)
+          else
+            invalid.set(false)
+            if v != latest() then send(v)
+        Seq(
+          valueSig --> { v =>
+            if org.scalajs.dom.document.activeElement != el.ref && el.ref.value != v then
+              el.ref.value = v
+          },
+          onKeyDown.filter(_.key == "Enter") --> (_ => commit()),
+          onBlur --> (_ => commit())
+        )
+      }
     )
 
   /** Display-only shortening of the macro-captured (fully qualified) type in
