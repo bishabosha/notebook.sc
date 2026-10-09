@@ -9,6 +9,17 @@ import com.github.plokhotnyuk.jsoniter_scala.macros.{CodecMakerConfig, JsonCodec
   * it without any knowledge of the original classes.
   */
 enum DisplayValue:
+  // ORDER MATTERS for the jsoniter macro (2.40/2.41 on Scala 3.8): past 8
+  // cases it hoists Table's empty-collection defaults into `val`s, and any
+  // case decoder that recurses into DisplayValue (Struct, Sequence,
+  // Extension) emitted BEFORE those vals is a forward reference across a
+  // val ("forward reference to d0 extends over the definition of c15").
+  // Table first keeps the vals ahead of every recursive reference.
+  // Discriminators are by name, so ordinals carry no wire meaning.
+
+  /** Tabular data: collections of records, dataframes. */
+  case Table(columns: Vector[TableColumn], rows: Vector[Vector[String]], totalRows: Int)
+
   /** A scalar value: numbers, strings, or anything rendered via toString. */
   case Atom(tpe: String, repr: String)
 
@@ -23,8 +34,6 @@ enum DisplayValue:
     */
   case Sequence(tpe: String, items: Vector[DisplayValue], truncated: Boolean, total: Int = -1)
 
-  /** Tabular data: collections of records, dataframes. */
-  case Table(columns: Vector[TableColumn], rows: Vector[Vector[String]], totalRows: Int)
 
   /** Rendered text/markdown, e.g. for text cells or println output. */
   case Markup(text: String)
@@ -44,6 +53,14 @@ enum DisplayValue:
 
   /** An evaluation failure. */
   case Failure(message: String, stack: Vector[String])
+
+  /** A plugin-rendered value (TODO §8, tier 0): `kind` names the renderer as
+    * `"<pluginId>/<name>"` (see [[Plugins]]), `payload` is the JSON document
+    * it receives. `fallback` is load-bearing — it is what caches, exports,
+    * and frontends without the plugin (or whose plugin failed to load)
+    * render. A frontend must never fail on an unknown kind.
+    */
+  case Extension(kind: String, payload: String, fallback: DisplayValue)
 
 final case class TableColumn(name: String, tpe: String)
 

@@ -64,3 +64,22 @@ class WsEventSuite extends munit.FunSuite:
     )
     roundtrip(WsEvent.CellUpdated(state))
   }
+
+  test("plugin extensions roundtrip with a nested fallback") {
+    val ext = DisplayValue.Extension(
+      "potions/swatch",
+      """{"r":200,"g":40,"b":"é\n"}""",
+      DisplayValue.struct("Rgb", Seq("r" -> DisplayValue.Atom("Int", "200")))
+    )
+    val state = CellState(
+      id = "c7",
+      status = CellStatus.Ok,
+      hash = "jkl",
+      display = Some(ext),
+      bindings = Vector(BindingInfo("sw", TypeInfo("Extension", "Extension"), ext)),
+      stdout = "",
+      error = None,
+      durationMs = 1L
+    )
+    roundtrip(WsEvent.CellUpdated(state))
+  }

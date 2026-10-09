@@ -57,6 +57,14 @@ enum WidgetSpec derives ReadWriter, CanEqual:
     * type, spliced into the generated source.
     */
   case ReactiveVar(tpe: String)
+  /** A plugin-rendered control (TODO §8, tier 0+2): `kind` is
+    * `"<pluginId>/<name>"` (see [[Plugins]]), `config` the JSON the plugin
+    * mounts with, `tpe` the macro-captured Scala type of the value, and
+    * `default` its initial JSON. The value is JSON carried IN the managed
+    * cell's source (decoded by the codec in scope there), so the managed-cell
+    * machinery — SetWidget, coalescing, hashing, caching — applies unchanged.
+    */
+  case Custom(kind: String, config: String, tpe: String, default: String)
 
 object WidgetSpec:
 
@@ -68,6 +76,7 @@ object WidgetSpec:
     case Form(fields)                =>
       encodeFields(fields.map(f => f.name -> defaultValue(FieldSpec.widen(f.spec))))
     case ReactiveVar(_) => ""
+    case Custom(_, _, _, default) => default
 
   def validate(spec: WidgetSpec, value: String): Boolean = spec match
     case Select(options, _) => options.contains(value)
@@ -80,6 +89,9 @@ object WidgetSpec:
       fields.forall(f => got.get(f.name).exists(validate(FieldSpec.widen(f.spec), _)))
         && got.keySet == fields.map(_.name).toSet
     case ReactiveVar(_) => false // set from kernel code (Vars.set), never the UI
+    // shape is the plugin's (and the codec's) business; the host only
+    // guarantees well-formed JSON reaches the source
+    case Custom(_, _, _, _) => value.length <= MaxCustomValue && Plugins.isJson(value)
 
   /** The managed cell's whole source: one literal binding. The value lives in
     * the source itself, so hashing, staleness, caching, serialization, and the
@@ -102,6 +114,8 @@ object WidgetSpec:
         s"val $name: $tpe = $rhs"
       case ReactiveVar(tpe) =>
         s"val $name: $tpe = notebook.kernel.Vars.get[$tpe](\"$name\")"
+      case Custom(_, _, tpe, _) =>
+        s"val $name: $tpe = $CustomDecoder[$tpe](\"${escape(value)}\")"
 
   /** Read the current value back out of a managed cell's source (the inverse
     * of [[sourceFor]]; None when the source was edited out of shape).
@@ -134,16 +148,29 @@ object WidgetSpec:
           )
         }
     case ReactiveVar(_) => None
+    case Custom(_, _, tpe, _) =>
+      // our own shape: `val n: T = <decoder>[T]("<escaped json>")`
+      val prefix = s"val $name: $tpe = $CustomDecoder[$tpe](\""
+      val trimmed = source.trim
+      if trimmed.startsWith(prefix) && trimmed.endsWith("\")") then
+        Some(unescape(trimmed.substring(prefix.length, trimmed.length - 2)))
+      else None
+
+  /** Size cap on a custom widget's JSON value: it lives in a cell source. */
+  val MaxCustomValue = 64 * 1024
+
+  /** The kernel function a custom widget's managed source decodes through. */
+  private val CustomDecoder = "notebook.kernel.Widgets.fromJson"
 
   private def scalarType(spec: WidgetSpec): String = spec match
     case Select(_, _) | TextInput(_)       => "String"
     case IntSlider(_, _, _, _) | Button(_) => "Int"
-    case Form(_) | ReactiveVar(_)          => "Nothing" // rejected at declaration
+    case Form(_) | ReactiveVar(_) | Custom(_, _, _, _) => "Nothing" // rejected at declaration
 
   private def literal(spec: WidgetSpec, value: String): String = spec match
     case Select(_, _) | TextInput(_)       => s"\"${escape(value)}\""
     case IntSlider(_, _, _, _) | Button(_) => value.toIntOption.getOrElse(0).toString
-    case Form(_) | ReactiveVar(_)          => "???"
+    case Form(_) | ReactiveVar(_) | Custom(_, _, _, _) => "???"
 
   /** Wire/composite encoding of a form's fields: one `name=value` line per
     * field, values escaping backslash and newline. Deterministic (field
