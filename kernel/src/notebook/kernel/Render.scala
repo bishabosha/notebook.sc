@@ -28,6 +28,8 @@ object Render:
       Table(columns, rows, v.len)
     case v: ntdataframe.VegaChart => DisplayValue.Chart(v.spec)
     case notebook.kernel.Html(page) => DisplayValue.Html(page)
+    case notebook.kernel.Extension(kind, payload, fallback) =>
+      DisplayValue.Extension(kind, payload, fallback)
     case v: String  => Atom("String", v)
     case v: Char    => Atom("Char", v.toString)
     case v: Boolean => Atom("Boolean", v.toString)

@@ -1,6 +1,10 @@
 package notebook.kernel
 
-import notebook.core.{FieldSpec, FormField, Widget, WidgetSpec}
+import scala.quoted.*
+
+import com.github.plokhotnyuk.jsoniter_scala.core.{JsonValueCodec, readFromString, writeToString}
+
+import notebook.core.{FieldSpec, FormField, Plugins, Widget, WidgetSpec}
 
 /** Cell-facing widget declarations. Registering is a runtime side effect of
   * evaluating the cell; the system then materializes a managed cell that
@@ -77,6 +81,51 @@ object Widgets:
     )
     WidgetRuntime.register(Widget(name, WidgetSpec.Form(fields.toVector)))
     FormHandle(name, WidgetRuntime.managedIdFor(name))
+
+  /** A plugin-rendered control (TODO §8): the frontend imports the bundle of
+    * `kind`'s plugin id (`"<pluginId>/<name>"`) and mounts it with `config`
+    * (JSON); the plugin writes JSON values back, which decode through `T`'s
+    * codec into the exported binding:
+    * {{{
+    * case class Rgb(r: Int, g: Int, b: Int) derives ConfiguredJsonValueCodec
+    * Widgets.custom[Rgb]("mix", "potions/mixer", "{}", Rgb(120, 40, 200))
+    * // downstream: mix.r
+    * }}}
+    * Like the other widgets, the value lives in the managed cell's source
+    * (`val mix: Rgb = Widgets.fromJson[Rgb]("…")`), so the codec must be
+    * resolvable THERE — a `derives` clause, or a given in this cell or
+    * above. `T`'s static type is captured and spliced into that source.
+    */
+  inline def custom[T](name: String, kind: String, config: String, initial: T)(using
+      codec: JsonValueCodec[T]
+  ): WidgetHandle[T] =
+    ${ Widgets.customImpl[T]('name, 'kind, 'config, 'initial, 'codec) }
+
+  private def customImpl[T: Type](
+      name: Expr[String],
+      kind: Expr[String],
+      config: Expr[String],
+      initial: Expr[T],
+      codec: Expr[JsonValueCodec[T]]
+  )(using Quotes): Expr[WidgetHandle[T]] =
+    import quotes.reflect.*
+    val shown = TypeRepr.of[T].show
+    '{ Widgets.registerCustom[T]($name, $kind, $config, ${ Expr(shown) }, $initial)(using $codec) }
+
+  def registerCustom[T](name: String, kind: String, config: String, tpe: String, initial: T)(using
+      codec: JsonValueCodec[T]
+  ): WidgetHandle[T] =
+    Display.checkKind(kind)
+    require(Plugins.isJson(config), s"custom widget '$name': config is not well-formed JSON")
+    val default = writeToString(initial)
+    WidgetRuntime.register(Widget(name, WidgetSpec.Custom(kind, config, tpe, default)))
+    WidgetHandle[T](name, v => writeToString(v))
+
+  /** Decode a custom widget's JSON value — what the managed cell's generated
+    * source calls; user cells read the exported binding instead.
+    */
+  def fromJson[T](json: String)(using codec: JsonValueCodec[T]): T =
+    readFromString[T](json)
 
   /** Field constructors for [[form]] — same controls as the standalone
     * widgets, minus button (a form's submit is intrinsic).

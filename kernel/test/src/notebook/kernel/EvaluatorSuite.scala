@@ -725,3 +725,57 @@ class EvaluatorSuite extends munit.FunSuite:
         assertEquals(ev.dependsOn, Vector("shadow2"))
         assertEquals(ev.display, Some(DisplayValue.Atom("String", "second")))
       case other => fail(s"unexpected: $other")
+
+  test("plugin extensions display with a kind, JSON payload, and fallback"):
+    evaluator.eval("ext", """notebook.kernel.Display.extension("potions/swatch", "{\"r\":1}")""") match
+      case ev: Evaluated =>
+        assertEquals(
+          ev.display,
+          Some(
+            DisplayValue.Extension(
+              "potions/swatch",
+              "{\"r\":1}",
+              DisplayValue.Atom("Extension[potions/swatch]", "{\"r\":1}")
+            )
+          )
+        )
+      case other => fail(s"unexpected: $other")
+    evaluator.eval("extBad", """notebook.kernel.Display.extension("no-slash", "{}")""") match
+      case ev: Evaluated => fail(s"malformed kind accepted: ${ev.display}")
+      case _             => ()
+
+  test("custom widgets: typed JSON value through a user codec, downstream sees T"):
+    val decl =
+      """import com.github.plokhotnyuk.jsoniter_scala.macros.ConfiguredJsonValueCodec
+        |case class Tint(r: Int, g: Int, b: Int) derives ConfiguredJsonValueCodec
+        |val tintH = notebook.kernel.Widgets.custom[Tint]("tint", "potions/mixer", "{\"max\":255}", Tint(1, 2, 3))
+        |""".stripMargin
+    val spec = evaluator.eval("cw", decl) match
+      case ev: Evaluated =>
+        assertEquals(ev.widgets.map(_.name), Vector("tint"))
+        ev.widgets.head.spec match
+          case s @ notebook.core.WidgetSpec.Custom(kind, config, tpe, default) =>
+            assertEquals(kind, "potions/mixer")
+            assertEquals(config, "{\"max\":255}")
+            assertEquals(default, "{\"r\":1,\"g\":2,\"b\":3}")
+            assert(tpe.endsWith("Tint"), tpe)
+            s
+          case other => fail(s"not custom: $other")
+      case other => fail(s"unexpected: $other")
+    val managed = notebook.core.WidgetSpec.sourceFor("tint", spec, "{\"r\":9,\"g\":8,\"b\":7}")
+    evaluator.eval("cw--tint", managed) match
+      case ev: Evaluated =>
+        assertEquals(ev.bindings.map(_.name), Vector("tint"))
+        assertEquals(ev.bindings.head.tpe.short, "Tint")
+      case other => fail(s"unexpected: $other\n$managed")
+    evaluator.eval("cwuse", "tint.r + tint.g + tint.b") match
+      case ev: Evaluated => assertEquals(ev.display, Some(DisplayValue.Atom("Int", "24")))
+      case other         => fail(s"unexpected: $other")
+    evaluator.eval("cwExt", """notebook.kernel.Display.extensionOf("potions/swatch", tint)""") match
+      case ev: Evaluated =>
+        ev.display match
+          case Some(DisplayValue.Extension("potions/swatch", payload, fb)) =>
+            assertEquals(payload, "{\"r\":9,\"g\":8,\"b\":7}")
+            assert(fb.isInstanceOf[DisplayValue.Struct], fb.toString)
+          case other => fail(s"unexpected display: $other")
+      case other => fail(s"unexpected: $other")
