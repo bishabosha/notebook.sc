@@ -111,6 +111,19 @@ final class WorkspaceService(
   // last cell that wrote each pending var cell — names the culprit when a
   // write fails to converge
   private val lastVarWriter = mutable.Map.empty[CellId, CellId]
+  // was the pending write to a var cell a CHANGE of value (else only
+  // observers re-run)? Guarded by the run lock, like pendingVarRuns.
+  private val pendingVarChanged = mutable.Map.empty[CellId, Boolean]
+  // the var transaction being propagated: (var cell, the cell whose write
+  // caused it). A cell that writes the same var again while its own write
+  // is being propagated is a write cycle.
+  private var currentVarTx: Option[(CellId, CellId)] = None
+  private val divergedVars = mutable.Map.empty[CellId, CellId]
+  // what each cell read through var handles the last time it ran — the
+  // re-run rule for vars is dynamic: `get` subscribes to the value,
+  // `updated` to every write (TODO.md, "Everything is a reactive var")
+  private val varReadsBy = mutable.Map.empty[CellId, Set[String]]
+  private val varObservesBy = mutable.Map.empty[CellId, Set[String]]
   private var toolchain: (Vector[String], Option[String], Vector[String]) =
     toolchainOf(initial.cells)
 
@@ -224,6 +237,9 @@ final class WorkspaceService(
       case CellKind.Text => ""
     workspace = workspace.addCell(Cell(id, kind, source), after.map(skipManagedRun))
     refreshStates()
+    // other clients (a second tab, an API script) only learn of a cell
+    // through events — without this they keep showing the old set of cells
+    publish(WsEvent.WorkspaceChanged(""))
     view
   }
 
@@ -233,10 +249,13 @@ final class WorkspaceService(
     dropCell(id)
     syncDeps()
     refreshStates()
+    publish(WsEvent.WorkspaceChanged(""))
     view
   }
 
   private def dropCell(id: CellId): Unit =
+    varReadsBy -= id
+    varObservesBy -= id
     sessionOk -= id
     val dependents = dag.transitiveDependents(id)
     sessionOk --= dependents
@@ -296,6 +315,7 @@ final class WorkspaceService(
       case None => Left(s"no such cell: $id")
       case Some(_) =>
         pendingVarRuns.clear()
+        pendingVarChanged.clear()
         pendingWidgetWrites.clear()
         lastVarWriter.clear()
         val visiting = mutable.Set.empty[CellId]
@@ -382,12 +402,15 @@ final class WorkspaceService(
         // ACROSS both subtrees. Roots are pre-marked done: the managed cell
         // was force-evaluated by the caller; the declaring cell must not
         // re-run at all.
-        def cascadeFrom(roots: Set[CellId]): Unit =
+        // `alsoRun`: further cells that must themselves re-evaluate (and
+        // cascade) in the same plan — the cells that read a var through its
+        // handle, which are not DAG dependents of the var's managed cell.
+        def cascadeFrom(roots: Set[CellId], alsoRun: Set[CellId] = Set.empty): Unit =
           var done = roots
           var failedOrSkipped = Set.empty[CellId]
           var continue = true
           while continue do
-            dag.evaluationPlan(roots) match
+            dag.evaluationPlan(roots ++ alsoRun) match
               case Left(_) => continue = false
               case Right(plan) =>
                 plan.find(cid => !done(cid) && !failedOrSkipped(cid)) match
@@ -417,34 +440,68 @@ final class WorkspaceService(
               if runnable && !sessionOk.contains(cid) then ensureEvaluated(cid, force = false)
 
         // reactive-var writes are transactions: after the primary cascade,
-        // re-run each written var's managed cell and its dependents (which
-        // may write further vars — hence the loop). A var written again
-        // while cascading its own dependents is a write cycle: fail it
-        // instead of looping forever.
-        var processedVars = Set.empty[CellId]
+        // each written var is propagated in turn (which may write further
+        // vars — hence the loop). Propagating a write re-runs
+        //  - when the value changed: the var's managed cell and its
+        //    dependents (readers of the exported binding), plus every cell
+        //    that read the var through its handle (`get`);
+        //  - always: every cell that asked `updated` of it — a write is an
+        //    event for them whether or not the value moved.
+        // The var is the cascade's trigger, which is what `updated` sees.
+        // A cell writing the var again while its OWN write is being
+        // propagated is a write cycle: fail it instead of looping forever
+        // (a different cell writing in response is a new transaction — a
+        // cell that observes and then writes must settle on its next run;
+        // the transaction count bounds anything that never does).
+        def varWriteDidNotConverge(w: CellId, writer: CellId, why: String): Unit =
+          val hash = currentHashes.getOrElse(w, "")
+          setState(
+            CellState(
+              w, CellStatus.Error, hash, None, Vector.empty, "",
+              Some(
+                s"reactive write did not converge: cell '$writer' $why '$w'. " +
+                  "Writes of an unchanged value do not re-run value readers, so read-and-write " +
+                  "cells are fine when they settle (e.g. set(56)) — but an unconditional " +
+                  "transformation like update(_ + 1) in a cell that also reads the var, or an " +
+                  "unconditional write in a cell that asks `updated` of it, can never stabilize."
+              ),
+              0L
+            )
+          )
+          sessionOk -= w
+        divergedVars.clear()
+        var varTransactions = 0
         while pendingVarRuns.nonEmpty do
           val w = pendingVarRuns.head
           pendingVarRuns.remove(w)
-          if processedVars(w) then
-            val hash = currentHashes.getOrElse(w, "")
-            val writer = lastVarWriter.get(w).map(c => s"cell '$c'").getOrElse("a cell")
-            setState(
-              CellState(
-                w, CellStatus.Error, hash, None, Vector.empty, "",
-                Some(
-                  s"reactive write did not converge: $writer keeps writing a NEW value to '$w' " +
-                    "while reading it in the same cascade. Writes only propagate when the value " +
-                    "changes, so read-and-write cells are fine when they settle (e.g. set(56)) — " +
-                    "but an unconditional transformation like update(_ + 1) in a cell that also " +
-                    "reads the var can never stabilize."
-                ),
-                0L
-              )
-            )
-            sessionOk -= w
+          val changed = pendingVarChanged.remove(w).getOrElse(true)
+          val writer = lastVarWriter.getOrElse(w, "")
+          varTransactions += 1
+          if varTransactions > 64 then
+            varWriteDidNotConverge(w, writer, "is part of a chain of writes that never settles, last to")
+            pendingVarRuns.clear()
+            pendingVarChanged.clear()
           else
-            processedVars += w
-            if ensureEvaluated(w, force = true) then cascadeFrom(Set(w))
+            val name = workspace.cell(w).flatMap(_.widget).map(_.name).getOrElse("")
+            def cellsWith(index: mutable.Map[CellId, Set[String]]): Set[CellId] =
+              index.iterator.collect { case (c, names) if names(name) && workspace.cell(c).isDefined => c }.toSet
+            val observers = cellsWith(varObservesBy)
+            val readers = if changed then cellsWith(varReadsBy) else Set.empty[CellId]
+            val savedTrigger = currentTrigger
+            currentTrigger = Some(w)
+            currentVarTx = Some((w, writer))
+            try
+              if changed then
+                if ensureEvaluated(w, force = true) then cascadeFrom(Set(w), alsoRun = readers ++ observers)
+              else if observers.nonEmpty then cascadeFrom(Set.empty, alsoRun = observers)
+            finally
+              currentTrigger = savedTrigger
+              currentVarTx = None
+            divergedVars.remove(w).foreach { again =>
+              varWriteDidNotConverge(w, again, "keeps writing, while its own write is being propagated, to")
+              pendingVarRuns -= w
+              pendingVarChanged -= w
+            }
 
         // programmatic widget writes (handle.set / handle.press) are the
         // durable twin of var writes: rewrite the managed source and cascade,
@@ -548,7 +605,13 @@ final class WorkspaceService(
     val provenance = workspace.cells
       .filter(c => c.source.contains(".pressed") || c.source.contains(".submitted"))
       .map(_.id)
-    val roots = varRoots ++ provenance
+    // cells that read a var through its handle: their result depends on
+    // a value their source hash knows nothing about (until var values are
+    // serialized and folded into the hashes — stage two)
+    val handleReaders = (varReadsBy.keysIterator ++ varObservesBy.iterator.collect {
+      case (c, names) if names.nonEmpty => c
+    }).filter(c => varReadsBy.get(c).exists(_.nonEmpty) || varObservesBy.get(c).exists(_.nonEmpty))
+    val roots = varRoots ++ provenance ++ handleReaders
     roots.toSet ++ roots.flatMap(dag.transitiveDependents)
 
   // --- worksheet-script notebooks: the file is the user's script ---
@@ -817,11 +880,16 @@ final class WorkspaceService(
             // a fresh session runs the declaration (which seeds the store)
             // before the writer. Persisted with the other edges, so cold
             // sessions order correctly from the start.
+            // every var the cell wrote — `varTouches` includes writes of
+            // an unchanged value (older kernels report only `varWrites`)
+            val touchedVars = (ev.varTouches ++ ev.varWrites).toSet
             val writtenVarCells = workspace.cells.filter(c =>
               c.widget.exists(w =>
-                w.spec.isInstanceOf[WidgetSpec.ReactiveVar] && ev.varWrites.contains(w.name)
+                w.spec.isInstanceOf[WidgetSpec.ReactiveVar] && touchedVars(w.name)
               )
             )
+            varReadsBy(cid) = ev.varReads.toSet
+            varObservesBy(cid) = ev.varObserves.toSet
             val varDeclarers = writtenVarCells.flatMap(_.managedBy).filterNot(_ == cid)
             val depsBefore = dag.dependenciesOf(cid)
             dag = dag.withDependencies(cid, ev.dependsOn.toSet ++ cell.managedBy ++ varDeclarers)
@@ -835,11 +903,25 @@ final class WorkspaceService(
               if dag.dependenciesOf(cid) == depsBefore then hashBeforeEval
               else currentHashes.getOrElse(cid, hashBeforeEval)
             reconcileWidgets(cell, ev.widgets)
-            if ev.varWrites.nonEmpty then
-              writtenVarCells.map(_.id).filterNot(_ == cid).foreach { w =>
-                pendingVarRuns += w
-                lastVarWriter(w) = cid
-              }
+            writtenVarCells.filterNot(_.id == cid).foreach { varCell =>
+              val w = varCell.id
+              val name = varCell.widget.map(_.name).getOrElse("")
+              val changed = ev.varWrites.contains(name)
+              // an unchanged write matters only to cells that asked `updated`
+              val observed = varObservesBy.exists((c, names) => names(name) && workspace.cell(c).isDefined)
+              if changed || observed then
+                // writing again while one's own write to the same var is
+                // being propagated: a cycle, unless this write is an
+                // unchanged value that this cell does not itself observe
+                // (the settling re-run of a read-and-write cell)
+                val ownTransaction = currentVarTx.contains((w, cid))
+                val retriggersSelf = changed || varObservesBy.get(cid).exists(_(name))
+                if ownTransaction && retriggersSelf then divergedVars(w) = cid
+                else if !(ownTransaction && !retriggersSelf) then
+                  pendingVarRuns += w
+                  pendingVarChanged(w) = changed || pendingVarChanged.getOrElse(w, false)
+                  lastVarWriter(w) = cid
+            }
             ev.widgetWrites.foreach { ww =>
               workspace.cells
                 .filter(c =>
@@ -896,11 +978,16 @@ final class WorkspaceService(
     if widgets.isEmpty && orphaned.isEmpty then return
     val ownerHash = currentHashes.getOrElse(owner.id, "")
     var anchor = owner.id
+    // clients render a control from the cell's widget spec (a select's
+    // options, a slider's bounds); nothing else tells them when a
+    // re-evaluated declaration changed it, or dropped a widget
+    var controlsChanged = orphaned.nonEmpty
     widgets.foreach { w =>
       val wid = managedId(owner.id, w.name)
       workspace.cell(wid) match
         case Some(c) =>
           val specChanged = !c.widget.map(_.spec).contains(w.spec)
+          if specChanged then controlsChanged = true
           // a changed declaration resets the value to its default — except
           // when only the CHOICES moved under a value that is still valid
           // and the default itself is unchanged (a select over a directory
@@ -938,6 +1025,7 @@ final class WorkspaceService(
       anchor = wid
     }
     refreshStates()
+    if controlsChanged then publish(WsEvent.WorkspaceChanged(""))
   end reconcileWidgets
 
   private def managedId(owner: CellId, name: String): CellId = s"$owner--$name"
