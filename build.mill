@@ -63,9 +63,30 @@ object dataframe extends Common with PublishModule {
   object test extends CommonTests
 }
 
+/** The library a notebook stored as a worksheet script depends on
+  * (`//> using dep io.github.bishabosha::notebook-api:<version>`): widgets as
+  * ordinary values that are just their defaults under scala-cli and other
+  * worksheet tools, and live when the kernel hosts them. Dependency-free on
+  * purpose. `./mill api.publishLocal` puts it in ~/.ivy2/local for scala-cli.
+  * (Display types are still to move here — the `notebook-display-api` TODO.)
+  */
+object api extends Common with PublishModule {
+  def artifactName = "notebook-api"
+  def publishVersion = "0.1.0"
+  def pomSettings = PomSettings(
+    description = "Widgets and display for notebook.sc worksheet scripts",
+    organization = "io.github.bishabosha",
+    url = "https://github.com/bishabosha/notebook.sc",
+    licenses = Seq(License.`Apache-2.0`),
+    versionControl = VersionControl.github("bishabosha", "notebook.sc"),
+    developers = Seq(Developer("bishabosha", "Jamie Thompson", "https://github.com/bishabosha"))
+  )
+  object test extends CommonTests
+}
+
 /** Kernel subprocess: embeds the Scala 3 compiler, evaluates cells, tracks bindings. */
 object kernel extends Common {
-  def moduleDeps = Seq(core.jvm, dataframe)
+  def moduleDeps = Seq(core.jvm, dataframe, api)
   def mvnDeps = Seq(
     mvn"org.scala-lang::scala3-compiler::${V.scala}",
     mvn"org.scala-lang::scala3-tasty-inspector::${V.scala}"
