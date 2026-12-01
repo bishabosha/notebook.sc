@@ -424,7 +424,24 @@ final class Evaluator(
     }
 
     val execMs = (System.nanoTime() - execStarted) / 1_000_000
-    val widgets = WidgetRuntime.end()
+    // a `notebook.api` widget takes the name of the cell's one top-level
+    // val (`val n = slider(…)`): the managed cell then exports `n` right
+    // below, shadowing this cell's default for every cell further down
+    val selfDeclared = WidgetRuntime.endSelfDeclared()
+    val (apiWidgets, apiWidgetWarnings) = selfDeclared match
+      case Vector() => (Vector.empty[notebook.core.Widget], Vector.empty[String])
+      case Vector(spec) if scan.valNames.sizeIs == 1 && scan.definedNames.sizeIs == 1 =>
+        (Vector(notebook.core.Widget(scan.valNames.head, spec)), Vector.empty[String])
+      case _ =>
+        (
+          Vector.empty[notebook.core.Widget],
+          Vector(
+            "a notebook.api widget is live only as the whole right-hand side of its own " +
+              "top-level val, alone in its cell (`val n = slider(1, 10, 4)`); here it is just " +
+              "its default value"
+          )
+        )
+    val widgets = WidgetRuntime.end() ++ apiWidgets
     val widgetWrites = WidgetRuntime.endWrites().map(KernelProtocol.WidgetWrite(_, _))
     val varWrites = Vars.endWrites()
 
@@ -567,7 +584,8 @@ final class Evaluator(
         val durationMs = (System.nanoTime() - started) / 1_000_000
         KernelResponse.Evaluated(
           id, bindings, display, used, dependsOn, stdout, durationMs, objectName, outDir.toString,
-          exports, resultType, compileMs, execMs, widgets, varWrites, widgetWrites, warnings
+          exports, resultType, compileMs, execMs, widgets, varWrites, widgetWrites,
+          warnings ++ apiWidgetWarnings
         )
 
   private def captureOutput[A](onChunk: String => Unit)(body: => A): (A, String) =

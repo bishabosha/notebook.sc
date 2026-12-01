@@ -141,11 +141,36 @@ private[kernel] object WidgetRuntime:
   private var active = false
   private var owner = ""
 
+  // `notebook.api` widgets (`val n = slider(…)`): declared without a name —
+  // the name is the cell's `val`, attached by the evaluator
+  private val selfBuf = scala.collection.mutable.ArrayBuffer.empty[WidgetSpec]
+
+  // the kernel hosts `notebook.api`: from here on its widget calls report
+  // their declaration instead of being inert defaults
+  notebook.api.NotebookHost.install { decl =>
+    if active then
+      selfBuf += (decl match
+        case notebook.api.WidgetDecl.Select(options, default) => WidgetSpec.Select(options, default)
+        case notebook.api.WidgetDecl.Text(default)            => WidgetSpec.TextInput(default)
+        case notebook.api.WidgetDecl.Slider(min, max, step, default) =>
+          WidgetSpec.IntSlider(min, max, step, default)
+      )
+  }
+
   def begin(ownerCell: String): Unit =
     buf.clear()
+    selfBuf.clear()
     writes.clear()
     active = true
     owner = ownerCell
+
+  /** `notebook.api` declarations of the cell just evaluated, in call order.
+    * Call before [[end]] is irrelevant — both only read their own buffer.
+    */
+  def endSelfDeclared(): Vector[WidgetSpec] =
+    val specs = selfBuf.toVector
+    selfBuf.clear()
+    specs
 
   def end(): Vector[Widget] =
     active = false

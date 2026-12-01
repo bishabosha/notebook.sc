@@ -725,3 +725,38 @@ class EvaluatorSuite extends munit.FunSuite:
         assertEquals(ev.dependsOn, Vector("shadow2"))
         assertEquals(ev.display, Some(DisplayValue.Atom("String", "second")))
       case other => fail(s"unexpected: $other")
+
+  test("a notebook.api widget registers under the name of the cell's val"):
+    evaluator.eval("apiw", "val pick = notebook.api.select(Seq(\"a\", \"b\"))") match
+      case ev: Evaluated =>
+        assertEquals(
+          ev.widgets,
+          Vector(notebook.core.Widget("pick", notebook.core.WidgetSpec.Select(Vector("a", "b"), "a")))
+        )
+        // the declaring cell itself only ever holds the default
+        assertEquals(ev.bindings.map(_.name), Vector("pick"))
+        assertEquals(ev.warnings, Vector.empty)
+      case other => fail(s"unexpected: $other")
+
+  test("a notebook.api widget sharing its cell is inert, with a warning"):
+    evaluator.eval("apiw2", "val n = notebook.api.slider(1, 10, 4)\nval other = n + 1") match
+      case ev: Evaluated =>
+        assertEquals(ev.widgets, Vector.empty)
+        assert(ev.warnings.exists(_.contains("own top-level val")), ev.warnings)
+      case other => fail(s"unexpected: $other")
+
+  test("the managed cell below shadows a notebook.api widget's default"):
+    evaluator.eval("lvl", "val level = notebook.api.slider(1, 10, 4)")
+    evaluator.eval("lvl--level", "val level: Int = 7", visible = Vector("lvl"))
+    evaluator.eval("lvlReader", "level * 2", visible = Vector("lvl", "lvl--level")) match
+      case ev: Evaluated =>
+        assertEquals(ev.display.map(_.toString.contains("14")), Some(true), ev.display)
+        assertEquals(ev.dependsOn, Vector("lvl--level"))
+      case other => fail(s"unexpected: $other")
+    // re-running the declaring cell afterwards must not steal the name back
+    evaluator.eval("lvl", "val level = notebook.api.slider(1, 10, 4)")
+    evaluator.eval("lvlReader", "level * 2", visible = Vector("lvl", "lvl--level")) match
+      case ev: Evaluated =>
+        assertEquals(ev.display.map(_.toString.contains("14")), Some(true), ev.display)
+        assertEquals(ev.dependsOn, Vector("lvl--level"))
+      case other => fail(s"unexpected: $other")
