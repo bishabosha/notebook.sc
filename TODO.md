@@ -1230,6 +1230,21 @@ From `adventofcode.com/2026/about` and Jamie's 2025 repo:
 - Input choice is a `select` over the `inputs/` listing by the
   `<year>_day<NN>[_suffix]` convention. A `Widgets.file` helper would
   only be a nicety.
+- **Pasting an input** (2026-12-01): a form with a `file` field and a
+  multi-line `text` field, and a cell that writes on submit and then
+  empties the box through the handle —
+  `if pasteH.submitted && paste.text.nonEmpty then { os.write.over(…);
+  pasteH.set("file" -> paste.file, "text" -> "") }`. Only new piece:
+  `Widgets.field.textArea` (`FieldSpec.TextArea`; a single-line input
+  flattens pasted line breaks), plus large widget values going over HTTP
+  instead of one WebSocket frame. The emptying is what keeps the pasted
+  text out of the managed cell's source and so out of the `.state` file.
+  A dedicated `textFile` widget kind (server writes the file, value never
+  in source, script mode reads the file) was built first and DROPPED at
+  Jamie's call as overboard — the form composes from what exists. Its
+  one advantage is gone with it: the form is `notebook.kernel.Widgets`,
+  which scala-cli does not have, so a worksheet containing the paste
+  form does NOT run as a script (forms in `notebook.api` remain open).
 - **Kernel working directory** (Jamie, 2026-12-01: it must be settable
   from where the notebook is started, or by configuration). SHIPPED same
   day: `--cwd <dir>` sets it; without it a worksheet script uses the
@@ -1335,6 +1350,24 @@ From `adventofcode.com/2026/about` and Jamie's 2025 repo:
      changed declaration keeps the current value when it is still valid
      and the default is unchanged — a `select` over a directory listing
      gains a file and the pick survives (it used to reset).
+   - Found in first real use (2026-12-01): clients were never told when
+     a re-evaluated declaration changed a widget's SPEC — a select's
+     options stayed as first rendered (the old reset-on-change at least
+     pushed a source change; keeping the value pushed nothing). Widget
+     reconciliation now publishes `WorkspaceChanged` when a spec changes
+     or a widget is dropped; the UI re-fetches and rebuilds the control.
+   - Slider-drag backlog (2026-12-01, first real use): measured on a
+     scratch copy, a 2s / 120-step drag ran the slider → table → chart
+     chain 88 times and the server was done 4ms after the last value —
+     but that pushed 704 `CellUpdated` events (1.9MB), and the browser
+     redrew every table and chart for each. The backlog was entirely
+     client-side. Fix: the UI applies cell lifecycle events at most once
+     per animation frame, newest per cell (a superseded result is never
+     drawn; a frame callback only fires once the previous redraw is done,
+     so the rate adapts to how slow the charts are), and a drag sends at
+     most one value per frame. NOT seen in a browser. If it is still too
+     much: pace the SERVER by client acknowledgement instead of running
+     every coalesced value.
    - Not done: buttons and forms in `notebook.api` (script-mode meaning
      still open); the UI was not looked at in a browser this round
      (nothing in it changed — widgets render through the existing
@@ -1343,6 +1376,201 @@ From `adventofcode.com/2026/about` and Jamie's 2025 repo:
 4. ~~Write-back of cell edits + file watching~~ SHIPPED 2026-12-01 —
    see "External edits and write-back" above.
 5. Converter from the SON format.
+
+---
+
+## Everything is a reactive var (design 2026-12-01 — NOT built)
+
+**Status:** design only. Items marked DECIDED are Jamie's; the rest are
+proposals or open. Supersedes, when built, the managed-cell pattern of
+§2 and the "shadow pair" of the worksheet-script format.
+
+### The problem that prompted it
+
+Jamie, from the first real worksheet (the AoC paste form): **a smart
+cell has no visible value definition in the source, so the file does
+not compile.** `Widgets.form("paste")(…)` puts the name in a string; the
+`val paste` that other cells read exists only in a managed cell inside
+the running notebook. A worksheet using it is not a complete program.
+(`notebook.api`'s `val n = slider(…)` already avoids this — the
+declaration is the definition — but only for scalars, and only by
+having a managed cell shadow it.)
+
+### The model
+
+- **DECIDED: everything is a reactive var.** One primitive — a typed var
+  with a visible `val` definition. A widget is a var the browser writes;
+  a form is a var holding a named tuple; an input node (file watcher,
+  timer) is a var the server writes — which is how "Next up" item 3
+  already describes it.
+- **DECIDED: tuple-valued vars are read through `scala.Selectable`.** The
+  wrapper has `type Fields = <the named tuple>` and `selectDynamic`
+  returns the current value from the kernel's store:
+  `val paste = form((file = text("day01"), body = textArea()))`, then
+  `paste.body`. The wrapper is a live view of kernel state, not a copy.
+- **DECIDED: var state is serialized with a SON `ReadWriter`.** One
+  mechanism for three jobs: persistence (the companion `.state` file is
+  already SON), folding a var's value into the hashes of the cells that
+  read it (so they stay output-cacheable — today var cells and all their
+  dependents are excluded from the cache, which with everything a var
+  would be most of a notebook), and the wire value the UI's control
+  shows. This is the "persistent reactive vars: needs only a scon
+  ReadWriter" thread, now load-bearing. Consequences to check: scon
+  0.4.3 has named-tuple schemas internally, but whether a `ReadWriter`
+  is given for a named-tuple TYPE was not verified; and `notebook-api`
+  stops being dependency-free (it would depend on scon).
+- Outside the notebook a var is a plain holder of its initial value, so
+  the file compiles and runs; "was it submitted" is false and writes
+  from code are local.
+
+### The one new mechanism: telling reads from writes
+
+Today a var is deliberately split across two cells — readers use the
+exported value (and re-run on change), writers use the handle (and do
+not) — which is what stops a cell that updates a var from re-running
+itself. With one `val`, every use is a dependency on the same cell.
+**DECIDED (Jamie, 2026-12-01): two mechanisms, one per verdict** — the
+engine already gives every cell two verdicts per cascade, and a var
+splits along exactly that line:
+
+- **Recompile — static.** Which cells still COMPILE when a declaration
+  changes (a var's type, a form's fields) is a compile-time question,
+  and the existing machinery already answers it: referencing `paste` is
+  using a member of its declaring cell, so the API hash decides. Nothing
+  new is needed here.
+- **Re-run — dynamic.** Which cells must RUN again when a var's VALUE
+  changes is decided by what actually read it: `get` (and a field read
+  through `Selectable`) records (evaluating cell → var) in the store; a
+  change re-runs those cells. `peek` / `update` / `set` record nothing,
+  which is what keeps a writer from re-running on its own write. Exact
+  for conditional reads and for vars that are passed around.
+
+(How this was reached: run-time tracking was proposed first; Jamie asked
+why it needed to be dynamic; a fully static read/handle/escape
+classification in the extraction phase was drafted in reply; Jamie then
+drew the line above. The static draft is dropped — its escape rule was
+the weak part, and the compile-time half it wanted is the API hash.)
+
+One hole the dynamic half must close: a cell that has not executed in
+this session — restored from the output cache, or never run — has
+recorded no reads. PROPOSED: the read set is part of a cell's result.
+It is saved with the cached output, as (var → hash of the SON value
+read). That is the same record the cache needs anyway to know a cached
+output is still valid for the vars' current values, so one thing does
+both jobs: a cached cell is current iff every var it read still hashes
+the same, and a var change marks exactly the cached cells that read it.
+A cell that has never run has no output to be stale.
+CONFIRMED (Jamie), with the write policy: **nothing is flushed per
+change.** Read sets and var values live in memory during a session and
+reach disk only on save — which is already how the output cache and the
+companion `.state` file behave — so a slider drag writes nothing, and
+whatever coalescing applies to var writes applies unchanged.
+
+### What it deletes
+
+Managed cells: `managedBy` / `widget` / `registeredUnder` on `Cell`, the
+`<owner>--<name>` ids, the generated one-line source the UI parses for
+a value (`sourceFor` / `parseValue` — the wire format that twice had to
+be treated as UI contract), SetWidget as "rewrite source + run", widget
+reconciliation, and from 2026-12-01 the declaration/managed-cell shadow
+pair with its duplicate-name exemption and probe-context special case.
+Controls render on the declaring cell from a registry of vars.
+
+### Costs, stated plainly
+
+- Scalars read as `bucketSize.get`, not a plain name — there is no
+  keeping the plain name without an invisible definition.
+- It rewrites the smart-cells layer across kernel, server, protocol and
+  UI: the largest change since the incremental engine.
+- Script and notebook differ on writes: immediate for the lines below in
+  a script; applied after the cascade, re-running readers, in the
+  notebook.
+- A closure capturing a var and called later sees the then-current
+  value, not the value at definition.
+
+### OPEN
+
+1. ~~Scalar read syntax~~ DECIDED (Jamie): **`.get`**. It is the TRACKED
+   read (the reading cell re-runs on change); the existing `peek` stays
+   the untracked one, for writers. (`Vars.get[A](name)`, the by-name
+   static the managed cells call today, goes away with them.)
+2. ~~The dependency rule for vars~~ DECIDED: static for recompile,
+   dynamic for re-run; read sets saved with cached outputs, on save
+   only (above).
+3. `submitted` / `pressed` → ONE observation on any var. Jamie's
+   direction (2026-12-01), from Airstream's transactions: a cell running
+   in response to a var's update can observe that it is part of that
+   var's update TRANSACTION, and the same check hands over the current
+   value. This is the project's own framing already ("one cascade = one
+   transaction over a root set"), given a user-facing form. PROPOSED
+   shape, not confirmed: a query, not a callback — a cell re-runs, so
+   registering an observer on each run would pile up; the equivalent is
+   `x.updated: Option[A]`, `Some(value)` exactly when this run belongs
+   to a transaction that wrote `x` (name open: it sits beside the write
+   op `update`). Outside the notebook it is always `None`.
+   `paste.updated.foreach(p => os.write.over(inputs / p.file, p.body))`.
+   DECIDED (Jamie, same day):
+   - **Two kinds of read.** The check must itself subscribe the cell
+     (else it would never run to observe anything): `get` subscribes to
+     the VALUE (re-run only when it changed — the existing convergence
+     rule), `updated` subscribes to WRITES (re-run on every write, same
+     value or not). Airstream's signal / event split. It retires the
+     "intent widgets bypass the echo-skip" special case: a button is a
+     var whose writes are the event, with no counter.
+   - **Writes from code count**, like any other writer's (as in
+     Airstream) — one rule for browser, server and code. Consequence: a
+     cell that observes a var and then writes it (emptying a paste box
+     after saving) sees its own write as a second transaction and must
+     guard (`if p.body.nonEmpty`). Still to work out: how the existing
+     write-cycle error tells such a settling follow-up from a real loop
+     — presumably as now, by the second run not writing again.
+   Still open here: the name (`updated` vs the write op `update`), and
+   several vars written in one transaction (a form; code writing two
+   vars) — proposed: one cascade, `updated` is `Some` for each.
+4. Where a control renders once there is no managed cell (the declaring
+   cell is the proposal; pinned/docked controls would fall out of a var
+   registry).
+
+### Staging (proposal)
+
+1. ~~`get` and `updated` on the EXISTING var handle~~ SHIPPED 2026-12-01
+   — nothing else changed, so the model can be tried in a notebook
+   today: `val counter = Vars.reactive("count", 0)`, then in other cells
+   `counter.get`, `counter.updated`, `counter.peek`, `counter.set(…)`.
+   - Kernel: `ReactiveVar.get` / `.updated` record the read; each
+     evaluation reports `varReads`, `varObserves`, and `varTouches`
+     (every write, where `varWrites` stays "changed only").
+   - Server: keeps what each cell read on its last run. Propagating a
+     var write re-runs, in one plan, the managed cell and its dependents
+     plus the handle readers (when the value changed) and the observers
+     (always); the var is the cascade's trigger, which is what `updated`
+     sees. Handle readers and their dependents are cache-volatile until
+     stage 2.
+   - Write cycles: the old rule ("a var processed twice in one run is an
+     error") could not allow a cell that observes and then writes, which
+     the model requires. New rule: a cell writing a var again WHILE ITS
+     OWN WRITE to it is being propagated is the cycle; a different cell
+     writing in response is a new transaction; 64 transactions per run
+     bounds anything that never settles. An unchanged write by a cell
+     that does not itself observe the var is the old "settles" case and
+     is ignored.
+   - Proven on a scratch server over the HTTP API: a changed write
+     re-ran the `get` reader (and its dependent) and the observer but not
+     the `peek` cell; an unchanged write re-ran only the observer;
+     "observe, then reset values over 100" settled in two transactions
+     with no error; `update(_ + 1)` beside `get` was reported as not
+     converging instead of looping. Kernel tests cover the reporting.
+   - Wart of doing it on the existing handle: the old exported binding
+     still exists, so a handle named the same as its var is hidden by it
+     (`val counter = Vars.reactive("counter", …)` makes `counter` an
+     `Int` below). Use different names until managed cells go.
+   - Not yet: the browser cannot write a var (only code can), and
+     nothing is in `notebook.api`.
+2. SON-serialized var state: persistence + hash folding.
+3. `notebook.api`: `reactive`, then `form` as a `Selectable` var, with
+   controls drawn from the var registry.
+4. Scalars (`slider`, `select`, `text`) as vars; input-node vars.
+5. Delete managed cells and the shadow pair.
 
 ---
 

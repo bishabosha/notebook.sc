@@ -101,6 +101,12 @@ value, keeping it off the drag path.
   only sanctioned duplicate name. A worksheet's widget values persist in
   `<file>.worksheet.sc.state` (SON), never in the script. TODO.md,
   "Worksheet-script notebook format", step 3.
+- **Direction (TODO.md, "Everything is a reactive var", 2026-12-01)**: one
+  primitive replacing managed cells. Stage one is in: the var handle has
+  `get` (re-run when the value changes) and `updated` (`Some(value)` during
+  a write's transaction; re-run on every write), tracked at RUN time —
+  evaluations report `varReads`/`varObserves`/`varTouches` and the server
+  re-runs those cells when a var is written.
 - `Vars.reactive(name, init)` returns a typed `ReactiveVar[A]` handle
   (in-memory store, macro-captured type spliced into the managed source).
   **Readers use the exported binding; writers read through the handle**
