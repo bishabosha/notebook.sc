@@ -204,9 +204,13 @@ object NotebookView:
       // the server's CellSourceChanged echo then confirms it
       val newSource = WidgetSpec.sourceFor(w.name, w.spec, value)
       Main.foldSource(id, newSource)
-      if !Events.send(WsCommand.SetWidget(id, value)) then
+      // a large value (a pasted file in a form's text area) goes over HTTP:
+      // it can exceed what one WebSocket frame carries
+      if value.length > 16000 || !Events.send(WsCommand.SetWidget(id, value)) then
         Main.applyRun(ApiClient.setWidget(id, value), sent = Vector(CellSource(id, newSource)))
     val valueSig = cellSig.map(currentOf).distinct
+    // newest slider value not yet sent this frame
+    var pendingDrag: Option[String] = None
     div(
       cls := "cell-widget",
       span(cls := "widget-label", code(w.name)),
@@ -251,9 +255,20 @@ object NotebookView:
                     if org.scalajs.dom.document.activeElement != el.ref && el.ref.value != v then
                       el.ref.value = v
                   },
-                  // stream while dragging — the server coalesces latest-wins
-                  // on the events socket; never stream over HTTP
-                  onInput.mapToValue --> (v => if Events.connected then send(v)),
+                  // stream while dragging — at most one value per animation
+                  // frame (a pointer can fire faster), newest wins; the server
+                  // coalesces latest-wins too. Never stream over HTTP.
+                  onInput.mapToValue --> { v =>
+                    if Events.connected then
+                      val idle = pendingDrag.isEmpty
+                      pendingDrag = Some(v)
+                      if idle then
+                        org.scalajs.dom.window.requestAnimationFrame { _ =>
+                          val latestValue = pendingDrag
+                          pendingDrag = None
+                          latestValue.foreach(send)
+                        }
+                  },
                   // release commits (and is the whole path when the socket is
                   // down); an already-applied value is skipped server-side
                   onChange.mapToValue --> (v => send(v))
@@ -297,13 +312,15 @@ object NotebookView:
     // like typing, nothing is sent until submit)
     var resets = List.empty[() => Unit]
     def readOf(el: org.scalajs.dom.Element): String = el match
-      case i: org.scalajs.dom.html.Input  => i.value
-      case s: org.scalajs.dom.html.Select => s.value
-      case _                              => ""
+      case i: org.scalajs.dom.html.Input    => i.value
+      case s: org.scalajs.dom.html.Select   => s.value
+      case t: org.scalajs.dom.html.TextArea => t.value
+      case _                                => ""
     def writeTo(el: org.scalajs.dom.Element, v: String): Unit = el match
-      case i: org.scalajs.dom.html.Input  => i.value = v
-      case s: org.scalajs.dom.html.Select => s.value = v
-      case _                              => ()
+      case i: org.scalajs.dom.html.Input    => i.value = v
+      case s: org.scalajs.dom.html.Select   => s.value = v
+      case t: org.scalajs.dom.html.TextArea => t.value = v
+      case _                                => ()
 
     def fieldEl(f: FormField): HtmlElement =
       val default = WidgetSpec.defaultValue(FieldSpec.widen(f.spec))
@@ -327,6 +344,14 @@ object NotebookView:
         case FieldSpec.TextInput(_) =>
           input(
             typ := "text",
+            onMountCallback { ctx =>
+              writeTo(ctx.thisNode.ref, init)
+              elems += f.name -> ctx.thisNode.ref
+            }
+          )
+        case FieldSpec.TextArea(_) =>
+          textArea(
+            rows := 4,
             onMountCallback { ctx =>
               writeTo(ctx.thisNode.ref, init)
               elems += f.name -> ctx.thisNode.ref
