@@ -42,6 +42,11 @@ the priorities; 2026-08-31: inspector follow-up batch queued, see item 5):**
    watches window riding on persistence. Details + reasoning in §7's
    follow-up list.
 
+6. **Worksheet-script notebook format** (design 2026-12-01, UNBUILT) — a
+   notebook is a plain `.worksheet.sc` that also runs under scala-cli and
+   standard worksheet tools; driven by the Advent of Code use case. See
+   the dedicated section below; first slice is a read-only loader.
+
 Also unblocked: **persistent reactive vars** need only scon `ReadWriter`
 (encode the value as a SON literal in the managed cell's source) — the
 configured-defaults release is NOT a prerequisite (that only gates the
@@ -914,6 +919,234 @@ needs the public demo.
 
 ---
 
+## Worksheet-script notebook format — a notebook IS a `.worksheet.sc` (design 2026-12-01)
+
+**Status:** design only, nothing built. Decisions marked DECIDED are
+Jamie's; the rest are recommendations or open.
+
+### What prompted it
+
+Jamie wants to do Advent of Code in the notebook. His repo layout
+(`github.com/bishabosha/advent-of-code-2025`): a scala-cli project,
+one file per day exposing `solve1/solve2(input: String)`, inputs in a
+gitignored `inputs/<year>_day<NN>[_suffix]`. The first proposal — keep
+solutions as project files and sit a `.notebook.sc` on top via `--bsp` —
+was rejected: **the solutions should be the notebooks**. That rules out
+the SON workspace file as the primary format, because it is not something
+you can run, diff comfortably, or edit in an ordinary editor.
+
+Requirement: one file that is an ordinary executable Scala script, and
+becomes live and interactive when opened in notebook.sc. Widgets are
+ordinary-looking code that becomes live under the notebook kernel.
+
+Prior art for exactly this shape: marimo (reactive Python notebooks stored
+as runnable `.py`; UI elements take their defaults in script mode) and
+Pluto.jl (reactive notebooks stored as plain Julia files).
+
+### The format: enhance `.worksheet.sc`, don't invent one
+
+A `// %%`-marker script format was sketched first and dropped in favour of
+the existing worksheet format, because that gives three tiers from one
+file instead of two:
+
+| Opened with | Behaviour |
+|---|---|
+| `scala-cli run day01.worksheet.sc` | runs top to bottom; only `println` output |
+| Metals / IntelliJ / any tool on `WorksheetEvaluator` (scala3#27007) | inline text result per statement |
+| notebook.sc | live cells, widgets, tables, charts |
+
+Verified 2026-12-01: scala-cli 1.19.0 runs a `.worksheet.sc` as a script
+today. It emits an `E230` warning on every run — the dot in the file name
+yields a generated object `day01$u002Eworksheet_sc` — worth an upstream
+scala-cli fix.
+
+This reframes scala3#27007 (assessed below, under the cold-compile
+section): still not the engine, but it is the **compatibility target** —
+a notebook.sc file must stay a valid worksheet that the standard
+evaluator can run. Its evaluator resolves `//> using dep` itself, so the
+runtime library can be declared in the file.
+
+**DECIDED: this is intended to become official one day**, not stay a
+notebook.sc convention. Consequences for every choice below:
+
+- Each convention must degrade gracefully — a tool that knows none of
+  them still sees a valid worksheet.
+- Rules must be specifiable from the parser alone (no notebook.sc
+  internals), so Metals and the scala3 evaluator could implement them.
+- Comment syntax is designed with those tools in mind, and kept minimal.
+- No rule may require a tool to rewrite the user's code.
+- The runtime library must be small and tool-neutral.
+
+### Cells
+
+- **A cell is a blank-line-separated group of top-level statements.** No
+  new syntax; "top-level" is decided by the parser, so a blank line
+  inside a `def` body does not split a cell. One cell per statement (how
+  worksheets display results) was rejected as too granular — each cell
+  compiles as its own `Cell_<id>` object.
+- **Display:** the notebook shows the last expression of each group, as
+  now. Worksheets promise a value per statement, so this is a subset of
+  the format's promise rather than a departure. Under plain scala-cli a
+  bare trailing expression is evaluated and discarded — answers wanted
+  from a script run need `println` or a `val`.
+- **Scoping:** unchanged. Notebook-order scoping (a binding is visible
+  only below its definer) is already how a script reads.
+- **Identity:** a cell's id derives from the first name it defines, with
+  a positional/content fallback for cells that define nothing. An
+  optional comment above a group can pin an id/title when needed
+  (syntax OPEN — see "Authored vs volatile" below).
+- **`//> using` directives** stay at the top of the file, as scala-cli
+  and the worksheet evaluator expect; the notebook already resolves them.
+
+### Duplicate names — DECIDED: an error, in BOTH formats
+
+A top-level name defined in two cells is rejected, in worksheet-script
+notebooks **and** in the existing SON `.notebook.sc` format.
+
+Reasoning: the three tiers disagree on redefinition — script wrapping
+makes a duplicate top-level definition a compile error, while a
+REPL-based evaluator lets the later one shadow. The only portable subset
+is "no duplicates". Applying it to the SON format too keeps one scoping
+rule across the project rather than a per-format one.
+
+This CHANGES current behaviour: today "nearest-above wins" lets a lower
+cell shadow an upper one. Work implied: a diagnostic naming both cells
+(kernel-side and in `PcService`/`CellScan`), covering managed-cell
+exports too (a widget name colliding with a definition). OPEN: names
+brought in by imports — proposal is to leave those to Scala's own
+shadowing rules, since a script behaves that way too. Check existing
+demos and tests for reliance on shadowing before flipping it.
+
+### Widgets as ordinary code
+
+```scala
+//> using dep io.github.bishabosha::notebook-api:<version>
+import notebook.api.*
+
+val suffix = select("", "example")
+val input  = os.read(os.pwd / "inputs" / s"2026_day01$suffix")
+
+val part1 = solve1(input)
+println(part1)
+```
+
+- Outside the notebook, `select(...)` / `slider(...)` return their
+  declared default; displays and charts print text or do nothing.
+- This inverts today's model, where the declarer never sees the value
+  (it lives in a managed cell, keeping the declarer off the drag path).
+  Resolution: the loader **lifts each top-level `val x = widget(...)`
+  statement into its own managed cell**, so a tick still re-runs one
+  tiny cell and dependents re-run without recompiling. The widget's name
+  is the `val` name — no string name argument.
+- Restriction that follows: a widget must be its own top-level `val`,
+  not nested in an expression.
+- The runtime library is the standing **`notebook-display-api`
+  artifact** — scripts need it as a dependency anyway, and it retires
+  the `kernel/Render.scala` special-casing. It must have a non-kernel
+  mode (defaults + text output).
+- OPEN: `ButtonHandle.pressed` / `FormHandle.submitted` have no obvious
+  script-mode meaning; proposal `false`. Reactive vars are plain
+  in-memory vars outside the notebook.
+
+### Where the current widget value lives — literal write-back REJECTED
+
+Rewriting the default literal in the script when a slider moves was the
+first recommendation and Jamie rejected it as problematic. Agreed, on
+reflection: the argument may not be a literal; it conflates "declared
+default" with "current value"; it makes a tool rewrite user code on
+every interaction (which an official format should never require); and
+it fights with an editor that has the file open.
+
+So: **the source declares the default; the current value is notebook
+state.** Plain scala-cli and standard worksheet tools always run with
+defaults — accepted. Two places the state could be persisted, both
+raised by Jamie:
+
+1. **Companion file** beside the worksheet. Holds widget values plus
+   the other notebook-only state (layout, pinned watches, collapsed
+   cells). Recommended:
+   - interaction never touches the source file, so no reload loops with
+     an open editor and no diff noise in the code;
+   - a spec for the worksheet format needs no value-comment grammar;
+   - it is close to what exists — effectively today's SON workspace
+     reduced to managed-cell values and UI metadata.
+   The file name must NOT end in `.sc`/`.scala`, or scala-cli will
+   compile it. Whether it is committed is the author's choice.
+2. **Marker comment** in the worksheet (a comment on or above the widget
+   line carrying the current value). Single self-contained file — you
+   can share one file with its state — but the tool writes into the
+   source on every interaction, formatters may move the comment, and
+   the official format would have to specify the comment grammar.
+
+**Authored vs volatile** is the proposed split: marker comments are
+acceptable for *authored*, rarely-changing metadata (a cell title or
+pinned id — written by the user, or once by the tool), while *volatile*
+state (widget values, layout) goes in the companion file. NOT YET
+DECIDED between 1, 2, or the split.
+
+Engine consequence of moving the value out of source: today a managed
+cell's source is `val n: Int = 4`, which is what makes hashing and the
+output cache work unchanged. With the value held as state, either the
+managed cell keeps a *virtual* source built from the state (cache keys
+unchanged), or the widget cell's hash folds in the current value.
+Without one of those, dependents get stale cache hits. `SetWidget`
+becomes "update state + re-run the widget cell" instead of "rewrite
+source + run".
+
+### External edits and write-back
+
+- The file is now edited in ordinary editors (with Metals support and
+  readable diffs), so the notebook must watch it and reload — the
+  file-watcher **input node** ("Next up" item 3) applied to the notebook
+  itself.
+- Editing a cell in the notebook UI writes that cell's span back, as a
+  minimal edit preserving all formatting and comments outside it.
+- OPEN: conflict handling when the file changes on disk under unsaved
+  UI edits.
+
+### Existing SON format
+
+`.notebook.sc` (SON) stays readable; format is detected by content.
+Provide a converter to worksheet-script. It also gains the
+duplicate-name error above.
+
+### Advent of Code specifics
+
+From `adventofcode.com/2026/about` and Jamie's 2025 repo:
+
+- Puzzle inputs and text must not be committed, so no "paste input"
+  widget whose value would be persisted — inputs stay as files in the
+  gitignored `inputs/`. The `.cache/` sidecar holds outputs (answers,
+  anything displayed from the input): the AoC repo needs `*.cache/` in
+  its `.gitignore`.
+- Input choice is a `select` over the `inputs/` listing by the
+  `<year>_day<NN>[_suffix]` convention. A `Widgets.file` helper would
+  only be a nicety.
+- `inputToday()` in his `challenges.scala` is `inline` and resolves the
+  day from the calling source file's name. It works from a cell only if
+  the kernel compiles cells under the worksheet's real path — believed
+  feasible, UNVERIFIED. Real paths would also make diagnostics point
+  into the file.
+- Later, not part of the format: a grid display (many puzzles are
+  grids; his `Grid` is an opaque `IArray[IArray[Char]]`, so it needs a
+  `ValueDisplay` given or a helper, not type detection), and runtime
+  charts across days (every puzzle is said to be solvable in ≤15s).
+- The site answers "should I use AI to solve the puzzles" with "No" —
+  tooling work here, not puzzle solving.
+
+### Staging
+
+1. **Read-only loader** — open a `.worksheet.sc`, split into cells by
+   the blank-line rule, run it live. No write-back, no widget lifting.
+   Proves cell-splitting and scoping against a real AoC day.
+2. Duplicate-name error, both formats.
+3. `notebook-display-api` artifact with script-mode defaults; widget
+   lifting; state persistence (after the companion/marker decision).
+4. Write-back of cell edits + file watching.
+5. Converter from the SON format.
+
+---
+
 ## dataframe-nt expression engine — from interpreted rows to plans (2026-08-27)
 
 The question that prompted this (Jamie): `fun`/`mapN` lift Scala functions
@@ -1392,8 +1625,9 @@ removes the floor for *changed* cells too.
 
 ### Evaluated: the upstream worksheet interface (scala/scala3#27007) — NOT adopted as the engine (2026-12-01)
 
-scala/scala3#27007 (merged 2026-11-23, labelled `needs-minor-release`, so
-not in 3.8.x — presumably 3.9, unconfirmed) adds a standard worksheet
+scala/scala3#27007 (merged 2026-11-23, labelled `needs-minor-release`;
+absent from the published 3.10.1 `scala3-repl` / `scala3-interfaces` jars,
+checked 2026-12-01 — so expected in the next minor after 3.10) adds a standard worksheet
 evaluator built on the REPL: a Java interface
 `dotty.tools.repl.worksheet.interfaces.WorksheetEvaluator` in
 `scala3-interfaces`, implemented in the `repl` module and discovered via
