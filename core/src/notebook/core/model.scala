@@ -25,6 +25,10 @@ enum FieldSpec derives ReadWriter, CanEqual:
   case Select(options: Vector[String], default: String)
   case TextInput(default: String)
   case IntSlider(min: Int, max: Int, step: Int, default: Int)
+  /** Multi-line text (a paste box). Same String value as [[TextInput]] — a
+    * single-line input would flatten pasted line breaks.
+    */
+  case TextArea(default: String)
 
 object FieldSpec:
   /** The equivalent standalone widget spec — form logic reuses the scalar
@@ -33,6 +37,7 @@ object FieldSpec:
   def widen(f: FieldSpec): WidgetSpec = f match
     case Select(options, default)          => WidgetSpec.Select(options, default)
     case TextInput(default)                => WidgetSpec.TextInput(default)
+    case TextArea(default)                 => WidgetSpec.TextInput(default)
     case IntSlider(min, max, step, default) => WidgetSpec.IntSlider(min, max, step, default)
 
 enum WidgetSpec derives ReadWriter, CanEqual:

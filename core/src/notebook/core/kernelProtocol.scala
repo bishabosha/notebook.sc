@@ -106,7 +106,20 @@ object KernelProtocol:
         /** non-fatal kernel findings, e.g. a write to another cell's `var`
           * that the DAG cannot see
           */
-        warnings: Vector[String] = Vector.empty
+        warnings: Vector[String] = Vector.empty,
+        /** every reactive var the cell wrote, including writes of an
+          * unchanged value (`varWrites` lists only the changed ones) —
+          * cells that asked `updated` of a var re-run on any write
+          */
+        varTouches: Vector[String] = Vector.empty,
+        /** reactive vars the cell read through its handle (`v.get`) while
+          * running: it re-runs when one of their values changes
+          */
+        varReads: Vector[String] = Vector.empty,
+        /** reactive vars the cell asked `updated` of: it re-runs on every
+          * write to one of them
+          */
+        varObserves: Vector[String] = Vector.empty
     )
     case EvalFailed(id: CellId, message: String, diagnostics: Vector[Diagnostic], stdout: String)
     /** table-shaped values fill `rows` (headers come from the original

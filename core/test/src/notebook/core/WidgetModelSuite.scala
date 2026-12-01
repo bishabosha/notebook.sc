@@ -131,4 +131,16 @@ class WidgetModelSuite extends munit.FunSuite:
         assertEquals(ws.cells.head.widget, None)
         assertEquals(ws.cells.head.managedBy, None)
       case Left(err) => fail(s"legacy parse failed: $err")
+
+  test("a form's text-area field round-trips multi-line text"):
+    val spec = WidgetSpec.Form(Vector(
+      FormField("file", FieldSpec.TextInput("day01")),
+      FormField("text", FieldSpec.TextArea(""))
+    ))
+    val value = WidgetSpec.encodeFields(Vector("file" -> "day01_sample", "text" -> "L68\nR30\n\"q\" \\ end\n"))
+    assert(WidgetSpec.validate(spec, value))
+    val src = WidgetSpec.sourceFor("paste", spec, value)
+    assert(src.startsWith("val paste: (file: String, text: String) = ("), src)
+    assertEquals(src.linesIterator.length, 1, src)
+    assertEquals(WidgetSpec.parseValue("paste", spec, src), Some(value))
 end WidgetModelSuite
