@@ -18,6 +18,13 @@ object NotebookView:
     */
   private var liveEditors: Map[CellId, () => String] = Map.empty
 
+  /** Replace an editor's text from outside (the server's copy changed and
+    * the buffer held no edit of the user's) — by cell id.
+    */
+  private var bufferSetters: Map[CellId, String => Unit] = Map.empty
+  private[ui] def replaceBuffer(id: CellId, source: String): Unit =
+    bufferSetters.get(id).foreach(_(source))
+
   /** Current buffer contents of every live editor. */
   private[ui] def liveDocs(): Map[CellId, String] =
     liveEditors.view.mapValues(_.apply()).toMap
@@ -417,9 +424,17 @@ object NotebookView:
           val h = Editor.create(ctx.thisNode.ref, id, sourceVar.now(), sourceVar, runCell, pushSource)
           handle = Some(h)
           liveEditors = liveEditors.updated(id, () => h.source)
+          bufferSetters = bufferSetters.updated(
+            id,
+            src =>
+              if h.source != src then
+                h.setSource(src)
+                sourceVar.set(src)
+          )
         ,
         unmount = _ =>
           liveEditors -= id
+          bufferSetters -= id
           handle.foreach(_.destroy())
           handle = None
       ),

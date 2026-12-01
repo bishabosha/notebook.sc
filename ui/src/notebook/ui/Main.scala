@@ -67,7 +67,7 @@ object Main:
   /** Bumped on UI behavior fixes; check the browser console to confirm which
     * bundle is actually loaded.
     */
-  val BuildTag = "notebook-ui 2026-08-31 chart-fit-instant"
+  val BuildTag = "notebook-ui 2026-12-01 workspace-changed"
 
   def main(args: Array[String]): Unit =
     dom.console.log(BuildTag)
@@ -118,6 +118,11 @@ object Main:
       runningVar.set(Map.empty)
       liveOutVar.set(Map.empty)
       notify("kernel restarted — session cleared, evaluated cells are stale")
+    case WsEvent.WorkspaceChanged(message) =>
+      // cells were added, removed, reordered or rewritten server-side (the
+      // file was edited outside the notebook): take the server's structure
+      refreshFromServer()
+      if message.nonEmpty then notify(message)
 
   /** Rebuild the view with transformed states, preserving what's being typed:
     * live editor buffers are folded into the workspace exactly like
@@ -142,6 +147,29 @@ object Main:
       val f = ApiClient.workspace()
       f.onComplete(_ => structureRefreshPending = false)
       refresh(f)
+
+  /** Adopt the server's workspace after it changed there. Unlike
+    * [[refresh]], an editor buffer is kept only when it holds an edit of the
+    * user's own: an untouched buffer still shows the OLD text, and folding
+    * that over the snapshot would both hide the change and, on the next run,
+    * push the old text back over it.
+    */
+  private def refreshFromServer(): Unit =
+    val before = viewVar.now().map(_.workspace)
+    ApiClient.workspace().onComplete {
+      case Success(v) =>
+        val liveNow = NotebookView.liveDocs()
+        val unsaved = liveNow.filter((id, text) => before.flatMap(_.cell(id)).exists(_.source != text))
+        val ws = unsaved.foldLeft(v.workspace)((w, kv) => w.updateCell(kv._1, kv._2))
+        viewVar.set(Some(v.copy(workspace = ws)))
+        // an untouched buffer follows the server even while focused (the
+        // per-cell signal skips a focused editor so typing is never clobbered)
+        ws.cells.foreach { c =>
+          if !unsaved.contains(c.id) && liveNow.get(c.id).exists(_ != c.source) then
+            NotebookView.replaceBuffer(c.id, c.source)
+        }
+      case Failure(e) => notify(s"error: ${e.getMessage}")
+    }
 
   def refresh(f: Future[WorkspaceView]): Unit =
     f.onComplete {
