@@ -47,8 +47,10 @@ the priorities; 2026-08-31: inspector follow-up batch queued, see item 5):**
    `.worksheet.sc` that also runs under scala-cli and standard worksheet
    tools; driven by the Advent of Code use case. See the dedicated
    section below. Also shipped: the duplicate-name error (both formats),
-   `--cwd`, and `notebook.api` widgets with the companion state file.
-   Next: write-back of cell edits + file watching (staging step 4).
+   `--cwd`, `notebook.api` widgets with the companion state file, and
+   write-back + file watching with a cell-level merge. Remaining: the
+   converter from the SON format; a real AoC day; a browser check of
+   the reload path.
 
 Also unblocked: **persistent reactive vars** need only scon `ReadWriter`
 (encode the value as a SON literal in the managed cell's source) — the
@@ -924,9 +926,9 @@ needs the public demo.
 
 ## Worksheet-script notebook format — a notebook IS a `.worksheet.sc` (design 2026-12-01)
 
-**Status:** staging steps 1–3 (read-only loader, duplicate-name error,
-`notebook.api` widgets + companion state file) and `--cwd` shipped
-2026-12-01; write-back, file watching and the converter are design
+**Status:** staging steps 1–4 (loader, duplicate-name error,
+`notebook.api` widgets + companion state file, write-back + file
+watching) and `--cwd` shipped 2026-12-01; the converter is design
 only. Decisions marked DECIDED are Jamie's; the rest are
 recommendations or open.
 
@@ -1130,16 +1132,85 @@ the worksheet's text, and its value is what the companion file
 persists. So `SetWidget`, hashing, caching and the UI are all
 unchanged.
 
-### External edits and write-back
+### External edits and write-back — SHIPPED 2026-12-01
 
-- The file is now edited in ordinary editors (with Metals support and
-  readable diffs), so the notebook must watch it and reload — the
-  file-watcher **input node** ("Next up" item 3) applied to the notebook
-  itself.
-- Editing a cell in the notebook UI writes that cell's span back, as a
-  minimal edit preserving all formatting and comments outside it.
-- OPEN: conflict handling when the file changes on disk under unsaved
-  UI edits.
+The file is edited in ordinary editors (Metals support, readable diffs)
+AND in the notebook, so both directions exist and have to be reconciled.
+Proven live over the HTTP API and the events WebSocket; the UI's handling
+of the new event was NOT seen in a browser (extension unavailable that
+day) — it compiles and the bundle is served, no more than that.
+
+**Write-back (save).** `WorksheetScript.layout` records where each cell
+sits in the text; `render` writes the user's cells back into it.
+- An untouched cell and its surroundings survive byte for byte: the
+  separator between two cells that were neighbours is kept (so is the
+  text before the first and after the last cell). Anywhere else — a new
+  cell, a moved one, a removed neighbour — one blank line, the format's
+  own rule.
+- After writing, the notebook re-reads its own output and adopts what
+  the FORMAT makes of it: a cell edited to contain a blank line is now
+  two cells, a widget gets a cell of its own, a comment-only cell joins
+  the cell below. The notebook never holds a structure the file cannot
+  express.
+- Not representable: an empty cell (not written; stays in the notebook)
+  and a text cell — prose becomes a `//` comment block on save, and from
+  then on is a comment (CellKind.Text is lost). Markdown cells (§3) need
+  their own answer here; a marker comment is the obvious candidate.
+- Managed widget cells are never written; their values go to the
+  companion file as before.
+- `--file` may name a worksheet that does not exist yet: the notebook
+  starts empty and saving creates it.
+
+**Watching.** `WorksheetWatcher` polls the file (400ms; a change is
+acted on once the text is stable for two polls, so a half-written file
+is never loaded — and the JDK watch service is itself a slow poller on
+macOS). `--watch run|reload|off`, default `run`: reload, then re-run the
+cells the edit touched (cascading as usual). `reload` leaves them stale.
+
+**Reconciling the two — `WorksheetSync.merge`, a three-way merge by
+cell** over (base = last agreed text, mine = notebook, theirs = disk):
+*everything follows the disk, except cells the notebook has changed and
+not yet saved — those the notebook keeps.* A cell changed on both sides
+is a conflict: the notebook's version stays (the one with nowhere else
+to live; the disk's is still in the file) and the cell is named in the
+notification. Order follows the disk. This was the OPEN conflict
+question; the alternatives considered were "disk wins" (silently loses
+typing) and "stop following the file while anything is unsaved" (the
+notebook goes deaf after one keystroke).
+- Save checks the file first and merges anything unseen. If that finds a
+  conflict it writes NOTHING and fails with a message saying so; saving
+  again overwrites. Explicit, with no flag or UI change.
+- The browser's editor buffers are a second place unsaved text lives:
+  on `WsEvent.WorkspaceChanged` the UI re-fetches the workspace and
+  keeps a buffer only if it holds an edit of the user's own (an
+  untouched buffer still shows the OLD text; folding it over the
+  snapshot would hide the change and push the old text back on the next
+  run). `WorkspaceChanged` is a NEW wire event — UI rebuilt, codec
+  round-trip in `WsEventSuite`.
+
+**Identity across re-reads** (`assignIds` against known cells) decides
+whether an edit keeps a cell's outputs, session state and widget cells:
+exact text first; then a shared DEFINED NAME ("this is that cell,
+edited" — so a line added above `val input = …` does not make it a
+different cell); otherwise new, never reusing a known id. Unnamed cells
+(bare expressions) therefore lose their identity when edited.
+
+General fixes this forced:
+- **A cell not current in the session has its dependencies seeded from
+  its source before it runs** (`seedDependencies`, memoized). Recorded
+  edges only describe the last evaluation, so a cell typed into a new
+  notebook, or added by an outside edit, had none: running the second
+  cell of a fresh notebook failed with "Not found" unless the first had
+  been run by hand. Applies to both formats.
+- Cells that read from a cell which vanished are re-seeded and re-run
+  (their edge went with it).
+- A trailing comment block after a blank line is its own cell, like the
+  header.
+
+OPEN: a rename on disk (`val a` → `val b`) is a remove plus an add, so
+dependents error until edited — correct, but a rename-aware match would
+be kinder. Watching the files a worksheet READS (the `inputs/` listing)
+is still the input-node item, not this.
 
 ### Existing SON format
 
@@ -1205,11 +1276,9 @@ From `adventofcode.com/2026/about` and Jamie's 2025 repo:
      The loader now seeds parse-level edges (nearest definer above of
      each mentioned name — over-approximate; real dependencies replace
      them at first evaluation).
-   - **Save** writes the output cache only and says so in the response
-     ("opened read-only, cell edits are NOT written back") — rendering
-     the workspace over the file would replace the script with SON. UI
-     edits to cells are therefore lost on restart until step 4; the UI
-     itself does not yet mark the notebook read-only.
+   - **Save** at this step wrote the output cache only — rendering the
+     workspace over the file would replace the script with SON.
+     (Superseded by step 4: save now writes cells back into the text.)
    - **Ids from the first defined name** read oddly for multi-definition
      cells (a cell `val suffix…; val input…` is `suffix`). Fine for now;
      revisit with the metadata-comment decision.
@@ -1271,7 +1340,8 @@ From `adventofcode.com/2026/about` and Jamie's 2025 repo:
      (nothing in it changed — widgets render through the existing
      managed-cell path); the declaring cell's own binding shows the
      default in the inspector, which may confuse.
-4. Write-back of cell edits + file watching.
+4. ~~Write-back of cell edits + file watching~~ SHIPPED 2026-12-01 —
+   see "External edits and write-back" above.
 5. Converter from the SON format.
 
 ---

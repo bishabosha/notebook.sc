@@ -21,8 +21,10 @@ their reasoning* and updated as they ship.
 - Run: `./mill server.run [--port 8080] --file <ws>.notebook.sc
   [--cwd <dir>] [--bsp <dir> --bsp-server scala-cli --module <name>]` — `--bsp` compiles a
   scala-cli/Mill project and adds its classpath to cells, e.g. to immediately use the classpath of a project without modifying the build.
-  `--file` also takes a plain `<name>.worksheet.sc`, opened READ-ONLY and
-  split into cells (TODO.md, "Worksheet-script notebook format").
+  `--file` also takes a plain `<name>.worksheet.sc` (created on save if
+  missing), split into cells; saving writes cells back into the script's own
+  text, and `--watch run|reload|off` (default `run`) follows outside edits
+  (TODO.md, "Worksheet-script notebook format").
 - Tests: `./mill kernel.test` / `server.test` / `core.jvm.test` /
   `dataframe.test`. **Run targets individually** — multi-target invocations can
   report suites as "0 total, 1 ignored" (cached/selective); single-target runs
@@ -146,6 +148,14 @@ swap for scon's configured-defaults ReadWriter once a post-0.4.3 release ships.
 scon writes `Some(x)` as bare `x`; enum cases render `(Case = null)`.
 jsoniter enum payloads on the wire look like `{"type":"Code"}`. jsoniter's
 macro **hangs on mutually recursive ADTs** (why `FieldSpec` is a flat enum).
+
+Worksheet scripts (`<name>.worksheet.sc`) are the other workspace format: the
+file stays the user's script. `WorksheetScript.layout/render` map cells to
+spans of the text (untouched text survives a save byte for byte);
+`WorksheetSync.merge` is the cell-level three-way merge between disk and
+unsaved notebook edits (notebook's unsaved cells win, everything else follows
+the disk); `WorksheetWatcher` polls the file. Structural changes reach clients
+as `WsEvent.WorkspaceChanged` (UI re-fetches).
 
 ## Demos & verification workflow
 
