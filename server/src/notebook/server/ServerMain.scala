@@ -117,7 +117,21 @@ object ServerMain:
           cp
         finally session.close()
 
-    val workspace = loadWorkspace(filePath)
+    // a worksheet script is loaded from its text, which the service keeps as
+    // the baseline for write-back and for telling outside edits apart
+    val worksheetText: Option[String] =
+      if !WorksheetScript.isWorksheet(fileName) then None
+      else if Files.isRegularFile(filePath) then Some(Files.readString(filePath, StandardCharsets.UTF_8))
+      else
+        println(s"[server] $fileName does not exist yet — starting empty; saving creates it")
+        Some("")
+    val watchMode = opts.get("watch").map(WorksheetWatcher.parseMode) match
+      case Some(Left(err))   => sys.error(err)
+      case Some(Right(mode)) => mode
+      case None              => WorksheetWatcher.Mode.Run
+    val workspace = worksheetText match
+      case Some(text) => WorksheetScript.load(fileName.stripSuffix(WorksheetScript.Suffix), text)
+      case None       => loadWorkspace(filePath)
 
     println(s"[server] workspace '${workspace.name}' (${workspace.cells.length} cells) from $filePath")
 
@@ -262,7 +276,11 @@ object ServerMain:
 
     val hub = EventHub()
     kernel.onStdout = (id, chunk) => hub.publish(WsEvent.CellStdout(id, chunk))
-    val service = WorkspaceService(filePath, kernel, pc, workspace, onToolchainChanged, hub.publish)
+    val service =
+      WorkspaceService(filePath, kernel, pc, workspace, onToolchainChanged, hub.publish, worksheetText)
+    if worksheetText.isDefined then
+      println(s"[server] worksheet script: saving writes cells back into $fileName; watching it for outside edits (--watch ${watchMode.toString.toLowerCase})")
+      WorksheetWatcher(filePath, service, watchMode).start()
     // cross-cell context for completions/hover/diagnostics comes from sources
     // + the persisted DAG, so it works before anything has been evaluated
     pc.contextProvider = service.probeContext
@@ -365,17 +383,7 @@ object ServerMain:
       .startAndWait()
 
   private def loadWorkspace(filePath: Path): Workspace =
-    val fileName = filePath.getFileName.toString
-    if WorksheetScript.isWorksheet(fileName) then
-      // a plain worksheet script, split into cells; opened read-only (no
-      // seeded welcome cells — there is nowhere to save them)
-      if !Files.isRegularFile(filePath) then sys.error(s"no such worksheet: $filePath")
-      println(s"[server] $fileName is a worksheet script: opened READ-ONLY (edits are not written back)")
-      WorksheetScript.load(
-        fileName.stripSuffix(WorksheetScript.Suffix),
-        Files.readString(filePath, StandardCharsets.UTF_8)
-      )
-    else if Files.isRegularFile(filePath) then
+    if Files.isRegularFile(filePath) then
       WorkspaceFormat.parse(Files.readString(filePath, StandardCharsets.UTF_8)) match
         case Right(ws) => ws
         case Left(err) => sys.error(s"cannot parse $filePath: $err")

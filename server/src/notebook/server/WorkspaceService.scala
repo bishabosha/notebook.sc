@@ -26,7 +26,9 @@ final class WorkspaceService(
       */
     onToolchainChanged: (Vector[String], Option[String], Vector[String]) => Unit = (_, _, _) => (),
     /** server-push sink: cell lifecycle events stream to connected clients */
-    publish: WsEvent => Unit = _ => ()
+    publish: WsEvent => Unit = _ => (),
+    /** for a `.worksheet.sc`: the exact text `initial` was loaded from */
+    worksheetText: Option[String] = None
 ):
 
   private var workspace: Workspace = initial
@@ -51,6 +53,30 @@ final class WorkspaceService(
   private def definitionsIn(source: String): Vector[CellScan.Definition] =
     if definitionScanMemo.size > 512 then definitionScanMemo.clear()
     definitionScanMemo.getOrElseUpdate(source, CellScan.definitions(source))
+  private val refScanMemo = mutable.Map.empty[String, Set[String]]
+  private def refsIn(source: String): Set[String] =
+    if refScanMemo.size > 512 then refScanMemo.clear()
+    refScanMemo.getOrElseUpdate(source, CellScan.refs(source))
+
+  /** Before a cell that is not current in this session evaluates, make sure
+    * the DAG knows what its SOURCE reads: the nearest cell above defining
+    * each name it mentions. Recorded edges only describe the last
+    * evaluation — a cell never run (typed into a new notebook, added by an
+    * outside edit) has none, and one edited since may read new names; either
+    * way running it must first run what it reads from. Over-approximate
+    * (mentions are parse-level); evaluation replaces these with the real
+    * dependencies. Memoized scans keep this off the widget-tick budget.
+    */
+  private def seedDependencies(cid: CellId): Unit =
+    workspace.cell(cid).filter(_.kind == CellKind.Code).foreach { c =>
+      val above = visibleAbove(cid).flatMap(workspace.cell).filter(a => a.kind == CellKind.Code && a.id != cid)
+      val deps = refsIn(c.source).flatMap { name =>
+        above.reverseIterator.find(a => definitionsIn(a.source).exists(_.name == name)).map(_.id)
+      }
+      val known = dag.dependenciesOf(cid)
+      if !deps.subsetOf(known) then dag = dag.withDependencies(cid, known ++ deps)
+    }
+
   private def cellsInNotebookOrder: Vector[Cell] =
     val byId = workspace.cells.iterator.map(c => c.id -> c).toMap
     val laidOut = workspace.layouts.notebook.flatMap(byId.get)
@@ -328,6 +354,7 @@ final class WorkspaceService(
           else if !visiting.add(cid) then false // dependency cycle
           else
             try
+              if !sessionOk.contains(cid) then seedDependencies(cid)
               val depsOk = dag.dependenciesOf(cid).toVector.sorted
                 .forall(dep => ensureEvaluated(dep, force = false))
               importProviders(cid).filterNot(_ == cid).foreach(seedImportsFor)
@@ -524,12 +551,33 @@ final class WorkspaceService(
     val roots = varRoots ++ provenance
     roots.toSet ++ roots.flatMap(dag.transitiveDependents)
 
-  /** A `.worksheet.sc` is opened READ-ONLY in this slice: its text is the
-    * user's script, and rendering the workspace over it would replace it with
-    * SON. Outputs still go to the sidecar cache.
+  // --- worksheet-script notebooks: the file is the user's script ---
+
+  /** A `.worksheet.sc` is never rendered as SON: saving writes each cell
+    * back into the script's own text ([[WorksheetScript.render]]), and the
+    * file may also change under us (an editor) — see [[reloadFromDisk]].
     */
-  private val readOnlySource: Boolean =
+  private val isWorksheet: Boolean =
     WorksheetScript.isWorksheet(filePath.getFileName.toString)
+
+  // the last text notebook and file AGREED on (load, reload or save) …
+  private var diskLayout: WorksheetScript.Layout =
+    WorksheetScript.layout(worksheetText.getOrElse(""))
+  // … and its cells, position by position with diskLayout's spans. Comparing
+  // the workspace against these is what "unsaved notebook edit" means.
+  private var baseCells: Vector[(CellId, String)] =
+    if isWorksheet then initial.cells.filter(_.managedBy.isEmpty).map(c => c.id -> c.source)
+    else Vector.empty
+
+  /** The file text the notebook last agreed with — a watcher compares the
+    * file against this to tell an outside edit from our own save.
+    */
+  def knownDiskText: Option[String] = synchronized {
+    if isWorksheet then Some(diskLayout.text) else None
+  }
+
+  /** The user's own cells (no managed widget cells), in notebook order. */
+  private def userCells: Vector[Cell] = cellsInNotebookOrder.filter(_.managedBy.isEmpty)
 
   /** Widget values from a worksheet's companion state file, by widget name —
     * the starting value of each managed cell as it materializes (managed
@@ -537,7 +585,7 @@ final class WorkspaceService(
     * declaration first evaluates).
     */
   private lazy val companionValues: Map[String, String] =
-    if readOnlySource then WorksheetState.read(filePath) else Map.empty
+    if isWorksheet then WorksheetState.read(filePath) else Map.empty
 
   /** Current value of every value-holding widget, by widget name. */
   private def widgetValues: Vector[(String, String)] =
@@ -549,17 +597,112 @@ final class WorkspaceService(
       yield w.name -> value
     }
 
+  /** Make the workspace's user cells exactly `target` (ids, sources, order),
+    * keeping the identity — outputs, session state, managed widget cells —
+    * of every cell that is still there. Returns the cells that are new or
+    * whose source changed.
+    */
+  private def applyCells(target: Vector[(CellId, String)]): Vector[CellId] =
+    val targetIds = target.map(_._1).toSet
+    val touched = Vector.newBuilder[CellId]
+    userCells.filterNot(c => targetIds(c.id)).foreach { c =>
+      val managed = workspace.cells.filter(_.managedBy.contains(c.id)).map(_.id)
+      // whatever read from a vanished cell lost its dependency edge with
+      // it: those cells need their edges re-seeded and a re-run (the name
+      // may now come from elsewhere — or from nowhere, which is an error
+      // worth showing)
+      touched ++= (c.id +: managed).flatMap(dag.dependentsOf).filter(d => targetIds(d))
+      managed.foreach(dropCell)
+      dropCell(c.id)
+    }
+    var prev: Option[CellId] = None
+    for (id, source) <- target do
+      workspace.cell(id) match
+        case Some(c) =>
+          if c.source != source then
+            applySource(id, source)
+            publish(WsEvent.CellSourceChanged(id, source))
+            touched += id
+        case None =>
+          workspace = workspace.addCell(Cell(id, CellKind.Code, source), prev.map(skipManagedRun))
+          touched += id
+      prev = Some(id)
+    // order: the target's, each cell followed by its managed cells
+    val byId = workspace.cells.iterator.map(c => c.id -> c).toMap
+    val managedOf = cellsInNotebookOrder.filter(_.managedBy.isDefined).groupBy(_.managedBy.get)
+    val ordered = target.flatMap((id, _) => byId.get(id).toVector ++ managedOf.getOrElse(id, Vector.empty))
+    val rest = workspace.cells.filterNot(c => ordered.exists(_.id == c.id))
+    workspace = workspace.copy(
+      cells = ordered ++ rest,
+      layouts = workspace.layouts.copy(notebook = (ordered ++ rest).map(_.id))
+    )
+    // a new or rewritten cell has no (or outdated) recorded dependencies:
+    // seed them from the sources, as at load, so running it first runs what
+    // it reads from. Evaluation replaces them with the real ones.
+    val touchedIds = touched.result().distinct
+    if touchedIds.nonEmpty then
+      val seeded = WorksheetScript.seedEdges(userCells).groupBy(_.from)
+      touchedIds.foreach { id =>
+        val deps = seeded.getOrElse(id, Vector.empty).map(_.to).toSet
+        dag = dag.withDependencies(id, dag.dependenciesOf(id) ++ deps)
+      }
+    syncDeps()
+    refreshStates()
+    touchedIds
+
+  /** Bring the notebook in line with `text`, the worksheet as it now is on
+    * disk, without losing unsaved notebook edits ([[WorksheetSync]]).
+    */
+  private def syncWith(text: String): (Vector[CellId], Vector[CellId]) =
+    val layout = WorksheetScript.layout(text)
+    val mine = userCells.map(c => c.id -> c.source)
+    val notebookOnly = mine.map(_._1).toSet -- baseCells.map(_._1)
+    val theirs = WorksheetScript.assignIds(layout.sources, baseCells, reserved = notebookOnly)
+    val merged = WorksheetSync.merge(baseCells, mine, theirs)
+    diskLayout = layout
+    baseCells = theirs
+    (applyCells(merged.cells), merged.conflicts)
+
+  final case class Reloaded(touched: Vector[CellId], conflicts: Vector[CellId])
+
+  /** The worksheet file was edited outside the notebook: follow it. Cells
+    * the notebook has unsaved edits to are kept (and listed as conflicts
+    * when the disk changed them too). None when `text` is what we already
+    * have.
+    */
+  def reloadFromDisk(text: String): Option[Reloaded] = synchronized {
+    if !isWorksheet || text == diskLayout.text then None
+    else
+      val (touched, conflicts) = syncWith(text)
+      val changed =
+        if touched.isEmpty then "file changed on disk"
+        else s"file changed on disk — ${touched.length} cell(s) updated"
+      val kept =
+        if conflicts.isEmpty then ""
+        else
+          s"; kept the notebook's unsaved version of ${conflicts.mkString(", ")} " +
+            "(saving will overwrite the file's)"
+      publish(WsEvent.WorkspaceChanged(changed + kept))
+      Some(Reloaded(touched, conflicts))
+  }
+
+  /** Re-run cells an outside edit touched, in notebook order; each run
+    * cascades, so a cell an earlier run already re-evaluated is skipped.
+    */
+  def runTouched(ids: Vector[CellId]): Unit =
+    val order = synchronized(cellsInNotebookOrder.map(_.id))
+    order.filter(ids.contains).foreach { id =>
+      val pending = synchronized {
+        workspace.cell(id).exists(_.kind == CellKind.Code)
+          && !(sessionOk.contains(id) && states.get(id).exists(_.status == CellStatus.Ok))
+      }
+      if pending then run(id)
+    }
+
   def save(): SaveResponse = synchronized {
     workspace = workspace.withEdges(dag.edges)
-    if !readOnlySource then
-      Files.writeString(filePath, WorkspaceFormat.render(workspace), StandardCharsets.UTF_8)
-    else
-      // the worksheet's text is never written; what its widgets hold goes
-      // to the companion state file (kept once it exists, so clearing the
-      // last widget also clears its remembered value)
-      val values = widgetValues
-      if values.nonEmpty || Files.exists(WorksheetState.pathFor(filePath)) then
-        WorksheetState.write(filePath, values)
+    if isWorksheet then saveWorksheet()
+    else Files.writeString(filePath, WorkspaceFormat.render(workspace), StandardCharsets.UTF_8)
     Files.createDirectories(cacheDir)
     val hashes = currentHashes
     val volatile = volatileCells
@@ -572,12 +715,50 @@ final class WorkspaceService(
       val path = cacheDir.resolve(s.hash + ".json")
       Files.writeString(path, writeToString(s.copy(status = CellStatus.Cached)), StandardCharsets.UTF_8)
     }
-    val saved =
-      if readOnlySource then
-        s"widget values and output cache only — $filePath is opened read-only, cell edits are NOT written back"
-      else filePath.toString
-    SaveResponse(saved, cacheable.length)
+    SaveResponse(filePath.toString, cacheable.length)
   }
+
+  /** Write the user's cells back into the worksheet's text, and the widget
+    * values to its companion file. Throws (→ "save failed: …") rather than
+    * silently overwrite an outside edit the notebook kept its own version
+    * over.
+    */
+  private def saveWorksheet(): Unit =
+    // 1. never clobber what we have not seen: merge in the file as it is now
+    val onDisk =
+      try Files.readString(filePath, StandardCharsets.UTF_8)
+      catch case NonFatal(_) => diskLayout.text
+    if onDisk != diskLayout.text then
+      val (_, conflicts) = syncWith(onDisk)
+      publish(WsEvent.WorkspaceChanged(""))
+      if conflicts.nonEmpty then
+        throw IllegalStateException(
+          s"the file changed on disk in cells the notebook also edited (${conflicts.mkString(", ")}). " +
+            "Nothing was written; the notebook kept its versions — save again to overwrite the file's."
+        )
+    // 2. a worksheet has no text cells: prose becomes a comment (which, on
+    //    re-reading, belongs to the cell below it)
+    workspace.cells.filter(c => c.kind == CellKind.Text && c.managedBy.isEmpty).foreach { c =>
+      val commented = c.source.linesIterator.map(l => if l.isBlank then "//" else s"// $l").mkString("\n")
+      workspace = workspace.replaceCell(c.copy(kind = CellKind.Code, source = commented))
+    }
+    // 3. write, reusing the file's own text wherever a cell is untouched
+    val cells = userCells.map(c => c.id -> c.source)
+    val text = WorksheetScript.render(diskLayout, baseCells.map(_._1), cells)
+    Files.writeString(filePath, text, StandardCharsets.UTF_8)
+    // 4. agree with what the format makes of that text: an edited cell may
+    //    now be two (a blank line), a widget gets a cell of its own, a
+    //    comment-only cell joins its neighbour. Empty cells were not written
+    //    and stay as the notebook's own.
+    baseCells = cells.filterNot(_._2.isBlank)
+    val before = userCells.map(c => c.id -> c.source)
+    syncWith(text)
+    if userCells.map(c => c.id -> c.source) != before then publish(WsEvent.WorkspaceChanged(""))
+    // 5. volatile state: what the widgets hold (kept once it exists, so
+    //    clearing the last widget also clears its remembered value)
+    val values = widgetValues
+    if values.nonEmpty || Files.exists(WorksheetState.pathFor(filePath)) then
+      WorksheetState.write(filePath, values)
 
   // --- internals ---
 

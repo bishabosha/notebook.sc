@@ -20,8 +20,10 @@ import notebook.core.*
   * level" is decided by the parser, so a blank line inside a definition's
   * body does not split a cell, and neither does one inside a block comment.
   *
-  * This is the READ-ONLY first slice: [[load]] only. Nothing here writes the
-  * file back.
+  * [[load]] / [[layout]] read a worksheet; [[render]] writes cells back into
+  * its text, leaving everything untouched where it was. Reconciling the two
+  * directions (the file edited outside while the notebook has edits of its
+  * own) is [[WorksheetSync]].
   */
 object WorksheetScript:
   val Suffix = ".worksheet.sc"
@@ -48,39 +50,109 @@ object WorksheetScript:
     * nothing is dropped; only the blank lines BETWEEN cells are not part of
     * any cell.
     */
-  def split(text: String): Vector[String] =
+  def split(text: String): Vector[String] = layout(text).sources
+
+  /** Where each cell sits in a worksheet's text: `spans(i)` is the
+    * `[start, end)` of cell `i`, verbatim. Everything outside the spans is
+    * whitespace — the text before the first cell, the separators between
+    * cells, the text after the last — and is exactly what [[render]] puts
+    * back, so an untouched cell and its surroundings survive a save byte for
+    * byte.
+    */
+  final case class Layout(text: String, spans: Vector[(Int, Int)]):
+    def sources: Vector[String] = spans.map((s, e) => text.substring(s, e))
+    def prefix: String = spans.headOption.fold("")((s, _) => text.substring(0, s))
+    def suffix: String = spans.lastOption.fold("")((_, e) => text.substring(e))
+    /** The whitespace between cell `i` and cell `i + 1`. */
+    def separator(i: Int): String = text.substring(spans(i)._2, spans(i + 1)._1)
+
+  def layout(text: String): Layout =
     val stmts = statements(text)
     val spans = stmts.map(st => (st.start, st.end))
-    if spans.isEmpty then
-      // nothing parsed as a statement (empty, comment-only, or unparseable):
-      // keep the text as one cell so its diagnostics show up in the notebook
-      if text.isBlank then Vector.empty else Vector(text.trim)
-    else
-      // cut points: the text is partitioned into pieces, each owning >= 1 statement
-      val pieces = Vector.newBuilder[String]
-      var pieceStart = 0
-      // a leading comment/directive block, separated from the first
-      // statement by a blank line, is a cell of its own (the `//> using`
-      // header)
-      val lead = text.substring(0, spans.head._1)
-      lastBlankRun(lead).foreach { (from, until) =>
-        if !lead.substring(0, from).isBlank then
-          pieces += lead.substring(0, from)
-          pieceStart = until
-      }
-      for i <- 0 until spans.length - 1 do
-        val gapStart = spans(i)._2
-        val gap = text.substring(gapStart, spans(i + 1)._1)
-        // a widget statement is always a cell of its own, blank line or not
-        val forced = stmts(i).isWidget || stmts(i + 1).isWidget
-        firstBlankRun(gap).orElse(if forced then Some(lineBreak(gap)) else None).foreach { (from, until) =>
-          // before the blank line: trailing comments of the group above;
-          // after it: leading comments of the group below
-          pieces += text.substring(pieceStart, gapStart + from)
-          pieceStart = gapStart + until
+    val pieces: Vector[(Int, Int)] =
+      if spans.isEmpty then
+        // nothing parsed as a statement (empty, comment-only, or
+        // unparseable): keep the text as one cell so its diagnostics show
+        // up in the notebook
+        Vector((0, text.length))
+      else
+        // cut points: the text is partitioned into pieces, each owning >= 1 statement
+        val out = Vector.newBuilder[(Int, Int)]
+        var pieceStart = 0
+        // a leading comment/directive block, separated from the first
+        // statement by a blank line, is a cell of its own (the `//> using`
+        // header)
+        val lead = text.substring(0, spans.head._1)
+        lastBlankRun(lead).foreach { (from, until) =>
+          if !lead.substring(0, from).isBlank then
+            out += ((0, from))
+            pieceStart = until
         }
-      pieces += text.substring(pieceStart)
-      pieces.result().map(trimBlankEdges).filter(_.nonEmpty)
+        for i <- 0 until spans.length - 1 do
+          val gapStart = spans(i)._2
+          val gap = text.substring(gapStart, spans(i + 1)._1)
+          // a widget statement is always a cell of its own, blank line or not
+          val forced = stmts(i).isWidget || stmts(i + 1).isWidget
+          firstBlankRun(gap).orElse(if forced then Some(lineBreak(gap)) else None).foreach { (from, until) =>
+            // before the blank line: trailing comments of the group above;
+            // after it: leading comments of the group below
+            out += ((pieceStart, gapStart + from))
+            pieceStart = gapStart + until
+          }
+        // a comment block after the last statement, separated from it by a
+        // blank line, is a cell of its own too (the mirror of the header)
+        val tailStart = spans.last._2
+        firstBlankRun(text.substring(tailStart)) match
+          case Some((from, until)) if !text.substring(tailStart + until).isBlank =>
+            out += ((pieceStart, tailStart + from))
+            out += ((tailStart + until, text.length))
+          case _ => out += ((pieceStart, text.length))
+        out.result()
+    Layout(text, pieces.flatMap(trimBlankEdges(text, _)))
+
+  /** A worksheet's text for `cells` (in order), reusing as much of `base`'s
+    * text as still applies. `baseIds` names `base`'s cells, position by
+    * position.
+    *
+    * Between two cells that were neighbours in `base` the original separator
+    * is kept (so are the text before the first cell and after the last);
+    * anywhere else — a new cell, a moved one, a removed neighbour — cells are
+    * separated by one blank line, the format's own rule. A cell's own text is
+    * written verbatim. Cells with nothing in them are not written: an empty
+    * cell has no representation in a worksheet.
+    */
+  def render(base: Layout, baseIds: Vector[CellId], cells: Vector[(CellId, String)]): String =
+    val written = cells.filterNot(_._2.isBlank)
+    if written.isEmpty then ""
+    else
+      val basePos = baseIds.zipWithIndex.toMap
+      val baseSources = base.sources
+      def unchanged(id: CellId, source: String): Boolean =
+        basePos.get(id).exists(i => baseSources.lift(i).contains(source))
+      val out = StringBuilder()
+      out ++= (if basePos.get(written.head._1).contains(0) then base.prefix else "")
+      for ((id, source), i) <- written.zipWithIndex do
+        out ++= source
+        written.lift(i + 1) match
+          case Some((nextId, nextSource)) =>
+            val original =
+              for
+                a <- basePos.get(id)
+                b <- basePos.get(nextId)
+                if b == a + 1
+              yield base.separator(a)
+            out ++= (original match
+              // a separator with no line break (`a; b`, or a lifted widget's
+              // neighbour on the same line) only holds while both sides
+              // are as they were — an edit could end in a line comment
+              case Some(sep) if sep.contains('\n') || (unchanged(id, source) && unchanged(nextId, nextSource)) => sep
+              case Some(_) => "\n"
+              case None    => "\n\n"
+            )
+          case None =>
+            val last = basePos.get(id).contains(baseIds.length - 1)
+            out ++= (if last then base.suffix else "\n")
+      out.result()
 
   /** Initial edges, from sources alone: a cell depends on the NEAREST cell
     * above it that defines a name it mentions (notebook-order scoping).
@@ -105,13 +177,63 @@ object WorksheetScript:
     * defines, else its 1-based position (`c<n>`); made unique by suffixing.
     */
   def assignIds(sources: Vector[String]): Vector[(CellId, String)] =
-    val used = mutable.Set.empty[String]
-    sources.zipWithIndex.map { (source, i) =>
-      val base = firstDefinedName(source).filter(isPlainIdent).getOrElse(s"c${i + 1}")
-      val id = Iterator.single(base).concat(Iterator.from(2).map(n => s"${base}_$n")).dropWhile(used).next()
-      used += id
-      id -> source
-    }
+    assignIds(sources, Vector.empty)
+
+  /** Ids for the cells of a RE-READ worksheet, so that cells the notebook
+    * already knows keep their identity (and with it their outputs, session
+    * state and managed widget cells):
+    *
+    *  1. a cell whose text is exactly a known cell's keeps that cell's id;
+    *  2. otherwise a cell that defines a name some known cell defines IS
+    *     that cell, edited (first such name in the cell wins) — so adding a
+    *     line above `val input = …` in its cell does not turn it into a
+    *     different cell just because another name now comes first;
+    *  3. otherwise it is new: named after the first name it defines, or
+    *     given a fresh positional id — never one a known cell holds.
+    */
+  def assignIds(
+      sources: Vector[String],
+      known: Vector[(CellId, String)],
+      /** further ids a new cell must not take (cells that exist but are not
+        * candidates for matching — the notebook's own unsaved additions)
+        */
+      reserved: Set[CellId] = Set.empty
+  ): Vector[(CellId, String)] =
+    val claimed = mutable.Set.empty[CellId]
+    val ids = Array.fill[Option[CellId]](sources.length)(None)
+    // 1. exact text
+    for (source, i) <- sources.zipWithIndex do
+      known.find((id, src) => src == source && !claimed(id)).foreach { (id, _) =>
+        claimed += id
+        ids(i) = Some(id)
+      }
+    // 2. a shared defined name
+    val knownDefs = known.map((id, src) => id -> CellScan.defs(src))
+    for (source, i) <- sources.zipWithIndex if ids(i).isEmpty do
+      CellScan
+        .definitions(source)
+        .iterator
+        .flatMap(d => knownDefs.find((id, defs) => defs(d.name) && !claimed(id)).map(_._1))
+        .nextOption()
+        .foreach { id =>
+          claimed += id
+          ids(i) = Some(id)
+        }
+    // 3. new
+    val knownIds = known.map(_._1).toSet
+    for (source, i) <- sources.zipWithIndex if ids(i).isEmpty do
+      val id = firstDefinedName(source).filter(isPlainIdent) match
+        case Some(name) =>
+          Iterator
+            .single(name)
+            .concat(Iterator.from(2).map(n => s"${name}_$n"))
+            .dropWhile(c => claimed(c) || knownIds(c) || reserved(c))
+            .next()
+        case None =>
+          Iterator.from(i + 1).map(n => s"c$n").dropWhile(c => claimed(c) || knownIds(c) || reserved(c)).next()
+      claimed += id
+      ids(i) = Some(id)
+    sources.indices.toVector.map(i => ids(i).get -> sources(i))
 
   // --- parsing ---
 
@@ -248,9 +370,19 @@ object WorksheetScript:
   private def firstBlankRun(gap: String): Option[(Int, Int)] = blankRuns(gap).headOption
   private def lastBlankRun(gap: String): Option[(Int, Int)] = blankRuns(gap).lastOption
 
-  /** Drop leading blank lines and all trailing whitespace, keeping the first
-    * content line's indentation.
+  /** The piece without its leading blank lines and trailing whitespace —
+    * as a sub-span, so the cell's text stays verbatim (indentation of its
+    * first line included). None when nothing is left.
     */
-  private def trimBlankEdges(piece: String): String =
-    val lines = piece.linesIterator.toVector.dropWhile(_.isBlank)
-    lines.mkString("\n").stripTrailing
+  private def trimBlankEdges(text: String, piece: (Int, Int)): Option[(Int, Int)] =
+    val (from, until) = piece
+    var end = until
+    while end > from && text.charAt(end - 1).isWhitespace do end -= 1
+    var first = from
+    while first < end && text.charAt(first).isWhitespace do first += 1
+    if first >= end then None
+    else
+      // back up to the start of the first content line
+      var start = first
+      while start > from && text.charAt(start - 1) != '\n' do start -= 1
+      Some((start, end))

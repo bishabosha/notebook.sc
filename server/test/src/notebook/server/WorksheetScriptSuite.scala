@@ -199,3 +199,120 @@ class WorksheetScriptSuite extends munit.FunSuite:
     assertEquals(split("val a = 1\nval b = slider(1, 10, 4) * 2\nval c = xs.select(1)\n").length, 1)
   }
 
+  // --- write-back ---
+
+  private val sample =
+    """//> using scala 3.8.4
+      |
+      |
+      |val a = 1 // one
+      |val b = select(Seq("x"))
+      |val c = b
+      |
+      |def f(x: Int) =
+      |  val y = x
+      |
+      |  y + 1
+      |
+      |  f(a)   \t
+      |
+      |""".stripMargin
+
+  private def ids(text: String) = WorksheetScript.assignIds(split(text))
+
+  test("rendering untouched cells reproduces the file byte for byte") {
+    for text <- Seq(sample, "val a = 1", "val a = 1\n", "\n\n  val a = 1\n\n\nval b = 2\n\n\n", "val t = text(\"x\"); val u = 1\n") do
+      val layout = WorksheetScript.layout(text)
+      val cells = WorksheetScript.assignIds(layout.sources)
+      assertEquals(WorksheetScript.render(layout, cells.map(_._1), cells), text)
+  }
+
+  test("an edited cell changes only its own text") {
+    val layout = WorksheetScript.layout(sample)
+    val cells = WorksheetScript.assignIds(layout.sources)
+    val edited = cells.map((id, src) => if id == "c" then id -> "val c = b.toUpperCase" else id -> src)
+    assertEquals(
+      WorksheetScript.render(layout, cells.map(_._1), edited),
+      sample.replace("val c = b", "val c = b.toUpperCase")
+    )
+  }
+
+  test("new, removed and moved cells are separated by one blank line") {
+    val text = "val a = 1\n\n\n\nval b = 2\nval w = slider(1, 2, 1)\nval c = 3\n"
+    val layout = WorksheetScript.layout(text)
+    val cells = WorksheetScript.assignIds(layout.sources)
+    val baseIds = cells.map(_._1)
+    assertEquals(baseIds, Vector("a", "b", "w", "c"))
+    val src = cells.toMap
+    // added between a and b
+    assertEquals(
+      WorksheetScript.render(layout, baseIds, Vector("a" -> src("a"), "c9" -> "val n = 9", "b" -> src("b"), "w" -> src("w"), "c" -> src("c"))),
+      "val a = 1\n\nval n = 9\n\nval b = 2\nval w = slider(1, 2, 1)\nval c = 3\n"
+    )
+    // b removed: a and w were not neighbours
+    assertEquals(
+      WorksheetScript.render(layout, baseIds, Vector("a" -> src("a"), "w" -> src("w"), "c" -> src("c"))),
+      "val a = 1\n\nval w = slider(1, 2, 1)\nval c = 3\n"
+    )
+    // last cell removed, empty cell ignored
+    assertEquals(
+      WorksheetScript.render(layout, baseIds, Vector("a" -> src("a"), "e" -> "  ", "b" -> src("b"))),
+      "val a = 1\n\n\n\nval b = 2\n"
+    )
+    assertEquals(WorksheetScript.render(layout, baseIds, Vector.empty), "")
+  }
+
+  test("a same-line separator is not kept next to an edited cell") {
+    val text = "val a = 1; val w = slider(1, 2, 1)\n"
+    val layout = WorksheetScript.layout(text)
+    val cells = WorksheetScript.assignIds(layout.sources)
+    assertEquals(cells.map(_._1), Vector("a", "w"))
+    val edited = Vector("a" -> "val a = 1 // note", cells(1))
+    assertEquals(WorksheetScript.render(layout, cells.map(_._1), edited), "val a = 1 // note\nval w = slider(1, 2, 1)\n")
+  }
+
+  test("re-read cells keep their ids: by text, then by defined name") {
+    val known = ids("println(1)\n\nval a = 1\n\nval b = a\n\na + b\n")
+    assertEquals(known.map(_._1), Vector("c1", "a", "b", "c4"))
+    // a cell inserted at the top shifts positions; b is edited; the expressions are untouched
+    val reread = split("println(0)\n\nprintln(1)\n\nval a = 1\n\nval b = a * 2\n\na + b\n")
+    assertEquals(
+      WorksheetScript.assignIds(reread, known).map(_._1),
+      Vector("c2", "c1", "a", "b", "c4")
+    )
+  }
+
+  test("a new unnamed cell never takes a known or reserved id") {
+    val known = Vector("c1" -> "println(1)", "c2" -> "println(2)")
+    assertEquals(
+      WorksheetScript.assignIds(Vector("println(3)", "println(2)"), known, reserved = Set("c3")).map(_._1),
+      Vector("c4", "c2")
+    )
+  }
+
+  test("a cell keeps its id when another name is put first in it, or it is split") {
+    val known = ids("val input = read()\n\nval a = 1\nval b = 2\n")
+    assertEquals(known.map(_._1), Vector("input", "a"))
+    // a line added above `val input`
+    assertEquals(
+      WorksheetScript.assignIds(split("val extra = 7\nval input = read()\n\nval a = 1\nval b = 2\n"), known).map(_._1),
+      Vector("input", "a")
+    )
+    // the second cell split in two: the first half is still that cell
+    assertEquals(
+      WorksheetScript.assignIds(split("val input = read()\n\nval a = 1\n\nval b = 2\n"), known).map(_._1),
+      Vector("input", "a", "b")
+    )
+    // a renamed definition is a new cell, and never reuses a known id
+    assertEquals(
+      WorksheetScript.assignIds(split("val input2 = read()\n\nval a = 1\nval b = 2\n"), known).map(_._1),
+      Vector("input2", "a")
+    )
+  }
+
+  test("a trailing comment block after a blank line is its own cell") {
+    assertEquals(split("val a = 1\n\n// a note\n// in prose\n"), Vector("val a = 1", "// a note\n// in prose"))
+    assertEquals(split("val a = 1 // same line\n// next line\n"), Vector("val a = 1 // same line\n// next line"))
+    assertEquals(split("val a = 1\n\n\n"), Vector("val a = 1"))
+  }
+
