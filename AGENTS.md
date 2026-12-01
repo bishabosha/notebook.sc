@@ -12,13 +12,17 @@ their reasoning* and updated as they ship.
 ## Build / run / test
 
 - Mill 1.1.8 (`./mill`), Scala 3.8.4. Modules: `core` (cross JVM/JS: model,
-  protocol, display ADT) · `dataframe` (vendored dataframe-nt, also a
+  protocol, display ADT) · `api` (`notebook-api`: the dependency-free library
+  worksheet scripts import; widgets that are plain defaults outside the
+  kernel) · `dataframe` (vendored dataframe-nt, also a
   PublishModule) · `kernel` (compiler + evaluation subprocess) · `server`
   (HTTP/WS, presentation compiler, workspace store) · `ui` (Laminar, ScalaJS) ·
   `dist` (assembly jar).
 - Run: `./mill server.run [--port 8080] --file <ws>.notebook.sc
-  [--bsp <dir> --bsp-server scala-cli --module <name>]` — `--bsp` compiles a
+  [--cwd <dir>] [--bsp <dir> --bsp-server scala-cli --module <name>]` — `--bsp` compiles a
   scala-cli/Mill project and adds its classpath to cells, e.g. to immediately use the classpath of a project without modifying the build.
+  `--file` also takes a plain `<name>.worksheet.sc`, opened READ-ONLY and
+  split into cells (TODO.md, "Worksheet-script notebook format").
 - Tests: `./mill kernel.test` / `server.test` / `core.jvm.test` /
   `dataframe.test`. **Run targets individually** — multi-target invocations can
   report suites as "0 total, 1 ignored" (cached/selective); single-target runs
@@ -46,7 +50,10 @@ Essentials:
   cells via implicit search; imports harvested post-typer as source text and
   re-typed at injection). No textual `import Cell_X.{...}` splicing.
 - **Notebook-order scoping**: a binding/import is visible only to cells BELOW
-  its definer. `Eval` carries the visible-above cell set; nearest-above wins.
+  its definer. `Eval` carries the visible-above cell set; nearest-above wins
+  in the kernel — but the SERVER rejects a name defined by two cells
+  (`DuplicateNames`, 2026-12-01: the lower definer fails at run time, both
+  get an editor error), so shadowing no longer reaches the kernel.
 - **Two verdicts per cell per cascade**: re-run (dataflow, the DAG rule) and
   recompile (API-hash driven). A widget tick recompiles zero dependents
   (dependent tick ~1ms; the finance dashboard's currency cascade ~50ms
@@ -57,8 +64,10 @@ Essentials:
 - The trailing expression is captured as `val __result = ( … )` — a trailing
   **assignment is deliberately not captured** (`(x = 47)` parses as a named
   tuple).
-- Kernel ↔ server protocol: JSON-RPC over stdio (`KernelProtocol`), kernel cwd
-  = the workspace file's directory (cells' relative paths resolve there).
+- Kernel ↔ server protocol: JSON-RPC over stdio (`KernelProtocol`). Kernel cwd
+  (where cells' relative paths resolve): `--cwd` if given, else the workspace
+  file's directory for a SON notebook, or the server's start directory for a
+  worksheet script (under `./mill server.run` that is this repo's root).
 
 ## Smart cells: widgets, forms, reactive vars
 
@@ -83,6 +92,13 @@ value, keeping it off the drag path.
   is ONE transaction over the root set {managed cell, owner}; intent
   SetWidgets bypass the drainer echo-skip; provenance-consulting cells are
   cache-volatile. Details + the bugs that shaped this: TODO §2, 2026-08-31.
+- `notebook.api.select/text/slider` (worksheet scripts): `val n = slider(…)`
+  returns its default; in the kernel it also registers a widget named after
+  the cell's one val, and the managed cell `<cell>--n` (same name, right
+  below) SHADOWS the declaration for cells further down. That pair is the
+  only sanctioned duplicate name. A worksheet's widget values persist in
+  `<file>.worksheet.sc.state` (SON), never in the script. TODO.md,
+  "Worksheet-script notebook format", step 3.
 - `Vars.reactive(name, init)` returns a typed `ReactiveVar[A]` handle
   (in-memory store, macro-captured type spliced into the managed source).
   **Readers use the exported binding; writers read through the handle**

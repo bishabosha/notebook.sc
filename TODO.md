@@ -42,10 +42,13 @@ the priorities; 2026-08-31: inspector follow-up batch queued, see item 5):**
    watches window riding on persistence. Details + reasoning in §7's
    follow-up list.
 
-6. **Worksheet-script notebook format** (design 2026-12-01, UNBUILT) — a
-   notebook is a plain `.worksheet.sc` that also runs under scala-cli and
-   standard worksheet tools; driven by the Advent of Code use case. See
-   the dedicated section below; first slice is a read-only loader.
+6. **Worksheet-script notebook format** (design 2026-12-01; read-only
+   loader SHIPPED same day, rest unbuilt) — a notebook is a plain
+   `.worksheet.sc` that also runs under scala-cli and standard worksheet
+   tools; driven by the Advent of Code use case. See the dedicated
+   section below. Also shipped: the duplicate-name error (both formats),
+   `--cwd`, and `notebook.api` widgets with the companion state file.
+   Next: write-back of cell edits + file watching (staging step 4).
 
 Also unblocked: **persistent reactive vars** need only scon `ReadWriter`
 (encode the value as a SON literal in the managed cell's source) — the
@@ -921,8 +924,11 @@ needs the public demo.
 
 ## Worksheet-script notebook format — a notebook IS a `.worksheet.sc` (design 2026-12-01)
 
-**Status:** design only, nothing built. Decisions marked DECIDED are
-Jamie's; the rest are recommendations or open.
+**Status:** staging steps 1–3 (read-only loader, duplicate-name error,
+`notebook.api` widgets + companion state file) and `--cwd` shipped
+2026-12-01; write-back, file watching and the converter are design
+only. Decisions marked DECIDED are Jamie's; the rest are
+recommendations or open.
 
 ### What prompted it
 
@@ -1009,13 +1015,43 @@ REPL-based evaluator lets the later one shadow. The only portable subset
 is "no duplicates". Applying it to the SON format too keeps one scoping
 rule across the project rather than a per-format one.
 
-This CHANGES current behaviour: today "nearest-above wins" lets a lower
-cell shadow an upper one. Work implied: a diagnostic naming both cells
-(kernel-side and in `PcService`/`CellScan`), covering managed-cell
-exports too (a widget name colliding with a definition). OPEN: names
-brought in by imports — proposal is to leave those to Scala's own
-shadowing rules, since a script behaves that way too. Check existing
-demos and tests for reliance on shadowing before flipping it.
+This CHANGES earlier behaviour, where "nearest-above wins" let a lower
+cell shadow an upper one. OPEN: names brought in by imports — proposal
+is to leave those to Scala's own shadowing rules, since a script
+behaves that way too.
+
+SHIPPED 2026-12-01 (`server/DuplicateNames.scala`,
+`CellScan.definitions`, `DuplicateNamesSuite`; proven live over the
+HTTP API). How it works, and the choices made:
+
+- **Enforced server-side, from sources alone** — the server holds every
+  cell's source, so never-run cells are covered too. The kernel is
+  untouched: driven directly it still shadows, and the nearest-above
+  machinery stays (harmless, and still what orders imports).
+- **Run time: the LOWER definer fails**, before reaching the kernel,
+  with an error naming the cell above. The upper definer stays valid.
+- **Editor: an error on the name in BOTH cells** (`/api/diagnostics`),
+  "already defined above in cell X" / "also defined below in cell Y" —
+  either end is a reasonable place to fix it. Checked against the
+  unsaved editor contents.
+- **By plain name, across kinds.** `class A` in one cell and `object A`
+  in another clash (they would silently not be companions), and so do
+  `def f(x: Int)` / `def f(s: String)` in different cells — stricter
+  than a script, which would overload them. Deliberate: one simple
+  rule; split-cell overloads were shadowing before, never overloading.
+- Covered: vals, vars, defs, objects, classes, enums, type aliases,
+  named givens, managed-cell exports (a widget name vs a definition),
+  and pattern-bound variables (`val (a, b) = …` — `CellScan.defs` now
+  sees these too, which also improves probe-context name resolution).
+  Not covered: extension methods; anonymous givens and `val _` define
+  no name.
+- Definition scans are memoized per source: the check consults every
+  cell above on every evaluation and must not cost a widget tick a
+  parse per cell.
+- Audit before flipping: none of the five `demo/` notebooks defined a
+  name twice. Known gap: a cell that becomes a duplicate because a cell
+  ABOVE it was edited keeps its old state until it next runs (the
+  editor diagnostic shows at once).
 
 ### Widgets as ordinary code
 
@@ -1078,20 +1114,21 @@ raised by Jamie:
    source on every interaction, formatters may move the comment, and
    the official format would have to specify the comment grammar.
 
-**Authored vs volatile** is the proposed split: marker comments are
-acceptable for *authored*, rarely-changing metadata (a cell title or
-pinned id — written by the user, or once by the tool), while *volatile*
-state (widget values, layout) goes in the companion file. NOT YET
-DECIDED between 1, 2, or the split.
+**DECIDED 2026-12-01 (Jamie): the authored-vs-volatile split.**
+*Volatile* state (widget values; later layout, pinned watches, collapsed
+cells) goes in the companion file. Marker comments are for *authored*,
+rarely-changing metadata only (a cell title or pinned id — written by
+the user, or once by the tool). Companion file SHIPPED same day (widget
+values) — see staging step 3. Marker-comment SYNTAX is still open;
+nothing needs it yet.
 
-Engine consequence of moving the value out of source: today a managed
-cell's source is `val n: Int = 4`, which is what makes hashing and the
-output cache work unchanged. With the value held as state, either the
-managed cell keeps a *virtual* source built from the state (cache keys
-unchanged), or the widget cell's hash folds in the current value.
-Without one of those, dependents get stale cache hits. `SetWidget`
-becomes "update state + re-run the widget cell" instead of "rewrite
-source + run".
+Engine consequence of moving the value out of source: a managed cell's
+source `val n: Int = 4` is what makes hashing and the output cache work
+unchanged. As built, that is KEPT: the managed cell still exists in the
+live workspace with the value in its source — it is simply not part of
+the worksheet's text, and its value is what the companion file
+persists. So `SetWidget`, hashing, caching and the UI are all
+unchanged.
 
 ### External edits and write-back
 
@@ -1122,11 +1159,23 @@ From `adventofcode.com/2026/about` and Jamie's 2025 repo:
 - Input choice is a `select` over the `inputs/` listing by the
   `<year>_day<NN>[_suffix]` convention. A `Widgets.file` helper would
   only be a nicety.
-- `inputToday()` in his `challenges.scala` is `inline` and resolves the
-  day from the calling source file's name. It works from a cell only if
-  the kernel compiles cells under the worksheet's real path — believed
-  feasible, UNVERIFIED. Real paths would also make diagnostics point
-  into the file.
+- **Kernel working directory** (Jamie, 2026-12-01: it must be settable
+  from where the notebook is started, or by configuration). SHIPPED same
+  day: `--cwd <dir>` sets it; without it a worksheet script uses the
+  directory the server was started from (what the same file sees under
+  `scala-cli run`, so both read the same relative paths), while a SON
+  notebook keeps its own directory (the demos read data files beside
+  them). Proven live: a worksheet in `scala/` read `inputs/…` from the
+  repo root via `os.pwd`. Under `./mill server.run` the start directory
+  is THIS repo's root, so pass `--cwd` in development; the dist jar
+  inherits the shell's directory.
+- `inputToday()` in his `challenges.scala` does not use the working
+  directory: it is `inline` and resolves both the day and the inputs
+  path from the calling SOURCE file (`sourcecode.File`). From a cell
+  that only works if the kernel compiles cells under the worksheet's
+  real path — believed feasible, UNVERIFIED. Until then a worksheet
+  reads `os.pwd / "inputs" / …`. Real paths would also make diagnostics
+  point into the file.
 - Later, not part of the format: a grid display (many puzzles are
   grids; his `Grid` is an opaque `IArray[IArray[Char]]`, so it needs a
   `ValueDisplay` given or a helper, not type detection), and runtime
@@ -1136,12 +1185,92 @@ From `adventofcode.com/2026/about` and Jamie's 2025 repo:
 
 ### Staging
 
-1. **Read-only loader** — open a `.worksheet.sc`, split into cells by
-   the blank-line rule, run it live. No write-back, no widget lifting.
-   Proves cell-splitting and scoping against a real AoC day.
-2. Duplicate-name error, both formats.
-3. `notebook-display-api` artifact with script-mode defaults; widget
-   lifting; state persistence (after the companion/marker decision).
+1. ~~**Read-only loader**~~ SHIPPED 2026-12-01 — `server.run --file
+   <x>.worksheet.sc` opens a worksheet, splits it into cells by the
+   blank-line rule, and runs it live. No write-back, no widget lifting.
+   `server/WorksheetScript.scala` + `WorksheetScriptSuite`. Proven live
+   over the HTTP API on a synthetic AoC-shaped day (directive header,
+   input read from `inputs/`, a `def` with a blank line in its body,
+   `println`, trailing expression): the same file printed the same
+   answer under `scala-cli run`. What it settled:
+   - **Comments** attach to the statement they sit beside; in the gap
+     between two statements, text before the first blank line belongs
+     to the cell above and everything after it to the cell below. A
+     comment/directive block before the first statement, separated by a
+     blank line, is its own (comment-only) cell — the `//> using`
+     header. Blank lines inside block comments do not split.
+   - **Edges must be seeded.** A SON workspace carries the edges of its
+     last evaluation; a worksheet has none, and with an empty DAG
+     running a cell did NOT run the cells above it ("Not found: turns").
+     The loader now seeds parse-level edges (nearest definer above of
+     each mentioned name — over-approximate; real dependencies replace
+     them at first evaluation).
+   - **Save** writes the output cache only and says so in the response
+     ("opened read-only, cell edits are NOT written back") — rendering
+     the workspace over the file would replace the script with SON. UI
+     edits to cells are therefore lost on restart until step 4; the UI
+     itself does not yet mark the notebook read-only.
+   - **Ids from the first defined name** read oddly for multi-definition
+     cells (a cell `val suffix…; val input…` is `suffix`). Fine for now;
+     revisit with the metadata-comment decision.
+   - Not yet checked: a real AoC day from Jamie's repo, and whether
+     cells can compile under the worksheet's real path (`inputToday()`).
+2. ~~Duplicate-name error, both formats~~ SHIPPED 2026-12-01 — see
+   "Duplicate names" above. `--cwd` shipped alongside.
+3. ~~Runtime library with script-mode defaults; widget lifting; state
+   persistence~~ SHIPPED 2026-12-01 for select / text / slider. Proven
+   live over the HTTP API on an AoC-shaped worksheet (a `select` over the
+   `inputs/` listing + a slider): widget changes cascade, save writes the
+   companion file and leaves the worksheet byte-identical, a restart
+   restores the picks, and the same file under `scala-cli run` prints
+   the defaults' answer.
+   - **`api` module → artifact `io.github.bishabosha::notebook-api`
+     0.1.0** (`notebook.api.{select, text, slider}`), dependency-free.
+     Each call returns its normalized default; a host can install a
+     listener (`NotebookHost.install`) and is told each declaration.
+     NOT PUBLISHED — `./mill api.publishLocal` is Jamie's call, as are
+     the coordinates. Until then scala-cli needs `--jar`. Display types
+     have not moved here yet (the `notebook-display-api` TODO stands).
+   - **The kernel is the host.** A declaration is named after the
+     cell's one top-level val and reported like any `Widgets.*`
+     registration, so the EXISTING managed-cell machinery does the rest:
+     `val file = select(…)` (cell `file`) gets a managed cell
+     `file--file` with source `val file: String = "…"` right below it.
+   - **The shadow pair.** Declaration and managed cell define the SAME
+     name; the managed cell, being nearest above, is what cells below
+     see. So the declarer still never holds the live value (it is off
+     the drag path, as with `Widgets.*`), and no kernel, protocol or UI
+     change was needed. The pair is the one sanctioned duplicate name
+     (`DuplicateNames`), and a probe never inlines a declaration beside
+     its managed cell (`ProbeContext` — it would double-define).
+   - **A widget must be alone in its cell.** Other statements in the
+     declaring cell would see only the default, so the loader lifts
+     `val x = select|text|slider(…)` (bare or `api.`-qualified) into its
+     own cell regardless of blank lines. That is a syntactic guess —
+     harmless when wrong (an unrelated `select(…)` just gets its own
+     cell). A widget that still shares a cell (possible in the SON
+     format) is inert and the cell carries a warning saying so.
+   - **`//> using dep …notebook-api…` is host-provided**: the server
+     never resolves it (the kernel's copy is the live one), which also
+     lets a worksheet open before the artifact is published.
+   - **Companion file `<file>.worksheet.sc.state`** — SON,
+     `(widgets = Vector((name = …, value = …)))`, written on save, read
+     when a managed cell first materializes (invalid values fall back to
+     the default).
+   - Fixes this forced, all general: (a) evaluating a cell now also
+     brings up its managed cells — a reader reached first would
+     otherwise bind the declaration's default and never hear a change;
+     (b) when evaluation corrects a cell's edges, its result is stored
+     under the NEW hash — the mid-run `refreshStates` in widget
+     reconciliation was marking just-evaluated cells Stale; (c) a
+     changed declaration keeps the current value when it is still valid
+     and the default is unchanged — a `select` over a directory listing
+     gains a file and the pick survives (it used to reset).
+   - Not done: buttons and forms in `notebook.api` (script-mode meaning
+     still open); the UI was not looked at in a browser this round
+     (nothing in it changed — widgets render through the existing
+     managed-cell path); the declaring cell's own binding shows the
+     default in the inspector, which may confuse.
 4. Write-back of cell edits + file watching.
 5. Converter from the SON format.
 
