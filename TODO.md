@@ -1390,6 +1390,69 @@ removes the floor for *changed* cells too.
   a resident mode (would need a small reflective shim around a REPL-like
   driver inside the isolated classloader).
 
+### Evaluated: the upstream worksheet interface (scala/scala3#27007) — NOT adopted as the engine (2026-12-01)
+
+scala/scala3#27007 (merged 2026-11-23, labelled `needs-minor-release`, so
+not in 3.8.x — presumably 3.9, unconfirmed) adds a standard worksheet
+evaluator built on the REPL: a Java interface
+`dotty.tools.repl.worksheet.interfaces.WorksheetEvaluator` in
+`scala3-interfaces`, implemented in the `repl` module and discovered via
+`ServiceLoader`. `evaluate(filename, text)` returns statements
+(`position`, `summary`, `details` strings) plus diagnostics; there is
+`cancel()`, and `withClasspath` / `withScalacOptions` / `withScreenWidth`.
+Assessed from reading the merged source (commit `3d7dd23`); nothing was run.
+
+Why it is not a basis for the kernel engine:
+
+- **Linear, append-only incrementality.** The session is reused only when
+  the new text is the old text plus a suffix; any other edit discards it
+  and re-runs everything, side effects included. The kernel re-runs only
+  dataflow dependents and recompiles only on API-hash change.
+- **String outputs only.** Results are REPL-rendered text fitted to a
+  screen width — no value, symbol or type to hang `DisplayValue`,
+  `ValueDisplay`, `Inspect.of`, table paging or charts on.
+- **No compiler access.** `MemberExtraction` as a phase, API hashing,
+  notebook-order scoping and import harvesting need trees and contexts;
+  the implementation is all `private[worksheet]`, over `ReplCompiler`
+  with a linear `objectIndex` — the generation-numbered model dropped on
+  2026-08-22.
+- **One worksheet per evaluator.** A single session slot; `filename` is
+  an identity check, not a key, so alternating two filenames re-runs each
+  from the top. Several worksheets = several evaluators, each a full
+  resident compiler, with no bindings shared between them. So "one cell =
+  one worksheet" is not a way round the linear model. (Thread-safety of
+  running several evaluators concurrently was not checked.)
+- Widgets, reactive vars and press transactions rely on re-running one
+  stable `Cell_<id>` in isolation, which a prefix-append session cannot
+  express.
+
+Where it could still be useful:
+
+- **Not as the `//> using scala` path by default.** It looks like the
+  "reflective shim around a REPL-like driver" wished for under Fix 2, but
+  `CompilerBridge` already serves every version with the full feature set
+  (cold per compile); routing newer versions through the interface would
+  make them LOSE the DAG, widgets and rich outputs relative to older
+  ones. The fix for the bridge's cold cost that keeps everything is a
+  resident compiler instance inside the isolated loader — needs nothing
+  from this PR.
+- **An explicit, opt-in "plain worksheet" mode**, if interop with other
+  worksheet tooling is ever wanted. Select by capability, not version
+  range: `ServiceLoader.load(WorksheetEvaluator, loader)` on the isolated
+  loader (handles nightlies/RCs/backports); error naming the minimum
+  version when absent. Wiring needed: `DepResolver.scalaCompiler` must
+  also resolve the REPL artifact, and `CompilerBridge`'s parent loader
+  must share `dotty.tools.repl.worksheet.interfaces.*` (or the kernel
+  calls it reflectively — the kernel's own interfaces jar lacks the
+  package until it builds against a release that has it).
+- **Cancellation technique worth studying.** It stops running code via
+  `ReplBytecodeInstrumentation.setStopFlag` (a bytecode-instrumented stop
+  flag), not only thread interrupt — would catch tight CPU loops, and
+  might avoid discarding the resident compiler state on cancel.
+- **Export target.** For the "graduate to scala-cli" thread, a notebook
+  flattened to a linear `.worksheet.sc` would run under any tool speaking
+  this interface.
+
 ### Non-goals / notes
 
 - JIT warmup already softens repeat compiles slightly but cannot remove the
