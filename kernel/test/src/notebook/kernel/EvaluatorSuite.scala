@@ -760,3 +760,37 @@ class EvaluatorSuite extends munit.FunSuite:
         assertEquals(ev.display.map(_.toString.contains("14")), Some(true), ev.display)
         assertEquals(ev.dependsOn, Vector("lvl--level"))
       case other => fail(s"unexpected: $other")
+
+  test("reading a var through its handle is reported: get reads, updated observes, peek neither"):
+    evaluator.eval("rvDecl", "val gauge2 = notebook.kernel.Vars.reactive(\"gauge2\", 5)")
+    evaluator.eval("rvGet", "val a = gauge2.get + 1", visible = Vector("rvDecl")) match
+      case ev: Evaluated =>
+        assertEquals(ev.bindings.map(_.display), Vector(DisplayValue.Atom("Int", "6")))
+        assertEquals((ev.varReads, ev.varObserves, ev.varTouches), (Vector("gauge2"), Vector.empty, Vector.empty))
+      case other => fail(s"unexpected: $other")
+    evaluator.eval("rvPeek", "val b = gauge2.peek", visible = Vector("rvDecl")) match
+      case ev: Evaluated => assertEquals((ev.varReads, ev.varObserves), (Vector.empty, Vector.empty))
+      case other         => fail(s"unexpected: $other")
+    // not part of a write to the var: nothing to observe, but the question is recorded
+    evaluator.eval("rvObs", "val c = gauge2.updated", visible = Vector("rvDecl")) match
+      case ev: Evaluated =>
+        assertEquals(ev.bindings.map(_.display.toString.contains("None")), Vector(true))
+        assertEquals((ev.varReads, ev.varObserves), (Vector.empty, Vector("gauge2")))
+      case other => fail(s"unexpected: $other")
+    // the transaction of a write to it: the server names the var's managed cell as the trigger
+    EvalContext.setTrigger(Some("rvDecl--gauge2"))
+    try
+      evaluator.eval("rvObs", "val c = gauge2.updated", visible = Vector("rvDecl")) match
+        case ev: Evaluated => assertEquals(ev.bindings.map(_.display.toString.contains("5")), Vector(true), ev.bindings)
+        case other         => fail(s"unexpected: $other")
+    finally EvalContext.setTrigger(None)
+
+  test("a write of an unchanged value is a touch but not a change"):
+    evaluator.eval("rvDecl2", "val gauge3 = notebook.kernel.Vars.reactive(\"gauge3\", 5)")
+    evaluator.eval("rvSame", "gauge3.set(5)", visible = Vector("rvDecl2")) match
+      case ev: Evaluated => assertEquals((ev.varWrites, ev.varTouches), (Vector.empty, Vector("gauge3")))
+      case other         => fail(s"unexpected: $other")
+    evaluator.eval("rvNew", "gauge3.set(6)", visible = Vector("rvDecl2")) match
+      case ev: Evaluated => assertEquals((ev.varWrites, ev.varTouches), (Vector("gauge3"), Vector("gauge3")))
+      case other         => fail(s"unexpected: $other")
+

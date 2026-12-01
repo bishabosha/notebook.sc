@@ -85,6 +85,10 @@ object Widgets:
     def text(name: String, default: String = ""): FormField =
       FormField(name, FieldSpec.TextInput(default))
 
+    /** A multi-line text box — for pasting text whose line breaks matter. */
+    def textArea(name: String, default: String = ""): FormField =
+      FormField(name, FieldSpec.TextArea(default))
+
     def select(name: String, options: Seq[String], default: String = ""): FormField =
       val d =
         if default.nonEmpty && options.contains(default) then default

@@ -444,6 +444,9 @@ final class Evaluator(
     val widgets = WidgetRuntime.end() ++ apiWidgets
     val widgetWrites = WidgetRuntime.endWrites().map(KernelProtocol.WidgetWrite(_, _))
     val varWrites = Vars.endWrites()
+    val varTouches = Vars.endTouches()
+    val varReads = Vars.endReads()
+    val varObserves = Vars.endObserves()
 
     initResult match
       case Left(e) =>
@@ -585,7 +588,8 @@ final class Evaluator(
         KernelResponse.Evaluated(
           id, bindings, display, used, dependsOn, stdout, durationMs, objectName, outDir.toString,
           exports, resultType, compileMs, execMs, widgets, varWrites, widgetWrites,
-          warnings ++ apiWidgetWarnings
+          warnings ++ apiWidgetWarnings,
+          varTouches = varTouches, varReads = varReads, varObserves = varObserves
         )
 
   private def captureOutput[A](onChunk: String => Unit)(body: => A): (A, String) =

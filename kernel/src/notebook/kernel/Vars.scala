@@ -29,12 +29,41 @@ import notebook.core.{Widget, WidgetSpec}
   * Writers referencing the handle binding get a real DAG edge onto the
   * declaring cell, so a fresh session always runs the declaration (seeding
   * the store) before any writer. Reading stays downstream through the
-  * exported value binding — the handle deliberately has no `get`, which is
-  * what keeps the declarer off the update path.
+  * exported value binding, or (stage one of "everything is a reactive var",
+  * TODO.md) through the handle itself, which now has two reads that DO make
+  * the reading cell re-run, and one that does not:
+  *
+  *  - [[get]]     — the value; the cell re-runs when the value CHANGES;
+  *  - [[updated]] — "is this run part of a write to this var, and with what
+  *                  value"; the cell re-runs on EVERY write;
+  *  - [[peek]]    — the value, with no subscription (for writers).
+  *
+  * Which cells re-run is decided by what they actually read while running:
+  * each evaluation reports the vars it read and observed.
   */
-final class ReactiveVar[A] private[kernel] (val name: String):
+final class ReactiveVar[A] private[kernel] (val name: String, cellId: String = ""):
   def set(value: A): Unit = Vars.set(name, value)
   def update(f: A => A): Unit = Vars.update[A](name, f)
+
+  /** The current value. Reading it this way subscribes the cell to the
+    * var's VALUE: it re-runs when a write changes the value (a write of an
+    * equal value does not re-run it).
+    */
+  def get: A = Vars.read[A](name)
+
+  /** `Some(current value)` exactly when this cell is running as part of the
+    * transaction of a write to this var — from any writer, changed value or
+    * not — and `None` on every other run. Asking subscribes the cell to the
+    * var's WRITES: it re-runs on every one.
+    *
+    * {{{
+    * request.updated.foreach(r => save(r))   // act on each write, once
+    * }}}
+    *
+    * A cell that observes a var and then writes it sees its own write as a
+    * further transaction, so it must not write unconditionally.
+    */
+  def updated: Option[A] = Vars.observe[A](name, cellId)
 
   /** The value right now, read from the store WITHOUT a dependency — this
     * cell will NOT re-run when the var changes. This is the read for
@@ -58,6 +87,11 @@ object Vars:
   private val store = mutable.Map.empty[String, Any]
   private val declaredTypes = mutable.Map.empty[String, String]
   private val writeLog = mutable.LinkedHashSet.empty[String]
+  // every write of the current evaluation, changed value or not
+  private val touchLog = mutable.LinkedHashSet.empty[String]
+  // vars the current evaluation read through `get` / asked `updated` of
+  private val readLog = mutable.LinkedHashSet.empty[String]
+  private val observeLog = mutable.LinkedHashSet.empty[String]
 
   /** Declare a reactive var and get its typed write handle. The static type
     * is captured and spliced into the managed cell's source, so downstream
@@ -77,7 +111,20 @@ object Vars:
     val typeChanged = declaredTypes.get(name).exists(_ != tpe)
     if typeChanged || !store.contains(name) then store(name) = init()
     declaredTypes(name) = tpe
-    ReactiveVar[A](name)
+    ReactiveVar[A](name, WidgetRuntime.managedIdFor(name))
+
+  /** [[ReactiveVar.get]]: the value, recording that this evaluation read it. */
+  def read[A](name: String): A =
+    readLog += name
+    get[A](name)
+
+  /** [[ReactiveVar.updated]]: the server threads the var whose write is
+    * being propagated into every evaluation of that transaction, as the
+    * cascade's trigger (the var's managed cell id).
+    */
+  def observe[A](name: String, cellId: String): Option[A] =
+    observeLog += name
+    if cellId.nonEmpty && EvalContext.trigger.contains(cellId) then Some(get[A](name)) else None
 
   /** Read the current value — this is what the managed cell's generated
     * source calls; user cells read the exported binding instead.
@@ -104,20 +151,36 @@ object Vars:
       try store(name) != value
       catch case _: Throwable => true // unequatable values always propagate
     store(name) = value
+    touchLog += name
     if changed then writeLog += name
 
   /** Read-modify-write in one step (`Vars.update[Int]("n", _ + 1)`). */
   def update[A](name: String, f: A => A): Unit =
     set(name, f(get[A](name)))
 
-  private[kernel] def beginWrites(): Unit = writeLog.clear()
+  private[kernel] def beginWrites(): Unit =
+    writeLog.clear()
+    touchLog.clear()
+    readLog.clear()
+    observeLog.clear()
   private[kernel] def endWrites(): Vector[String] =
     val ws = writeLog.toVector
     writeLog.clear()
     ws
+  private def drain(log: mutable.LinkedHashSet[String]): Vector[String] =
+    val names = log.toVector
+    log.clear()
+    names
+  /** every var written by the evaluation just finished, changed or not */
+  private[kernel] def endTouches(): Vector[String] = drain(touchLog)
+  private[kernel] def endReads(): Vector[String] = drain(readLog)
+  private[kernel] def endObserves(): Vector[String] = drain(observeLog)
 
   /** Kernel reset: all session state is gone, including var values. */
   private[kernel] def clear(): Unit =
     store.clear()
     declaredTypes.clear()
     writeLog.clear()
+    touchLog.clear()
+    readLog.clear()
+    observeLog.clear()
