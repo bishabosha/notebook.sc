@@ -22,8 +22,18 @@ object DepResolver:
         Some(coursierapi.Dependency.of(org, artifact, version))
       case _ => None
 
+  /** `notebook-api` is provided by the kernel itself (its copy is the one
+    * that makes widgets live), so a worksheet's `//> using dep` on it — there
+    * for scala-cli and other tools — is not resolved here. This also lets a
+    * worksheet open before the artifact is published anywhere.
+    */
+  def isHostProvided(coord: String): Boolean =
+    coord.split(":").filter(_.nonEmpty).toList match
+      case "io.github.bishabosha" :: "notebook-api" :: _ => true
+      case _                                             => false
+
   def resolve(coords: Seq[String]): Seq[Path] =
-    val deps = coords.flatMap(parse)
+    val deps = coords.filterNot(isHostProvided).flatMap(parse)
     if deps.isEmpty then Seq.empty
     else
       coursierapi.Fetch

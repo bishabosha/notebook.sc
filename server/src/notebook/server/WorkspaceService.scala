@@ -44,6 +44,25 @@ final class WorkspaceService(
   private def importsIn(source: String): Vector[String] =
     if importScanMemo.size > 512 then importScanMemo.clear()
     importScanMemo.getOrElseUpdate(source, CellScan.imports(source))
+  // top-level definitions per source, memoized like the import scan: the
+  // duplicate-name check consults every cell above on EVERY evaluation, and
+  // a widget tick must not pay a parse per cell
+  private val definitionScanMemo = mutable.Map.empty[String, Vector[CellScan.Definition]]
+  private def definitionsIn(source: String): Vector[CellScan.Definition] =
+    if definitionScanMemo.size > 512 then definitionScanMemo.clear()
+    definitionScanMemo.getOrElseUpdate(source, CellScan.definitions(source))
+  private def cellsInNotebookOrder: Vector[Cell] =
+    val byId = workspace.cells.iterator.map(c => c.id -> c).toMap
+    val laidOut = workspace.layouts.notebook.flatMap(byId.get)
+    laidOut ++ workspace.cells.filterNot(c => workspace.layouts.notebook.contains(c.id))
+
+  /** Names `source` (the possibly unsaved contents of cell `id`) defines
+    * that another cell also defines — see [[DuplicateNames]].
+    */
+  def duplicateNames(id: CellId, source: String): Vector[DuplicateNames.Clash] = synchronized {
+    DuplicateNames.clashes(id, source, cellsInNotebookOrder, definitionsIn)
+  }
+
   // --- cancellation bookkeeping, written outside the service lock ---
   // cell the kernel is evaluating right now (kernel-side interrupt target)
   @volatile private var currentEval: Option[CellId] = None
@@ -314,7 +333,17 @@ final class WorkspaceService(
               importProviders(cid).filterNot(_ == cid).foreach(seedImportsFor)
               val declarersOk = !looksLikeVarWriter(cid)
                 || varDeclarers.filterNot(_ == cid).forall(d => ensureEvaluated(d, force = false))
-              depsOk && declarersOk && evalOne(cid)
+              val ok = depsOk && declarersOk && evalOne(cid)
+              // a cell's managed cells are part of what it provides: bring
+              // them up with it. A `notebook.api` widget declaration and its
+              // managed cell export the SAME name, and a reader reached
+              // before the managed cell ever ran would bind the
+              // declaration's default — and then never hear a widget change.
+              if ok then
+                workspace.cells
+                  .filter(m => m.managedBy.contains(cid) && !sessionOk.contains(m.id))
+                  .foreach(m => ensureEvaluated(m.id, force = false))
+              ok
             finally visiting -= cid
 
         // cascade: re-evaluate transitive dependents; the DAG can gain edges
@@ -495,9 +524,42 @@ final class WorkspaceService(
     val roots = varRoots ++ provenance
     roots.toSet ++ roots.flatMap(dag.transitiveDependents)
 
+  /** A `.worksheet.sc` is opened READ-ONLY in this slice: its text is the
+    * user's script, and rendering the workspace over it would replace it with
+    * SON. Outputs still go to the sidecar cache.
+    */
+  private val readOnlySource: Boolean =
+    WorksheetScript.isWorksheet(filePath.getFileName.toString)
+
+  /** Widget values from a worksheet's companion state file, by widget name —
+    * the starting value of each managed cell as it materializes (managed
+    * cells are not in a worksheet's text, so they do not exist until their
+    * declaration first evaluates).
+    */
+  private lazy val companionValues: Map[String, String] =
+    if readOnlySource then WorksheetState.read(filePath) else Map.empty
+
+  /** Current value of every value-holding widget, by widget name. */
+  private def widgetValues: Vector[(String, String)] =
+    cellsInNotebookOrder.flatMap { c =>
+      for
+        w <- c.widget
+        if c.managedBy.isDefined
+        value <- WidgetSpec.parseValue(w.name, w.spec, c.source)
+      yield w.name -> value
+    }
+
   def save(): SaveResponse = synchronized {
     workspace = workspace.withEdges(dag.edges)
-    Files.writeString(filePath, WorkspaceFormat.render(workspace), StandardCharsets.UTF_8)
+    if !readOnlySource then
+      Files.writeString(filePath, WorkspaceFormat.render(workspace), StandardCharsets.UTF_8)
+    else
+      // the worksheet's text is never written; what its widgets hold goes
+      // to the companion state file (kept once it exists, so clearing the
+      // last widget also clears its remembered value)
+      val values = widgetValues
+      if values.nonEmpty || Files.exists(WorksheetState.pathFor(filePath)) then
+        WorksheetState.write(filePath, values)
     Files.createDirectories(cacheDir)
     val hashes = currentHashes
     val volatile = volatileCells
@@ -510,7 +572,11 @@ final class WorkspaceService(
       val path = cacheDir.resolve(s.hash + ".json")
       Files.writeString(path, writeToString(s.copy(status = CellStatus.Cached)), StandardCharsets.UTF_8)
     }
-    SaveResponse(filePath.toString, cacheable.length)
+    val saved =
+      if readOnlySource then
+        s"widget values and output cache only — $filePath is opened read-only, cell edits are NOT written back"
+      else filePath.toString
+    SaveResponse(saved, cacheable.length)
   }
 
   // --- internals ---
@@ -525,7 +591,8 @@ final class WorkspaceService(
 
   private def evalCell(cell: Cell): Boolean =
     val cid = cell.id
-    val hash = currentHashes.getOrElse(cid, "")
+    val hashBeforeEval = currentHashes.getOrElse(cid, "")
+    val hash = hashBeforeEval
     cell.kind match
       case CellKind.Text =>
         setState(
@@ -541,6 +608,16 @@ final class WorkspaceService(
           setState(CellState(cid, CellStatus.Error, hash, None, Vector.empty, "", Some("cancelled"), 0L))
           sessionOk -= cid
           return false
+        // a name may be defined by only one cell: the LOWER definer fails,
+        // without reaching the kernel (which would let it shadow)
+        DuplicateNames.runError(
+          DuplicateNames.clashes(cid, cell.source, cellsInNotebookOrder, definitionsIn)
+        ) match
+          case Some(error) =>
+            setState(CellState(cid, CellStatus.Error, hash, None, Vector.empty, "", Some(error), 0L))
+            sessionOk -= cid
+            return false
+          case None => ()
         // flip to Running first so push clients (and late GET /workspace) see
         // the in-flight cell; previous output stays visible until the result
         val prev = states.getOrElse(cid, CellState.idle(cid, hash))
@@ -565,7 +642,17 @@ final class WorkspaceService(
               )
             )
             val varDeclarers = writtenVarCells.flatMap(_.managedBy).filterNot(_ == cid)
+            val depsBefore = dag.dependenciesOf(cid)
             dag = dag.withDependencies(cid, ev.dependsOn.toSet ++ cell.managedBy ++ varDeclarers)
+            // the hash chains dependency hashes, so when evaluation corrects
+            // this cell's edges (a worksheet's seeded edges; a reader moving
+            // from a widget's declaration to its managed cell) the result
+            // belongs under the NEW hash. Left under the old one, the next
+            // mid-run refreshStates (widget reconciliation) would mark this
+            // just-evaluated cell Stale.
+            val hash =
+              if dag.dependenciesOf(cid) == depsBefore then hashBeforeEval
+              else currentHashes.getOrElse(cid, hashBeforeEval)
             reconcileWidgets(cell, ev.widgets)
             if ev.varWrites.nonEmpty then
               writtenVarCells.map(_.id).filterNot(_ == cid).foreach { w =>
@@ -633,7 +720,16 @@ final class WorkspaceService(
       workspace.cell(wid) match
         case Some(c) =>
           val specChanged = !c.widget.map(_.spec).contains(w.spec)
-          if specChanged then
+          // a changed declaration resets the value to its default — except
+          // when only the CHOICES moved under a value that is still valid
+          // and the default itself is unchanged (a select over a directory
+          // listing gains a file: the current pick must survive)
+          val keepsValue = c.widget.exists { old =>
+            WidgetSpec.defaultValue(old.spec) == WidgetSpec.defaultValue(w.spec)
+              && WidgetSpec.parseValue(old.name, old.spec, c.source).exists(WidgetSpec.validate(w.spec, _))
+              && old.spec.ordinal == w.spec.ordinal
+          }
+          if specChanged && !keepsValue then
             val reset = WidgetSpec.sourceFor(w.name, w.spec, WidgetSpec.defaultValue(w.spec))
             applySource(wid, reset)
             publish(WsEvent.CellSourceChanged(wid, reset))
@@ -641,11 +737,16 @@ final class WorkspaceService(
             workspace.cell(wid).get.copy(widget = Some(w), registeredUnder = Some(ownerHash))
           )
         case None =>
+          // a worksheet's companion file remembers what was last chosen
+          val initial = companionValues
+            .get(w.name)
+            .filter(WidgetSpec.validate(w.spec, _))
+            .getOrElse(WidgetSpec.defaultValue(w.spec))
           workspace = workspace.addCell(
             Cell(
               wid,
               CellKind.Code,
-              WidgetSpec.sourceFor(w.name, w.spec, WidgetSpec.defaultValue(w.spec)),
+              WidgetSpec.sourceFor(w.name, w.spec, initial),
               managedBy = Some(owner.id),
               widget = Some(w),
               registeredUnder = Some(ownerHash)

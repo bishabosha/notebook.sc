@@ -90,10 +90,23 @@ private[server] object ProbeContext:
             changed = true
         }
 
+    // a `notebook.api` widget declaration (`val n = slider(…)`) and its
+    // managed cell (`val n: Int = 7`) define the same name; inlining both
+    // into one probe would be a double definition. The managed cell is the
+    // one cells below actually see, so its declaration is left out whenever
+    // the managed cell is in the probe (or IS the cell being probed).
+    val shadowedOwners: Set[CellId] = cells.iterator
+      .filter(m => m.id == id || included(m.id))
+      .flatMap { m =>
+        val managedDefs = if m.id == id then ownDefs else defsBy.getOrElse(m.id, Set.empty)
+        m.managedBy.filter(owner => defsBy.get(owner).exists(_.exists(managedDefs)))
+      }
+      .toSet
+
     // full source for inlined cells; import clauses alone for every other
     // cell above — both at their notebook position
     ordered.filter(c => posOf(c.id) < myPos).flatMap { c =>
-      if included(c.id) then Some(c.source)
+      if included(c.id) && !shadowedOwners(c.id) then Some(c.source)
       else
         val imports = CellScan.imports(c.source)
         if imports.isEmpty then None else Some(imports.mkString("\n"))

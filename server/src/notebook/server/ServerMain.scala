@@ -52,8 +52,27 @@ object ServerMain:
     val opts = parseArgs(args)
     val port = opts.getOrElse("port", "8080").toInt
     val filePath = Paths.get(opts.getOrElse("file", "workspace" + WorkspaceFormat.Suffix)).toAbsolutePath
-    if !filePath.getFileName.toString.endsWith(WorkspaceFormat.Suffix) then
-      sys.error(s"workspace file must end in ${WorkspaceFormat.Suffix}: $filePath")
+    val fileName = filePath.getFileName.toString
+    if !fileName.endsWith(WorkspaceFormat.Suffix) && !WorksheetScript.isWorksheet(fileName) then
+      sys.error(
+        s"workspace file must end in ${WorkspaceFormat.Suffix} or ${WorksheetScript.Suffix}: $filePath"
+      )
+
+    // The kernel's working directory — what cells' relative paths and
+    // `os.pwd` resolve against. `--cwd <dir>` sets it. Otherwise a SON
+    // notebook uses its own directory (project-adjacent workspaces read the
+    // project's data files naturally), while a worksheet script uses the
+    // directory the server was started from: that is what the same file
+    // sees under `scala-cli run`, so both read the same relative paths.
+    val kernelWorkDir: Path = opts.get("cwd") match
+      case Some(dir) =>
+        val p = Paths.get(dir).toAbsolutePath.normalize
+        if !Files.isDirectory(p) then sys.error(s"--cwd is not a directory: $p")
+        p
+      case None =>
+        if WorksheetScript.isWorksheet(fileName) then Paths.get("").toAbsolutePath
+        else Option(filePath.getParent).getOrElse(Paths.get("").toAbsolutePath)
+    println(s"[server] kernel working directory: $kernelWorkDir")
 
     // --bsp <dir>: discover the build server, pick a module (via --module or an
     // interactive prompt), and add its classpath to the workspace
@@ -190,7 +209,7 @@ object ServerMain:
         depsClasspath,
         initialCompilerJars.getOrElse(Nil),
         initialOpts,
-        workDir = Option(filePath.getParent)
+        workDir = Some(kernelWorkDir)
       )
     sys.addShutdownHook(kernel.close())
 
@@ -262,6 +281,7 @@ object ServerMain:
         Right(
           compilerDiags.copy(items =
             compilerDiags.items
+              ++ DuplicateNames.diagnostics(service.duplicateNames(r.id, r.source))
               ++ DepWarnings.check(r.source, ScalaVersion)
               ++ DirectiveDiagnostics.check(r.source, status.scalaError, status.depsError)
           )
@@ -345,7 +365,17 @@ object ServerMain:
       .startAndWait()
 
   private def loadWorkspace(filePath: Path): Workspace =
-    if Files.isRegularFile(filePath) then
+    val fileName = filePath.getFileName.toString
+    if WorksheetScript.isWorksheet(fileName) then
+      // a plain worksheet script, split into cells; opened read-only (no
+      // seeded welcome cells — there is nowhere to save them)
+      if !Files.isRegularFile(filePath) then sys.error(s"no such worksheet: $filePath")
+      println(s"[server] $fileName is a worksheet script: opened READ-ONLY (edits are not written back)")
+      WorksheetScript.load(
+        fileName.stripSuffix(WorksheetScript.Suffix),
+        Files.readString(filePath, StandardCharsets.UTF_8)
+      )
+    else if Files.isRegularFile(filePath) then
       WorkspaceFormat.parse(Files.readString(filePath, StandardCharsets.UTF_8)) match
         case Right(ws) => ws
         case Left(err) => sys.error(s"cannot parse $filePath: $err")
