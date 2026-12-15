@@ -183,8 +183,10 @@ before trusting live-run results.
   dataframe-nt, package `ntdataframe`) and from the vendored `dataframe/`
   module that used to live here. Now an ordinary kernel dependency
   (`V.properColumns` in `build.mill`), Mill 1.4.0, version from its git tag.
-  Until its first Maven Central release the pinned version is a local
-  publish: `./mill __.publishLocal` there, then bump `V.properColumns` here.
+  Released to Maven Central from 0.1.0 (2026-12-15, built with Scala 3.9.0,
+  which is why this repo moved to 3.9.0); pushing a `v*` tag there publishes.
+  To try an unreleased change: `./mill __.publishLocal` there, then point
+  `V.properColumns` here at the version it prints.
   **Never publish `-SNAPSHOT`** — coursier re-checks snapshot
   metadata against every configured resolver on each run, and one unreachable
   resolver means minutes-long hangs.

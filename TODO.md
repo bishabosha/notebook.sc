@@ -6,8 +6,8 @@
 > extracted to its own repo so it can be released to Maven Central, and the
 > vendored `dataframe/` module here was deleted in favour of a normal kernel
 > dependency (`V.properColumns`). Entries below keep the names that were
-> true when written. Open: the pinned version is a LOCAL publish
-> (`0.0.0-56-aecfee`) until the first tagged release; publishing
+> true when written. Pinned to the Maven Central release 0.1.0 (built with
+> Scala 3.9.0, so this repo moved to 3.9.0 with it). Open: publishing
 > `notebook-api` and a runnable `dist` jar are the remaining steps for other
 > people to run a notebook.
 
