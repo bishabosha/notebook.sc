@@ -1,5 +1,16 @@
 # TODO
 
+> **Naming note (2026-12-15).** The dataframe library this log calls
+> *dataframe-nt* / `ntdataframe` / "the vendored dataframe module" is now
+> **Proper Columns** (`proper.columns`, github.com/bishabosha/proper-columns):
+> extracted to its own repo so it can be released to Maven Central, and the
+> vendored `dataframe/` module here was deleted in favour of a normal kernel
+> dependency (`V.properColumns`). Entries below keep the names that were
+> true when written. Open: the pinned version is a LOCAL publish
+> (`0.0.0-56-aecfee`) until the first tagged release; publishing
+> `notebook-api` and a runnable `dist` jar are the remaining steps for other
+> people to run a notebook.
+
 ## Roadmap — toward a truly useful interactive computing environment
 
 Recorded 2026-08-19, after the execution story landed (WebSocket push,

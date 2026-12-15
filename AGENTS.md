@@ -3,7 +3,7 @@
 A reactive Scala 3 notebook: typed cells forming a dependency DAG, evaluated by a
 resident compiler in a kernel subprocess, served over HTTP+WebSocket to a Laminar
 web UI. The initial usecase (see `financial-calculator-usecase.md`):
-**dataframe-nt is the data model, the notebook is the display/execution surface** —
+**Proper Columns (`proper.columns`, formerly dataframe-nt) is the data model, the notebook is the display/execution surface** —
 Example - tracking payments accross multiple sources, and analysing trends.
 `TODO.md` is the living design log and roadmap — read its "Next up" block and
 shipped/open markers before proposing work; designs are recorded there *with
@@ -14,8 +14,7 @@ their reasoning* and updated as they ship.
 - Mill 1.1.8 (`./mill`), Scala 3.8.4. Modules: `core` (cross JVM/JS: model,
   protocol, display ADT) · `api` (`notebook-api`: the library notebooks
   import — reactive vars that are plain values outside the kernel) ·
-  `dataframe` (vendored dataframe-nt, also a
-  PublishModule) · `kernel` (compiler + evaluation subprocess) · `server`
+  `kernel` (compiler + evaluation subprocess) · `server`
   (HTTP/WS, presentation compiler, workspace store) · `ui` (Laminar, ScalaJS) ·
   `dist` (assembly jar).
 - Run: `./mill server.run [--port 8080] --file <ws>.notebook.sc
@@ -25,8 +24,7 @@ their reasoning* and updated as they ship.
   missing), split into cells; saving writes cells back into the script's own
   text, and `--watch run|reload|off` (default `run`) follows outside edits
   (TODO.md, "Worksheet-script notebook format").
-- Tests: `./mill kernel.test` / `server.test` / `core.jvm.test` /
-  `dataframe.test`. **Run targets individually** — multi-target invocations can
+- Tests: `./mill kernel.test` / `server.test` / `core.jvm.test`. **Run targets individually** — multi-target invocations can
   report suites as "0 total, 1 ignored" (cached/selective); single-target runs
   show real totals. Core tests live in `core/test/src` (NOT `core/jvm/test/src`
   — the PlatformScalaModule test module never discovers that path).
@@ -126,8 +124,8 @@ TODO.md §1. Cases include `Table` (with `FetchSlice` paging), `Chart`
 (Vega-Lite spec JSON; rendered by vendored `ui/vendor/vega.js`, themed in
 `ChartView`), `Html` (sandboxed `allow-scripts` iframe escape hatch — sandbox
 blocks same-origin, NOT network, so CDN scripts load), `Markup`, atoms/structs.
-Producers: `notebook.kernel.Html(page)`, `ntdataframe.VegaChart(json)`, and the
-`df.plot` bridge (`dataframe/src/ntdataframe/VegaPlot.scala`:
+Producers: `notebook.kernel.Html(page)`, `proper.columns.VegaChart(json)`, and the
+`df.plot` bridge (`VegaPlot.scala` in the proper-columns repo:
 `df.plot.titled(…).sized(…).line(x = col.a, y = col.b, series = col.c)` —
 options chain BEFORE the mark call). Library types are special-cased in
 `kernel/Render.scala`; extracting a `notebook-display-api` artifact to retire
@@ -180,16 +178,16 @@ before trusting live-run results.
 
 ## Sibling repos
 
-- `github.com/bishabosha/scalar-2025` — upstream dataframe-nt. The `dataframe/` module
-  here is a **hand-synced vendored copy** (see its README); improvements flow
-  both ways — when you change one, sync the other and bump
-  `.project-version`/`publishVersion`. `./mill dataframe.publishLocal`
-  publishes `io.github.bishabosha::dataframe-nt:<version>` for scala-cli
-  consumers. **Never publish `-SNAPSHOT`** — coursier re-checks snapshot
+- `github.com/bishabosha/proper-columns` (`~/workspace/proper-columns`) — the
+  dataframe library, extracted 2026-12-02 from `scalar-2025` (where it was
+  dataframe-nt, package `ntdataframe`) and from the vendored `dataframe/`
+  module that used to live here. Now an ordinary kernel dependency
+  (`V.properColumns` in `build.mill`), Mill 1.4.0, version from its git tag.
+  Until its first Maven Central release the pinned version is a local
+  publish: `./mill __.publishLocal` there, then bump `V.properColumns` here.
+  **Never publish `-SNAPSHOT`** — coursier re-checks snapshot
   metadata against every configured resolver on each run, and one unreachable
-  resolver means minutes-long hangs. Feature branches + PRs there; don't
-  commit to its `main`. Sync branches `dataframe-0.1.12` through `-0.1.21`
-  exist, unpushed.
+  resolver means minutes-long hangs.
 - `~/workspace/fincalc` — the sample financial calculations project, to remodel with
   notebook and dataframe.
 - `github.com/bishabosha/scala-object-notation` — scon upstream (also Jamie's).
@@ -205,11 +203,11 @@ before trusting live-run results.
   overloads also break `col` given-injection).
 - `scala-cli compile` crash output says "Error compiling project" — grep
   case-insensitively for `error|exception`, plain `error]` greps miss it.
-- `TupledFunction` is still experimental; dataframe-nt uses explicit arities.
+- `TupledFunction` is still experimental; proper-columns uses explicit arities.
 - 3.8 synthesizes named-tuple mirrors natively.
 - Under `-Yexplicit-nulls`, flexible types (`(Month)?`) must not leak into
   inferred def results — pin with typed function vals.
-- dataframe-nt API style: trailing inferred type clauses — an extra VALUE
+- proper-columns API style: trailing inferred type clauses — an extra VALUE
   clause after them breaks inference; keep value params in one clause and use
   evidence (see `leftJoinDefault`).
 
@@ -218,7 +216,7 @@ before trusting live-run results.
 - **Commit only when asked.** Match the repo's short lowercase message style;
   group by directory/module, ordered so each prefix builds. **No Claude
   attribution in commits** (no Co-Authored-By).
-- The user (Jamie, bishabosha) owns scala-object-notation, dataframe-nt, and
+- The user (Jamie, bishabosha) owns scala-object-notation, proper-columns, and
   the proving-ground project — prefer their libraries; upstream improvements
   are welcome.
 - Update `TODO.md` as designs ship — it is the project's memory; keep
@@ -250,10 +248,11 @@ with the press-transaction model; SeedImports (first slice of the two-layer
 dep graph: parse-level imports-only context layers — import providers are
 seeded, not eagerly run); inspector dock + pinned watches; animated charts
 (`df.plot.animate`, tiers 1–2) + chart shrink-to-fit; form reset button.
-dataframe-nt is vendored at 0.1.24 — the full version-by-version changelog
+The dataframe library was vendored here as dataframe-nt through 0.1.24
 (0.1.12 windowed ops → 0.1.15 expression engine → 0.1.20/0.1.21 breaking
 mainstream alignment → 0.1.22 `crossJoin` → 0.1.23 density-agnostic `concat`
-→ 0.1.24 `animate`) lives in `dataframe/README.md`. Lesson recorded twice
+→ 0.1.24 `animate`); the version-by-version changelog is in this repo's git
+history at `dataframe/README.md`. It is now proper-columns (Sibling repos). Lesson recorded twice
 over: a wire format the UI parses (e.g. managed-cell source) is part of the
 UI contract — changing it demands a `ui.fastLinkJS` rebuild AND a UI-path
 test.
