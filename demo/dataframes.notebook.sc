@@ -6,7 +6,7 @@
       kind = (
         Text = null
       ),
-      source = "# dataframe demo\n[dataframe-nt](https://github.com/bishabosha) on the kernel classpath: typed columnar\nframes with named-tuple schemas. Collections of records render as tables; frames render\nas *paged* tables (\"show all\" fetches from the live kernel). New in 0.1.7: row `filter`,\nmulti-column `groupBy`, `sum`/`mean`/`min`/`max` aggregations, deterministic group order.",
+      source = "# dataframe demo\n[Proper Columns](https://github.com/bishabosha/proper-columns) on the kernel classpath: typed columnar\nframes with named-tuple schemas. Collections of records render as tables; frames render\nas *paged* tables (\"show all\" fetches from the live kernel). New in 0.1.7: row `filter`,\nmulti-column `groupBy`, `sum`/`mean`/`min`/`max` aggregations, deterministic group order.",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -16,7 +16,7 @@
       kind = (
         Code = null
       ),
-      source = "import ntdataframe.DataFrame\n\ncase class Tx(date: java.time.LocalDate, category: String, amount: BigDecimal)\n\ndef tx(d: String, c: String, a: String) = Tx(java.time.LocalDate.parse(d), c, BigDecimal(a))\n\nval txs = List(\n  tx(\"2024-01-03\", \"food\",   \"-12.50\"), tx(\"2024-01-08\", \"travel\", \"-31.00\"),\n  tx(\"2024-01-15\", \"food\",   \"-7.25\"),  tx(\"2024-01-20\", \"rent\",   \"-900.00\"),\n  tx(\"2024-01-28\", \"salary\", \"3000.00\"),tx(\"2024-02-01\", \"food\",   \"-20.00\"),\n  tx(\"2024-02-09\", \"travel\", \"-64.30\"), tx(\"2024-02-14\", \"rent\",   \"-900.00\"),\n  tx(\"2024-02-26\", \"salary\", \"3000.00\"),tx(\"2024-03-04\", \"food\",   \"-15.75\"),\n  tx(\"2024-03-11\", \"travel\", \"-8.90\"),  tx(\"2024-03-18\", \"rent\",   \"-900.00\"),\n  tx(\"2024-03-25\", \"salary\", \"3100.00\"),tx(\"2024-03-29\", \"food\",   \"-22.10\")\n)\n\nval frame = DataFrame.from(txs)\nframe",
+      source = "import proper.columns.DataFrame\n\ncase class Tx(date: java.time.LocalDate, category: String, amount: BigDecimal)\n\ndef tx(d: String, c: String, a: String) = Tx(java.time.LocalDate.parse(d), c, BigDecimal(a))\n\nval txs = List(\n  tx(\"2024-01-03\", \"food\",   \"-12.50\"), tx(\"2024-01-08\", \"travel\", \"-31.00\"),\n  tx(\"2024-01-15\", \"food\",   \"-7.25\"),  tx(\"2024-01-20\", \"rent\",   \"-900.00\"),\n  tx(\"2024-01-28\", \"salary\", \"3000.00\"),tx(\"2024-02-01\", \"food\",   \"-20.00\"),\n  tx(\"2024-02-09\", \"travel\", \"-64.30\"), tx(\"2024-02-14\", \"rent\",   \"-900.00\"),\n  tx(\"2024-02-26\", \"salary\", \"3000.00\"),tx(\"2024-03-04\", \"food\",   \"-15.75\"),\n  tx(\"2024-03-11\", \"travel\", \"-8.90\"),  tx(\"2024-03-18\", \"rent\",   \"-900.00\"),\n  tx(\"2024-03-25\", \"salary\", \"3100.00\"),tx(\"2024-03-29\", \"food\",   \"-22.10\")\n)\n\nval frame = DataFrame.from(txs)\nframe",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -26,7 +26,7 @@
       kind = (
         Code = null
       ),
-      source = "import ntdataframe.DataFrame.{col, fun, group, sum, mean, min, max}\nimport java.time.{LocalDate, YearMonth}\n\n// computed column: derive the month; filter: rows by predicate\nval withMonth = frame.withColumns((month = fun(YearMonth.from)(col.date)))\nwithMonth.filter(fun((_: String) == \"food\")(col.category))",
+      source = "import proper.columns.DataFrame.{col, fun, group, sum, mean, min, max}\nimport java.time.{LocalDate, YearMonth}\n\n// computed column: derive the month; filter: rows by predicate\nval withMonth = frame.withColumns((month = fun(YearMonth.from)(col.date)))\nwithMonth.filter(fun((_: String) == \"food\")(col.category))",
       managedBy = null,
       widget = null,
       registeredUnder = null

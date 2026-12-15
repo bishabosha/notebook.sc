@@ -76,7 +76,7 @@
       kind = (
         Code = null
       ),
-      source = "// vars drive dataframes too: a reactive query over a typed frame\nimport ntdataframe.DataFrame\nimport ntdataframe.DataFrame.{col, fun}\ncase class Item(shape: String, size: Int, price: BigDecimal)\nval items = DataFrame.from(\n  (1 to 12).map(i => Item(List(\"★\", \"●\", \"▲\")(i % 3), i, BigDecimal(i) * 5 / 2))\n)\nval picked = shape.get\nval chosen = items.filter(fun((s: String) => s == picked)(col.shape))\nchosen",
+      source = "// vars drive dataframes too: a reactive query over a typed frame\nimport proper.columns.DataFrame\nimport proper.columns.DataFrame.{col, fun}\ncase class Item(shape: String, size: Int, price: BigDecimal)\nval items = DataFrame.from(\n  (1 to 12).map(i => Item(List(\"★\", \"●\", \"▲\")(i % 3), i, BigDecimal(i) * 5 / 2))\n)\nval picked = shape.get\nval chosen = items.filter(fun((s: String) => s == picked)(col.shape))\nchosen",
       managedBy = null,
       widget = null,
       registeredUnder = null

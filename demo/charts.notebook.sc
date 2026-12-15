@@ -6,7 +6,7 @@
       kind = (
         Text = null
       ),
-      source = "# Charts\n\n`df.plot` turns typed column refs into a **Vega-Lite spec** (`ntdataframe.VegaChart`), displayed as `DisplayValue.Chart` — declarative data the UI renders with its own vendored renderer and theme, no iframe, no script. Marks: `line`, `bar`, `area`, `point`, each with an optional `series` column; options (`titled`, `sized`, `maxSeries`) chain before the mark call. Past `maxSeries` (default 8, the palette size) the smallest series fold into *Other* — colors are never cycled.\n\nA raw spec passes through via `VegaChart(json)`.",
+      source = "# Charts\n\n`df.plot` turns typed column refs into a **Vega-Lite spec** (`proper.columns.VegaChart`), displayed as `DisplayValue.Chart` — declarative data the UI renders with its own vendored renderer and theme, no iframe, no script. Marks: `line`, `bar`, `area`, `point`, each with an optional `series` column; options (`titled`, `sized`, `maxSeries`) chain before the mark call. Past `maxSeries` (default 8, the palette size) the smallest series fold into *Other* — colors are never cycled.\n\nA raw spec passes through via `VegaChart(json)`.",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -16,7 +16,7 @@
       kind = (
         Code = null
       ),
-      source = "import java.time.YearMonth\nimport ntdataframe.DataFrame\n\nval sales = DataFrame.from(\n  for\n    m <- 1 to 12\n    (product, base) <- List((\"widgets\", 40.0), (\"gears\", 25.0), (\"sprockets\", 10.0))\n  yield (\n    month = YearMonth.of(2024, m),\n    product = product,\n    total = BigDecimal(base + 12 * math.sin(base + m / 2.0))\n  )\n)",
+      source = "import java.time.YearMonth\nimport proper.columns.DataFrame\n\nval sales = DataFrame.from(\n  for\n    m <- 1 to 12\n    (product, base) <- List((\"widgets\", 40.0), (\"gears\", 25.0), (\"sprockets\", 10.0))\n  yield (\n    month = YearMonth.of(2024, m),\n    product = product,\n    total = BigDecimal(base + 12 * math.sin(base + m / 2.0))\n  )\n)",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -26,7 +26,7 @@
       kind = (
         Code = null
       ),
-      source = "import ntdataframe.DataFrame.col\n\nsales.plot.titled(\"Monthly sales\").line(x = col.month, y = col.total, series = col.product)",
+      source = "import proper.columns.DataFrame.col\n\nsales.plot.titled(\"Monthly sales\").line(x = col.month, y = col.total, series = col.product)",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -36,7 +36,7 @@
       kind = (
         Code = null
       ),
-      source = "import ntdataframe.DataFrame.col\n\nsales.plot.titled(\"Monthly sales, stacked\").bar(x = col.month, y = col.total, series = col.product)",
+      source = "import proper.columns.DataFrame.col\n\nsales.plot.titled(\"Monthly sales, stacked\").bar(x = col.month, y = col.total, series = col.product)",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -56,7 +56,7 @@
       kind = (
         Code = null
       ),
-      source = "import ntdataframe.DataFrame\nimport ntdataframe.DataFrame.col\n\nval wave = DataFrame.from(\n  (0 until points.get).map(i => (x = i / 20.0, y = math.sin(i / 20.0) * math.exp(-i / 200.0)))\n)\nwave.plot.titled(s\"damped sine, ${points.get} points\").line(x = col.x, y = col.y)",
+      source = "import proper.columns.DataFrame\nimport proper.columns.DataFrame.col\n\nval wave = DataFrame.from(\n  (0 until points.get).map(i => (x = i / 20.0, y = math.sin(i / 20.0) * math.exp(-i / 200.0)))\n)\nwave.plot.titled(s\"damped sine, ${points.get} points\").line(x = col.x, y = col.y)",
       managedBy = null,
       widget = null,
       registeredUnder = null
