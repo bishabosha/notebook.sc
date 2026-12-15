@@ -1,0 +1,58 @@
+(
+  widgets = Vector(),
+  vars = Vector(
+    (
+      name = "phase",
+      son = "31"
+    ),
+    (
+      name = "points",
+      son = "200"
+    )
+  ),
+  reads = Vector(
+    (
+      cell = "c11",
+      vars = Vector(
+        "phase"
+      )
+    ),
+    (
+      cell = "c6",
+      vars = Vector(
+        "points"
+      )
+    )
+  ),
+  edges = Vector(),
+  controls = Vector(
+    (
+      name = "phase",
+      cell = "c9",
+      control = (
+        IntSlider = (
+          min = 0,
+          max = 62,
+          step = 1,
+          default = 0
+        )
+      ),
+      watch = null,
+      wire = "31"
+    ),
+    (
+      name = "points",
+      cell = "c5",
+      control = (
+        IntSlider = (
+          min = 10,
+          max = 400,
+          step = 1,
+          default = 120
+        )
+      ),
+      watch = null,
+      wire = "200"
+    )
+  )
+)

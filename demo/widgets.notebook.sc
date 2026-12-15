@@ -6,7 +6,7 @@
       kind = (
         Text = null
       ),
-      source = "# Widgets\n\nA cell that calls `notebook.kernel.Widgets.*` **declares** controls; running it materializes one *managed cell* per widget, right below. The managed cell **exports the value** under the widget's name — the declaring cell never sees it. Any cell that mentions the name depends on the managed cell, so moving a control re-runs exactly the dependents, never the declarer.\n\nBuilt-ins: `slider` (Int), `select` (String), `text` (String), `button` (Int click counter).",
+      source = "# Reactive vars and their controls\n\nA notebook has one kind of state: the **reactive var**, declared as an ordinary `val` — `val count = slider(1, 20, 6)`. The declaration names it, so the code that uses it compiles anywhere; the notebook draws a control under the cell and keeps the var's state.\n\nRead a var with `.get`: the reading cell re-runs when the value **changes**. Moving a control re-runs exactly the cells that read it — never the cell that declared it.\n\nControls: `slider` (Int), `select` (String), `text` (String), `button`, `form`; `reactive(init)` is state with no control.",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -16,59 +16,17 @@
       kind = (
         Code = null
       ),
-      source = "import notebook.kernel.Widgets\n\nval countH = Widgets.slider(\"count\", min = 1, max = 20, default = 6)\nWidgets.select(\"shape\", List(\"★\", \"●\", \"▲\"))",
+      source = "import notebook.api.*\n\nval count = slider(min = 1, max = 20, default = 6)\nval shape = select(List(\"★\", \"●\", \"▲\"))",
       managedBy = null,
       widget = null,
       registeredUnder = null
-    ),
-    (
-      id = "c2--count",
-      kind = (
-        Code = null
-      ),
-      source = "val count: Int = 6",
-      managedBy = "c2",
-      widget = (
-        name = "count",
-        spec = (
-          IntSlider = (
-            min = 1,
-            max = 20,
-            step = 1,
-            default = 6
-          )
-        )
-      ),
-      registeredUnder = "b441f4c3a5e75f3b"
-    ),
-    (
-      id = "c2--shape",
-      kind = (
-        Code = null
-      ),
-      source = "val shape: String = \"★\"",
-      managedBy = "c2",
-      widget = (
-        name = "shape",
-        spec = (
-          Select = (
-            options = Vector(
-              "★",
-              "●",
-              "▲"
-            ),
-            default = "★"
-          )
-        )
-      ),
-      registeredUnder = "b441f4c3a5e75f3b"
     ),
     (
       id = "c3",
       kind = (
         Code = null
       ),
-      source = "// reacts to both controls above: drag the slider or switch the shape\nval triangle = (1 to count).map(shape * _).mkString(\"\\n\")\nprintln(triangle)",
+      source = "// reads both vars above: drag the slider or switch the shape\nval triangle = (1 to count.get).map(shape.get * _).mkString(\"\\n\")\nprintln(triangle)",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -78,34 +36,17 @@
       kind = (
         Code = null
       ),
-      source = "Widgets.text(\"name\", default = \"world\")",
+      source = "val name = text(default = \"world\")",
       managedBy = null,
       widget = null,
       registeredUnder = null
-    ),
-    (
-      id = "c4--name",
-      kind = (
-        Code = null
-      ),
-      source = "val name: String = \"jamie\"",
-      managedBy = "c4",
-      widget = (
-        name = "name",
-        spec = (
-          TextInput = (
-            default = "world"
-          )
-        )
-      ),
-      registeredUnder = "e954c7cdc1d6ae39"
     ),
     (
       id = "c5",
       kind = (
         Code = null
       ),
-      source = "val greeting = s\"Hello, ${name.trim.capitalize}! Have ${count} ${shape}'s.\"\ngreeting",
+      source = "val greeting = s\"Hello, ${name.get.trim.capitalize}! Have ${count.get} ${shape.get}'s.\"\ngreeting",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -115,34 +56,17 @@
       kind = (
         Code = null
       ),
-      source = "val rerollBtn = Widgets.button(\"reroll\", label = \"re-roll\")",
+      source = "val reroll = button(label = \"re-roll\")",
       managedBy = null,
       widget = null,
       registeredUnder = null
-    ),
-    (
-      id = "c6--reroll",
-      kind = (
-        Code = null
-      ),
-      source = "val reroll: Int = 17",
-      managedBy = "c6",
-      widget = (
-        name = "reroll",
-        spec = (
-          Button = (
-            label = "re-roll"
-          )
-        )
-      ),
-      registeredUnder = "ce86809c35e82635"
     ),
     (
       id = "c7",
       kind = (
         Code = null
       ),
-      source = "// the count is a reproducible seed; the HANDLE (rerollBtn, from c6) carries\n// `.pressed` — true exactly when THIS press caused the run. Referencing the\n// count is what re-runs this cell on a press.\nif rerollBtn.pressed then println(\"(rolled because you pressed re-roll)\")\nval rolls = ((1 to count).map(i => new scala.util.Random(reroll * 1000 + i).nextInt(6) + 1))\nval total = rolls.sum\nobject dice:\n  val faces = \"1️⃣2️⃣3️⃣4️⃣5️⃣6️⃣\"\n  val faceSize = faces.length / 6\n  def apply(n: Int) =\n    val idx = (n - 1)*faceSize\n    faces.subSequence(idx, idx+faceSize)\nval rolled = rolls.map(dice(_)).mkString(\" \")\nprintln(rolled)\ns\"rolled $total after $reroll re-roll(s)\" ",
+      source = "// a button is a var whose WRITES are the event: `updated` is Some(count)\n// exactly when THIS press caused the run, and asking it is what re-runs the\n// cell on every press. `peek` reads the count without subscribing to it.\nif reroll.updated.isDefined then println(\"(rolled because you pressed re-roll)\")\nval rolls = ((1 to count.get).map(i => new scala.util.Random(reroll.peek * 1000 + i).nextInt(6) + 1))\nval total = rolls.sum\nobject dice:\n  val faces = \"1️⃣2️⃣3️⃣4️⃣5️⃣6️⃣\"\n  val faceSize = faces.length / 6\n  def apply(n: Int) =\n    val idx = (n - 1)*faceSize\n    faces.subSequence(idx, idx+faceSize)\nval rolled = rolls.map(dice(_)).mkString(\" \")\nprintln(rolled)\ns\"rolled $total after ${reroll.peek} re-roll(s)\"",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -152,7 +76,7 @@
       kind = (
         Code = null
       ),
-      source = "// widgets drive dataframes too: a reactive query over a typed frame\nimport ntdataframe.DataFrame\nimport ntdataframe.DataFrame.{col, fun}\ncase class Item(shape: String, size: Int, price: BigDecimal)\nval items = DataFrame.from(\n  (1 to 12).map(i => Item(List(\"★\", \"●\", \"▲\")(i % 3), i, BigDecimal(i) * 5 / 2))\n)\nval chosen = items.filter(fun((s: String) => s == shape)(col.shape))\nchosen",
+      source = "// vars drive dataframes too: a reactive query over a typed frame\nimport ntdataframe.DataFrame\nimport ntdataframe.DataFrame.{col, fun}\ncase class Item(shape: String, size: Int, price: BigDecimal)\nval items = DataFrame.from(\n  (1 to 12).map(i => Item(List(\"★\", \"●\", \"▲\")(i % 3), i, BigDecimal(i) * 5 / 2))\n)\nval picked = shape.get\nval chosen = items.filter(fun((s: String) => s == picked)(col.shape))\nchosen",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -162,7 +86,7 @@
       kind = (
         Text = null
       ),
-      source = "## How it works\n\nThe managed cell's whole source is one literal binding (e.g. `val count: Int = 6`) — setting a widget rewrites that source and runs the cell, so content-hash caching, staleness, the file format, and the inspector treat it like any hand-typed edit. Declarations are reconciled on every run of the owner: change a widget's spec and its value resets to the new default; delete the declaration and the managed cell (plus its dependents' freshness) goes with it. Values persist in the workspace file on save.",
+      source = "## How it works\n\nA var's state lives in the kernel, keyed by the `val`'s name, and outlives re-runs of every cell — including the one that declares it. Its type must have a SON `ReadWriter`: the serialized value is saved with the notebook (in `<file>.state`, never in the source), restored in a new session, and folded into the hashes of the cells that read it, so their outputs stay cacheable.\n\nWhich cells re-run is decided by what they actually did while running: `get` subscribes a cell to the value, `updated` to every write, `peek` to nothing. Re-declaring a var keeps its value while it still fits; a changed default moves it.",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -172,7 +96,7 @@
       kind = (
         Text = null
       ),
-      source = "## Forms\n\nA form is **one widget with several fields**: edits stay local to the control, and only *submit* sends the value — one atomic named-tuple update, so dependents re-run exactly once with a consistent snapshot. Submit gating without a separate button.",
+      source = "## Forms\n\nA form is **one var holding a named tuple**, declared from `field` descriptions and read through its field names (`order.qty`). Edits stay local to the control, and only *submit* writes the var — one atomic update, so readers re-run exactly once with a consistent snapshot.",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -182,60 +106,10 @@
       kind = (
         Code = null
       ),
-      source = "val orderH = Widgets.form(\"order\")(\n  Widgets.field.select(\"item\", List(\"espresso\", \"flat white\", \"cortado\")),\n  Widgets.field.slider(\"qty\", min = 1, max = 12, default = 2),\n  Widgets.field.text(\"note\", default = \"to go\")\n)",
+      source = "val order = form((\n  item = field.select(List(\"espresso\", \"flat white\", \"cortado\")),\n  qty = field.slider(min = 1, max = 12, default = 2),\n  note = field.text(default = \"to go\")\n))",
       managedBy = null,
       widget = null,
       registeredUnder = null
-    ),
-    (
-      id = "c15--order",
-      kind = (
-        Code = null
-      ),
-      source = "val order: (item: String, qty: Int, note: String) = (item = \"cortado\", qty = 3, note = \"scala\")",
-      managedBy = "c15",
-      widget = (
-        name = "order",
-        spec = (
-          Form = (
-            fields = Vector(
-              (
-                name = "item",
-                spec = (
-                  Select = (
-                    options = Vector(
-                      "espresso",
-                      "flat white",
-                      "cortado"
-                    ),
-                    default = "espresso"
-                  )
-                )
-              ),
-              (
-                name = "qty",
-                spec = (
-                  IntSlider = (
-                    min = 1,
-                    max = 12,
-                    step = 1,
-                    default = 2
-                  )
-                )
-              ),
-              (
-                name = "note",
-                spec = (
-                  TextInput = (
-                    default = "to go"
-                  )
-                )
-              )
-            )
-          )
-        )
-      ),
-      registeredUnder = "d1f2a7fb1a9633e3"
     ),
     (
       id = "c16",
@@ -252,7 +126,7 @@
       kind = (
         Text = null
       ),
-      source = "## Reactive vars\n\n`Vars.reactive` is the DAG-honest cross-cell `var`: the value materializes downstream in a managed cell (like a widget without a control), and writes are *transactions* — after the writing cell's cascade, the var's cell and its dependents re-run. The declaration returns a **typed write handle**; writers reference the handle binding, so they get a real dependency on the declaring cell and type errors are compile errors.\n\n**Reading**: reactive readers use the exported binding (`orderLog`) — they re-run on change. **Writers that need the current value read through the handle**: `peek` (no dependency, so no self-loop), `update(f)` / `updateAndGet(f)` for read-modify-write; seed a local from `peek`, compute, `set` once at the end. A cell that reads the *binding* and writes the same var re-runs after its own write — fine when the write converges (writes only propagate when the value changes), but an unconditional `update(_ + 1)` there can never stabilize and is flagged.\n\nIn-memory only: a kernel restart clears the store and the declaration re-seeds it; cells reading a reactive var are excluded from the output cache. Assigning to a plain `var` from another cell still compiles — but the kernel flags it with a warning, because the DAG cannot see such writes.",
+      source = "## Writing vars from code\n\n`reactive(init)` declares state with no control. Any cell can write a var — `set`, `update(f)` — and a write is a *transaction*: after the writing cell's cascade, the cells that read the var re-run. A write from code counts exactly like one from a control.\n\n`updated` is how a cell acts on a write rather than on a value: it is `Some(value)` only on a run that a write to that var caused. A cell that observes a var and then writes it runs once more for its own write, so it must not write unconditionally; a cell that both reads a var with `get` and unconditionally transforms it (`update(_ + 1)`) can never settle and is reported.\n\nAssigning to a plain `var` from another cell still compiles — but the kernel flags it, because nothing can see such writes.",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -262,34 +136,17 @@
       kind = (
         Code = null
       ),
-      source = "val log = notebook.kernel.Vars.reactive(\"orderLog\", Vector.empty[String])",
+      source = "val orderLog = reactive(Vector.empty[String])",
       managedBy = null,
       widget = null,
       registeredUnder = null
-    ),
-    (
-      id = "c18--orderLog",
-      kind = (
-        Code = null
-      ),
-      source = "val orderLog: scala.collection.immutable.Vector[scala.Predef.String] = notebook.kernel.Vars.get[scala.collection.immutable.Vector[scala.Predef.String]](\"orderLog\")",
-      managedBy = "c18",
-      widget = (
-        name = "orderLog",
-        spec = (
-          ReactiveVar = (
-            tpe = "scala.collection.immutable.Vector[scala.Predef.String]"
-          )
-        )
-      ),
-      registeredUnder = "688cd4a35171b528"
     ),
     (
       id = "c19",
       kind = (
         Code = null
       ),
-      source = "// every new receipt appends to the log via the typed handle; the write\n// cascades into the orderLog cell and its readers after this cell finishes\nif orderH.submitted then\n  log.update(_ :+ receipt)\nval logged = receipt",
+      source = "// each submitted order is appended to the log: `order.updated` is Some only\n// on the run a submit caused, and `update` reads the log without subscribing\norder.updated.foreach(o => orderLog.update(_ :+ s\"${o.qty} × ${o.item} (${o.note})\"))\nval logged = receipt",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -299,7 +156,7 @@
       kind = (
         Code = null
       ),
-      source = "println(orderLog.mkString(\"\\n\"))\ns\"${orderLog.size} order(s) so far\"",
+      source = "println(orderLog.get.mkString(\"\\n\"))\ns\"${orderLog.get.size} order(s) so far\"",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -309,34 +166,17 @@
       kind = (
         Code = null
       ),
-      source = "// write-side handles: the reset button writes ANOTHER widget through\n// the slider handle from c2 — applied after this cell's cascade\nval resetH = Widgets.button(\"reset\", label = \"reset count\")",
+      source = "// writing ANOTHER var from code: the reset button sets the slider from c2,\n// applied after this cell's cascade\nval reset = button(label = \"reset count\")",
       managedBy = null,
       widget = null,
       registeredUnder = null
-    ),
-    (
-      id = "c23--reset",
-      kind = (
-        Code = null
-      ),
-      source = "val reset: Int = 3",
-      managedBy = "c23",
-      widget = (
-        name = "reset",
-        spec = (
-          Button = (
-            label = "reset count"
-          )
-        )
-      ),
-      registeredUnder = "72991519569035d3"
     ),
     (
       id = "c25",
       kind = (
         Code = null
       ),
-      source = "if resetH.pressed then countH.set(6)\ns\"count resets to 6 on press #$reset (currently $count)\"",
+      source = "if reset.updated.isDefined then count.set(6)\ns\"count resets to 6 on press #${reset.peek} (currently ${count.get})\"",
       managedBy = null,
       widget = null,
       registeredUnder = null
@@ -344,16 +184,8 @@
   ),
   edges = Vector(
     (
-      from = "c15--order",
-      to = "c15"
-    ),
-    (
       from = "c16",
-      to = "c15--order"
-    ),
-    (
-      from = "c18--orderLog",
-      to = "c18"
+      to = "c15"
     ),
     (
       from = "c19",
@@ -368,20 +200,8 @@
       to = "c18"
     ),
     (
-      from = "c2--count",
-      to = "c2"
-    ),
-    (
-      from = "c2--shape",
-      to = "c2"
-    ),
-    (
       from = "c20",
-      to = "c18--orderLog"
-    ),
-    (
-      from = "c23--reset",
-      to = "c23"
+      to = "c18"
     ),
     (
       from = "c25",
@@ -389,87 +209,52 @@
     ),
     (
       from = "c25",
-      to = "c2--count"
-    ),
-    (
-      from = "c25",
       to = "c23"
     ),
     (
-      from = "c25",
-      to = "c23--reset"
-    ),
-    (
       from = "c3",
-      to = "c2--count"
+      to = "c2"
     ),
     (
-      from = "c3",
-      to = "c2--shape"
+      from = "c5",
+      to = "c2"
     ),
     (
-      from = "c4--name",
+      from = "c5",
       to = "c4"
     ),
     (
-      from = "c5",
-      to = "c2--count"
-    ),
-    (
-      from = "c5",
-      to = "c2--shape"
-    ),
-    (
-      from = "c5",
-      to = "c4--name"
-    ),
-    (
-      from = "c6--reroll",
-      to = "c6"
-    ),
-    (
       from = "c7",
-      to = "c2--count"
+      to = "c2"
     ),
     (
       from = "c7",
       to = "c6"
-    ),
-    (
-      from = "c7",
-      to = "c6--reroll"
     ),
     (
       from = "c8",
-      to = "c2--shape"
+      to = "c2"
     )
   ),
   layouts = (
     notebook = Vector(
       "c1",
       "c2",
-      "c2--count",
-      "c2--shape",
       "c3",
       "c4",
-      "c4--name",
       "c5",
       "c6",
-      "c6--reroll",
       "c7",
       "c8",
       "c9",
       "c14",
       "c15",
-      "c15--order",
       "c16",
       "c17",
       "c18",
-      "c18--orderLog",
       "c19",
       "c20",
       "c23",
-      "c23--reset",
       "c25"
     ),
     graph = Vector(
