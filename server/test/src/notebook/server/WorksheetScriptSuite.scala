@@ -50,18 +50,18 @@ class WorksheetScriptSuite extends munit.FunSuite:
   test("a directive header separated by a blank line is its own cell") {
     val text =
       """//> using dep com.lihaoyi::os-lib:0.11.6
-        |//> using scala 3.8.4
+        |//> using scala 3.9.0
         |
         |val a = 1
         |""".stripMargin
     assertEquals(
       split(text),
-      Vector("//> using dep com.lihaoyi::os-lib:0.11.6\n//> using scala 3.8.4", "val a = 1")
+      Vector("//> using dep com.lihaoyi::os-lib:0.11.6\n//> using scala 3.9.0", "val a = 1")
     )
   }
 
   test("a header with no blank line after it joins the first cell") {
-    assertEquals(split("//> using scala 3.8.4\nval a = 1\n"), Vector("//> using scala 3.8.4\nval a = 1"))
+    assertEquals(split("//> using scala 3.9.0\nval a = 1\n"), Vector("//> using scala 3.9.0\nval a = 1"))
   }
 
   test("comments attach to the statement they sit beside") {
@@ -96,7 +96,7 @@ class WorksheetScriptSuite extends munit.FunSuite:
 
   test("no non-blank text is lost") {
     val text =
-      """//> using scala 3.8.4
+      """//> using scala 3.9.0
         |
         |import scala.collection.mutable
         |
@@ -125,7 +125,7 @@ class WorksheetScriptSuite extends munit.FunSuite:
 
   test("ids come from the first defined name, else the position") {
     val text =
-      """//> using scala 3.8.4
+      """//> using scala 3.9.0
         |
         |val input = "abc"
         |
@@ -179,7 +179,7 @@ class WorksheetScriptSuite extends munit.FunSuite:
   // --- write-back ---
 
   private val sample =
-    """//> using scala 3.8.4
+    """//> using scala 3.9.0
       |
       |
       |val a = 1 // one

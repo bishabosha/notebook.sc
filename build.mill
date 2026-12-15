@@ -4,7 +4,7 @@ import mill.*, scalalib.*, scalajslib.*, scalajslib.api.*
 import mill.scalalib.publish.*
 
 object V {
-  val scala = "3.8.4"
+  val scala = "3.9.0"
   val scalaJS = "1.22.0"
 
   val tapir = "1.13.31"

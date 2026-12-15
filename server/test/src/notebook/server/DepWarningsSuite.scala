@@ -30,7 +30,7 @@ class DepWarningsSuite extends munit.FunSuite:
 
   test("outdated coordinate gets a warning with exact offsets"):
     val source = "//> using dep org.typelevel::cats-core::2.9.0\nval x = 1"
-    val diags = DepWarnings.check(source, "3.8.4")
+    val diags = DepWarnings.check(source, "3.9.0")
     assert(diags.nonEmpty, diags)
     val d = diags.head
     assertEquals(d.severity, "warning")
@@ -38,17 +38,17 @@ class DepWarningsSuite extends munit.FunSuite:
     assertEquals(source.substring(d.from, d.to), "org.typelevel::cats-core::2.9.0")
 
   test("up-to-date and non-dep directives produce no warnings"):
-    val latest = DepResolver.latestVersion("org.typelevel", "cats-core", crossed = true, "3.8.4")
+    val latest = DepResolver.latestVersion("org.typelevel", "cats-core", crossed = true, "3.9.0")
     assume(latest.isDefined, "network unavailable")
-    val source = s"//> using dep org.typelevel::cats-core::${latest.get}\n//> using scala 3.8.4"
-    assertEquals(DepWarnings.check(source, "3.8.4"), Vector.empty)
+    val source = s"//> using dep org.typelevel::cats-core::${latest.get}\n//> using scala 3.9.0"
+    assertEquals(DepWarnings.check(source, "3.9.0"), Vector.empty)
 
   test("dependency completion reaches the index"):
-    val (_, orgs) = DepResolver.completeDep("org.typele", "3.8.4")
+    val (_, orgs) = DepResolver.completeDep("org.typele", "3.9.0")
     assert(orgs.exists(_.contains("typelevel")), orgs)
-    val (_, artifacts) = DepResolver.completeDep("org.typelevel::cats-cor", "3.8.4")
+    val (_, artifacts) = DepResolver.completeDep("org.typelevel::cats-cor", "3.9.0")
     assert(artifacts.contains("cats-core"), artifacts.take(10)) // suffix elided for `::`
-    val (_, versions) = DepResolver.completeDep("org.typelevel::cats-core:2.1", "3.8.4")
+    val (_, versions) = DepResolver.completeDep("org.typelevel::cats-core:2.1", "3.9.0")
     assert(versions.exists(_.startsWith("2.13")), versions.take(10))
     // newest first, semver-ordered
     assertEquals(versions, versions.sorted(using VersionOrder.ordering.reverse))

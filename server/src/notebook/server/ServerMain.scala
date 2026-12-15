@@ -23,7 +23,7 @@ import notebook.core.Protocol.wsCommandCodec
   */
 object ServerMain:
 
-  private val ScalaVersion = "3.8.4"
+  private val ScalaVersion = "3.9.0"
 
   /** Last toolchain-resolution failures, surfaced as in-cell diagnostics on
     * the offending directive instead of dying silently in the server log.

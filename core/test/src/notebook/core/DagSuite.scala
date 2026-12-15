@@ -45,7 +45,7 @@ class UsingDirectivesSuite extends munit.FunSuite:
   test("parses deps and ignores other lines"):
     val src =
       """//> using dep io.github.bishabosha::dataframe-nt::0.1.6-SNAPSHOT
-        |//> using scala 3.8.4
+        |//> using scala 3.9.0
         |// a normal comment
         |val x = 1
         |""".stripMargin
