@@ -1379,11 +1379,11 @@ From `adventofcode.com/2026/about` and Jamie's 2025 repo:
 
 ---
 
-## Everything is a reactive var (design 2026-12-01 — NOT built)
+## Everything is a reactive var (design + build 2026-12-01 — SHIPPED)
 
-**Status:** design only. Items marked DECIDED are Jamie's; the rest are
-proposals or open. Supersedes, when built, the managed-cell pattern of
-§2 and the "shadow pair" of the worksheet-script format.
+**Status:** all five stages shipped the same day (see Staging). Items
+marked DECIDED are Jamie's. Supersedes the managed-cell pattern of §2 and
+the "shadow pair" of the worksheet-script format, both now deleted.
 
 ### The problem that prompted it
 
@@ -1527,9 +1527,8 @@ Controls render on the declaring cell from a registry of vars.
    Still open here: the name (`updated` vs the write op `update`), and
    several vars written in one transaction (a form; code writing two
    vars) — proposed: one cascade, `updated` is `Some` for each.
-4. Where a control renders once there is no managed cell (the declaring
-   cell is the proposal; pinned/docked controls would fall out of a var
-   registry).
+4. ~~Where a control renders~~ — settled for now by presenting vars to the
+   unchanged UI as view-only widget cells (staging step 3).
 
 ### Staging (proposal)
 
@@ -1566,11 +1565,115 @@ Controls render on the declaring cell from a registry of vars.
      `Int` below). Use different names until managed cells go.
    - Not yet: the browser cannot write a var (only code can), and
      nothing is in `notebook.api`.
-2. SON-serialized var state: persistence + hash folding.
-3. `notebook.api`: `reactive`, then `form` as a `Selectable` var, with
-   controls drawn from the var registry.
-4. Scalars (`slider`, `select`, `text`) as vars; input-node vars.
-5. Delete managed cells and the shadow pair.
+2. ~~SON-serialized var state: persistence + hash folding~~ SHIPPED
+   2026-12-01.
+   - **`Vars.reactive` REQUIRES a `scalanotation.ReadWriter[A]`** — a
+     using parameter; a type without one is a compile error at the
+     declaration. (First built as optional, with an in-memory-only
+     fallback for types lacking one, to keep old vars working. Jamie,
+     same day: "I don't care about backwards compat, just always require
+     the ReadWriter" — the fallback and the server's "var with no
+     serialized form is cache-volatile" branches are gone.) Named tuples
+     are covered (scon's `NamedTupleSchema`; "it was the first case I
+     tried to support"), which is what forms will need.
+   - Each evaluation reports `varValues` (SON text of the vars it
+     declared or changed); the server keeps the latest per var.
+   - **Hashes:** a cell's hash folds in the SON of every var it read
+     through a handle on its last run (and a var's managed cell folds in
+     its own var). Such cells are cacheable again; only cells that ask
+     `updated` (provenance) stay cache-volatile.
+   - **The state file** (`<file>.state`, now for BOTH formats) gains
+     `vars`, `reads` (which vars each cell read — needed BEFORE running a
+     cell in a new session, to find its cached output) and, for
+     worksheet scripts, `edges` (a worksheet has nowhere else to keep the
+     evaluated DAG; with only parse-level edges its cached outputs were
+     looked up under different hashes, so worksheets were not really
+     output-cached across restarts until now). Old widgets-only files
+     still read. Flushed on save only.
+   - **Restore:** at the first evaluation of a kernel session the server
+     hands the saved values over (`SeedVars`); a declaration then starts
+     from its saved value instead of its initializer when the text still
+     reads as the var's type.
+   - Proven on a scratch server: after set + save + restart, readers came
+     back `Cached` with the right values without running; a `peek` cell
+     saw the restored value; a later `set` re-ran the cached reader and
+     its dependent (the "cell that has not run this session" hole).
+   - Notes: var SON is stored as a string inside the state file's SON
+     (embedding it as a raw sub-expression would read better); a cached
+     cell that performs side effects (a writer cell) shows as `Cached`
+     like any other.
+3. ~~`notebook.api`: `reactive`, `form` as a `Selectable` var, controls~~
+   SHIPPED 2026-12-01 (after a same-day stepping stone that put `form` on
+   top of the old form widget — replaced; see git history).
+   - `notebook.api` 0.2.0 (now depending on scon): `Var[A]` with `get` /
+     `updated` / `peek` / `set` / `update`; declarations `reactive`,
+     `slider`, `select`, `text`, `button`, `form`, `watch`. The val's name
+     is captured by a macro (`Symbol.spliceOwner`) — "must be the
+     right-hand side of a val" is a compile error everywhere.
+   - Form fields are `field.text` / `textArea` / `select` / `slider`
+     DESCRIPTIONS (`FormInput[A]`), so that the standalone functions can
+     return vars: `form((file = field.text("d"), body = field.textArea()))`
+     is a `FormVar[(file: String, body: String)]` — the value type is
+     `Tuple.InverseMap` of the fields. (The description class is not named
+     `Field`: on a case-insensitive file system its class file collides
+     with the `field` object's — that cost a confusing "Not found: type".)
+   - Kernel `Vars` hosts the API (store keyed by var name). Evaluations
+     report `varDecls` (name, control as a `WidgetSpec`, watched path) and
+     `varValues` (SON + the widgets' wire encoding). `KernelRequest.SetVar`
+     carries an outside write.
+   - Re-declaration rule (replaces "a changed spec resets the value"): the
+     value is kept while it still fits (type, options, range); a changed
+     DEFAULT moves it — which is how a declaration deliberately moves a
+     control (`select(files, default = justPasted)`).
+   - **Where a control is drawn** (was OPEN): decided by not changing the
+     UI. The server presents each control-bearing var as a widget cell
+     `<cell>--<name>` in `WorkspaceView` only — the exact shape the UI
+     already renders — so there was no UI or wire-format change, and the
+     kernel, DAG, hashes and saved notebook know nothing of it. A real
+     var registry in the UI (controls on the declaring cell, pinnable) is
+     a follow-up, now purely a UI job.
+   - Observers and the cache: a cell that asks `updated` is cache-volatile
+     only if its LAST run reacted to a write. A run outside any write sees
+     `None`, which is what a new session computes, so it is cached.
+   - Proven end to end on a scratch server (form submit writes a file and
+     empties itself, a watched directory re-lists, select follows a
+     changed default, slider, button, invalid value rejected, save, and
+     after a restart the controls show before anything runs and a control
+     works immediately). The AoC worksheet passes `scala-cli compile`.
+4. ~~Scalars as vars; input-node vars~~ SHIPPED 2026-12-01. Scalars are
+   stage 3's `slider` / `select` / `text` / `button`. The input node is
+   `watch(path): Var[Long]`, a stamp the server bumps when the file or
+   directory changes (polled, 500ms) — one primitive covers "re-list a
+   directory" and "re-read a file": read it in the cell that should
+   re-run. This is "Next up" item 3's file watcher; a TIMER input node is
+   still not built.
+5. ~~Delete managed cells and the shadow pair~~ SHIPPED 2026-12-01.
+   Removed: `notebook.kernel.Widgets` and its handles, `WidgetRuntime`,
+   `Vars.reactive(name, …)` and the `ReactiveVar` handle, the
+   `ReactiveVar` widget spec, `Evaluated.widgets` / `widgetWrites`,
+   widget reconciliation, SetWidget-as-source-rewrite, programmatic
+   widget writes, the press transaction (`alsoDependentsOf`), the
+   `.pressed` / `.submitted` provenance scan, the declaration/managed-cell
+   shadow pair with its duplicate-name exemption and probe special case,
+   and widget lifting in the worksheet loader.
+   - `Cell.managedBy` / `widget` / `registeredUnder` remain in the model
+     only as the view shape described above (and so saved notebooks keep
+     parsing); a SON notebook saved with managed cells has them dropped at
+     load.
+   - `demo/widgets` and `demo/charts` were converted through the live API
+     (every cell runs; every control, the form, the code-written var and
+     the button-resets-a-slider case were driven) and re-saved with their
+     `.state` files. The other three demos used no widgets.
+   - NOT done: the old design text in §2 above still describes managed
+     cells — it is history now; a notebook saved before today that used a
+     `ReactiveVar` managed cell needs its stale cells stripped by hand
+     (the enum case is gone, so it no longer parses).
+
+**The plan is complete.** Follow-ups, none blocking: a var registry in
+the UI; a timer input node; `updated`'s name; several vars written in
+one transaction (currently one transaction per var, in turn); a browser
+check — none of this session's UI-visible behaviour was seen in a
+browser.
 
 ---
 

@@ -12,9 +12,9 @@ their reasoning* and updated as they ship.
 ## Build / run / test
 
 - Mill 1.1.8 (`./mill`), Scala 3.8.4. Modules: `core` (cross JVM/JS: model,
-  protocol, display ADT) · `api` (`notebook-api`: the dependency-free library
-  worksheet scripts import; widgets that are plain defaults outside the
-  kernel) · `dataframe` (vendored dataframe-nt, also a
+  protocol, display ADT) · `api` (`notebook-api`: the library notebooks
+  import — reactive vars that are plain values outside the kernel) ·
+  `dataframe` (vendored dataframe-nt, also a
   PublishModule) · `kernel` (compiler + evaluation subprocess) · `server`
   (HTTP/WS, presentation compiler, workspace store) · `ui` (Laminar, ScalaJS) ·
   `dist` (assembly jar).
@@ -71,52 +71,53 @@ Essentials:
   file's directory for a SON notebook, or the server's start directory for a
   worksheet script (under `./mill server.run` that is this repo's root).
 
-## Smart cells: widgets, forms, reactive vars
+## State: reactive vars (rewritten 2026-12-01 — "everything is a reactive var")
 
-One pattern, three faces (design + deviations recorded in TODO.md §2):
-evaluation-time registration materializes **managed cells** (`managedBy`,
-`widget`, `registeredUnder` on `Cell`; id `<owner>--<name>`; hard-attached
-below the owner) that *export the value binding* — the declarer never sees the
-value, keeping it off the drag path.
+Design, decisions and how each was reached: TODO.md, "Everything is a
+reactive var". There are NO managed cells any more. Essentials:
 
-- `notebook.kernel.Widgets.select/text/slider/button` and
-  `Widgets.form(name)(field.text(…), field.select(…), …)` (atomic submit; the
-  value is a named-tuple literal). **The value lives IN the managed cell's
-  source** (`val n: Int = 4`) so hashing/caching/serialization work unchanged;
-  `SetWidget` = rewrite source + run. Server pushes `CellSourceChanged` so
-  clients' parsed-value labels stay live. SetWidget coalesces latest-wins
-  (`setWidgetAsync` + drainer thread); sliders stream `onInput` over the WS.
-- Constructors return **write handles** (`WidgetHandle[A].set`,
-  `ButtonHandle.press()/pressed`, `FormHandle.set/submitted`); kernel-side
-  writes are reported as `Evaluated.widgetWrites` and applied post-cascade
-  through the SetWidget path with the vars convergence rule. `pressed`/
-  `submitted` are cascade provenance (Eval carries `trigger`); a press/submit
-  is ONE transaction over the root set {managed cell, owner}; intent
-  SetWidgets bypass the drainer echo-skip; provenance-consulting cells are
-  cache-volatile. Details + the bugs that shaped this: TODO §2, 2026-08-31.
-- `notebook.api.select/text/slider` (worksheet scripts): `val n = slider(…)`
-  returns its default; in the kernel it also registers a widget named after
-  the cell's one val, and the managed cell `<cell>--n` (same name, right
-  below) SHADOWS the declaration for cells further down. That pair is the
-  only sanctioned duplicate name. A worksheet's widget values persist in
-  `<file>.worksheet.sc.state` (SON), never in the script. TODO.md,
-  "Worksheet-script notebook format", step 3.
-- **Direction (TODO.md, "Everything is a reactive var", 2026-12-01)**: one
-  primitive replacing managed cells. Stage one is in: the var handle has
-  `get` (re-run when the value changes) and `updated` (`Some(value)` during
-  a write's transaction; re-run on every write), tracked at RUN time —
-  evaluations report `varReads`/`varObserves`/`varTouches` and the server
-  re-runs those cells when a var is written.
-- `Vars.reactive(name, init)` returns a typed `ReactiveVar[A]` handle
-  (in-memory store, macro-captured type spliced into the managed source).
-  **Readers use the exported binding; writers read through the handle**
-  (`peek`/`update`/`updateAndGet` — no DAG edge, no self-loop). Writes are
-  transactions applied after the writer's cascade and only propagate when the
-  value CHANGED (convergence); divergent read-write cells fail with a named
-  error. Var cells + transitive dependents are excluded from the output cache;
-  kernel restart re-seeds from the declaration.
-- Cross-cell writes to a plain `var` compile (imported setter) but are detected
-  at TASTy level and surfaced as cell warnings.
+- **One primitive**, in `notebook.api` (module `api`, artifact
+  `io.github.bishabosha::notebook-api`, depends only on scon): a `Var[A]`
+  declared as a `val` — `reactive(init)`, `slider`, `select`, `text`,
+  `button`, `form((a = field.text(), b = field.textArea()))`, `watch(path)`.
+  The val's NAME is the var's identity (captured by a macro; not being the
+  right-hand side of a val is a compile error). `A` must have a scon
+  `ReadWriter` — no fallback, by Jamie's call.
+- **Outside the kernel a var is a plain holder of its initial value**, so a
+  file using the library is a complete program (`scala-cli` compiles and
+  runs it; `updated` is always `None` there).
+- **Reads**: `get` (cell re-runs when the value CHANGES), `updated`
+  (`Some(value)` during the transaction of a write; cell re-runs on EVERY
+  write — this replaced `pressed`/`submitted`), `peek` (neither). A form is
+  a `FormVar`, a `Selectable` whose fields read the current state.
+- **Two verdicts, two mechanisms** (Jamie): recompile is static (the API
+  hash, as for any binding); re-run is DYNAMIC — each evaluation reports
+  `varReads` / `varObserves` / `varTouches`, and the server re-runs those
+  cells when a var is written.
+- **Kernel** (`Vars.scala`) hosts the API: the store is keyed by var name
+  and outlives every cell's re-runs, including the declarer's. Re-declaring
+  keeps the value while it still fits the control; a changed default moves
+  it. `EvalContext.trigger` is `var:<name>` during a write's cascade.
+- **Writes are transactions** applied after the writer's cascade; writes
+  from code count like any other. A cell writing a var again while its OWN
+  write is propagated is a cycle (reported); 64 transactions per run bound
+  the rest. Outside writes (browser control, watched path) arrive as
+  `KernelRequest.SetVar` in the widgets' wire encoding.
+- **Controls are view-only.** `WorkspaceService.withControls` presents each
+  control-bearing var to clients as a widget cell `<cell>--<name>` (the
+  shape the UI already draws from: `Cell.managedBy`/`widget`, value in a
+  one-line source). Those cells exist ONLY in `WorkspaceView`; SetWidget on
+  one is `setVar`. `WidgetSpec`/`FieldSpec` survive as the UI's control
+  description; `sourceFor`/`parseValue` as that view's value encoding.
+- **Persistence**: `<file>.state` (SON, both formats, flushed on save only)
+  holds var values, each cell's read set, the controls (so they show before
+  anything runs), and a worksheet's edges. A cell's hash folds in the SON of
+  every var it read, so readers are output-cached; only a cell whose LAST
+  run reacted to a write (`updated` was Some) is not.
+- **Input nodes**: `watch(path)` is a `Var[Long]` the server bumps when the
+  file/directory changes (`pollWatches`, 500ms).
+- Cross-cell writes to a plain `var` compile (imported setter) but are
+  detected at TASTy level and surfaced as cell warnings.
 
 ## Display pipeline
 
@@ -224,17 +225,24 @@ before trusting live-run results.
   DONE/SHIPPED markers honest and include reasoning. Anything specific to the
   proving-ground project goes in ITS repo's docs, not here.
 
-## Current open threads (2026-08-31 — cross-check TODO.md first)
+## Current open threads (2026-12-01 — cross-check TODO.md first)
 
-Open: input nodes (file watcher/timer = a reactive var the server writes) ·
+Open: a TIMER input node (the file/directory one shipped as `watch`) ·
+a var registry in the UI (controls are view-only widget cells for now) ·
 slice D of the incremental engine (per-name invalidation) + compile-dep
-invalidation subsuming the import-change sweep · markdown text cells ·
-`notebook-display-api` artifact · postMessage widget bridge · export/lockfile
-("graduate" to scala-cli) · persistent reactive vars (unblocked: needs only a
-scon ReadWriter) · Selectable/store research (managed-cell values out of
-source — deliberately sequenced after the handle API) · inspector follow-up
-batch (TODO §7: watch persistence, bottom-dock grid, sparklines, pop-out) ·
-`scanFrom` (spelling nicety, unbuilt).
+invalidation subsuming the import-change sweep · markdown text cells (in a
+worksheet they become comments on save) · display types into
+`notebook-api` (the `notebook-display-api` seam) · postMessage widget
+bridge · export/lockfile · inspector follow-up batch (TODO §7) · converter
+from SON notebooks to worksheet scripts · `scanFrom`.
+
+Shipped 2026-12-01 (TODO.md, "Worksheet-script notebook format" and
+"Everything is a reactive var"): a notebook can be a plain `.worksheet.sc`
+(cells = blank-line groups; write-back; file watching with a cell-level
+merge; `--cwd`); duplicate top-level names are an error in both formats;
+state is reactive vars in `notebook.api` with SON-serialized values, and
+managed cells are gone. NOTHING UI-visible from that day was seen in a
+browser — the Chrome extension was not connected.
 
 Shipped 2026-08-31 (from live worksheet use — see TODO §2/§7 and the usecase
 doc for reasoning): widget write handles + `pressed`/`submitted` provenance
