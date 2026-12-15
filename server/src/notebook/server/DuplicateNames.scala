@@ -35,13 +35,7 @@ object DuplicateNames:
     val own = definitions(source).distinctBy(_.name)
     if own.isEmpty then Vector.empty
     else
-      // a `notebook.api` widget (`val n = slider(…)`) and the managed cell
-      // the notebook materializes for it both define `n` on purpose: the
-      // managed cell shadows the declaration's default for the cells below.
-      // That pair is the one sanctioned duplicate.
-      val ownOwner = ordered.find(_.id == id).flatMap(_.managedBy)
-      def paired(c: Cell): Boolean = c.managedBy.contains(id) || ownOwner.contains(c.id)
-      val code = ordered.filter(c => c.kind == CellKind.Code && (c.id == id || !paired(c)))
+      val code = ordered.filter(_.kind == CellKind.Code)
       val at = code.indexWhere(_.id == id)
       // a cell absent from the layout counts as below everything
       val (above, below) =

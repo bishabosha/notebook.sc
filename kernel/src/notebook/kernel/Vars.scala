@@ -1,186 +1,220 @@
 package notebook.kernel
 
 import scala.collection.mutable
-import scala.quoted.*
+import scala.util.control.NonFatal
 
-import notebook.core.{Widget, WidgetSpec}
+import notebook.api.Control
+import notebook.core.{FieldSpec, FormField, WidgetSpec}
 
-/** In-memory reactive variables: the DAG-honest cross-cell `var`.
+/** The kernel's store of reactive vars — the host side of `notebook.api`
+  * (TODO.md, "Everything is a reactive var").
   *
-  * `Vars.reactive("x", init)` declares one; like a widget, the value
-  * materializes downstream in a managed cell exporting `x`, so readers hang
-  * off that cell in the ordinary way. `Vars.set`/`Vars.update` from any cell
-  * are reported to the server, which re-runs the managed cell and its
-  * dependents after the writing cell's cascade — a write is a transaction,
-  * never an invisible mutation.
+  * A var is declared by a cell (`val size = slider(1, 10, 4)`); its STATE
+  * lives here, keyed by the val's name, and outlives re-runs of every cell
+  * including the declaring one. Cells read it through the `notebook.api.Var`
+  * the declaration returned:
   *
-  * The value lives only in kernel memory (no codec): a kernel restart clears
-  * it, the declaring cell re-runs, and `init` re-seeds the store. Cells that
-  * read a reactive var are excluded from the output cache for the same
-  * reason — their results can't be keyed by source hashes alone.
+  *  - `get`     — recorded as a READ: the server re-runs the cell when the
+  *                value changes;
+  *  - `updated` — recorded as an OBSERVATION: the server re-runs the cell on
+  *                every write, and the call answers `Some(value)` during the
+  *                transaction of a write to this var;
+  *  - `peek`    — neither.
+  *
+  * Every var's type has a SON `ReadWriter`: the serialized value is what the
+  * server saves, hands back to a new session ([[seed]]), and folds into the
+  * hashes of the cells that read the var.
+  *
+  * A var with a [[Control]] is edited in the browser. The browser speaks the
+  * widgets' WIRE encoding (a select's choice, a slider's number, a form's
+  * `name=value` lines), not SON; [[toWire]] / [[fromWire]] convert, using
+  * the control to know the value's shape.
   */
-/** The statically typed write side of a reactive var, returned by
-  * [[Vars.reactive]]. Bind it and write through it:
-  * {{{
-  * val log = Vars.reactive("orderLog", Vector.empty[String])
-  * // another cell:      log.update(_ :+ entry)
-  * // downstream reader: orderLog.size
-  * }}}
-  * Writers referencing the handle binding get a real DAG edge onto the
-  * declaring cell, so a fresh session always runs the declaration (seeding
-  * the store) before any writer. Reading stays downstream through the
-  * exported value binding, or (stage one of "everything is a reactive var",
-  * TODO.md) through the handle itself, which now has two reads that DO make
-  * the reading cell re-run, and one that does not:
-  *
-  *  - [[get]]     — the value; the cell re-runs when the value CHANGES;
-  *  - [[updated]] — "is this run part of a write to this var, and with what
-  *                  value"; the cell re-runs on EVERY write;
-  *  - [[peek]]    — the value, with no subscription (for writers).
-  *
-  * Which cells re-run is decided by what they actually read while running:
-  * each evaluation reports the vars it read and observed.
-  */
-final class ReactiveVar[A] private[kernel] (val name: String, cellId: String = ""):
-  def set(value: A): Unit = Vars.set(name, value)
-  def update(f: A => A): Unit = Vars.update[A](name, f)
-
-  /** The current value. Reading it this way subscribes the cell to the
-    * var's VALUE: it re-runs when a write changes the value (a write of an
-    * equal value does not re-run it).
-    */
-  def get: A = Vars.read[A](name)
-
-  /** `Some(current value)` exactly when this cell is running as part of the
-    * transaction of a write to this var — from any writer, changed value or
-    * not — and `None` on every other run. Asking subscribes the cell to the
-    * var's WRITES: it re-runs on every one.
-    *
-    * {{{
-    * request.updated.foreach(r => save(r))   // act on each write, once
-    * }}}
-    *
-    * A cell that observes a var and then writes it sees its own write as a
-    * further transaction, so it must not write unconditionally.
-    */
-  def updated: Option[A] = Vars.observe[A](name, cellId)
-
-  /** The value right now, read from the store WITHOUT a dependency — this
-    * cell will NOT re-run when the var changes. This is the read for
-    * writer cells (seed a local, compute, `set` once at the end): reading
-    * the exported binding instead would make the writer depend on the var
-    * and re-run after its own write. Reactive readers use the binding.
-    */
-  def peek: A = Vars.get[A](name)
-
-  /** Atomic read-modify-write that returns the new value, so the cell can
-    * display or reuse the result without touching the reactive binding.
-    * Multiple calls in one cell compose — each sees the previous result.
-    */
-  def updateAndGet(f: A => A): A =
-    Vars.update[A](name, f)
-    Vars.get[A](name)
-
-  override def toString: String = s"ReactiveVar($name)"
-
 object Vars:
-  private val store = mutable.Map.empty[String, Any]
-  private val declaredTypes = mutable.Map.empty[String, String]
-  private val writeLog = mutable.LinkedHashSet.empty[String]
-  // every write of the current evaluation, changed value or not
-  private val touchLog = mutable.LinkedHashSet.empty[String]
-  // vars the current evaluation read through `get` / asked `updated` of
+
+  private final class Entry(
+      var value: Any,
+      var default: Any,
+      var control: Option[Control],
+      var write: Any => String,
+      var read: String => Option[Any]
+  )
+
+  private val store = mutable.LinkedHashMap.empty[String, Entry]
+  // saved values handed over by the server for this session, by var name
+  private val seeds = mutable.Map.empty[String, String]
+
+  // --- what the current evaluation did ---
+  private val writeLog = mutable.LinkedHashSet.empty[String] // changed the value
+  private val touchLog = mutable.LinkedHashSet.empty[String] // wrote, changed or not
   private val readLog = mutable.LinkedHashSet.empty[String]
   private val observeLog = mutable.LinkedHashSet.empty[String]
+  private val declLog = mutable.LinkedHashSet.empty[String]
+  private val valueLog = mutable.LinkedHashSet.empty[String] // declared or changed
 
-  /** Declare a reactive var and get its typed write handle. The static type
-    * is captured and spliced into the managed cell's source, so downstream
-    * cells see `x: A`, not `Any`. Re-declaring keeps the current value unless
-    * the type changed; `init` only runs when there is no value to keep.
+  /** What the server threads into every evaluation of a var's write
+    * transaction, as the cascade's trigger.
     */
-  inline def reactive[A](name: String, init: => A): ReactiveVar[A] =
-    ${ reactiveImpl[A]('name, 'init) }
+  def triggerOf(name: String): String = s"var:$name"
 
-  private def reactiveImpl[A: Type](name: Expr[String], init: Expr[A])(using Quotes): Expr[ReactiveVar[A]] =
-    import quotes.reflect.*
-    val shown = TypeRepr.of[A].show
-    '{ Vars.register[A]($name, ${ Expr(shown) }, () => $init) }
+  // the kernel hosts `notebook.api`: from here on every var's state is ours
+  notebook.api.NotebookHost.install(new notebook.api.Host:
+    def declare(name: String, control: Option[Control], init: () => Any, write: Any => String, read: String => Option[Any]): Unit =
+      Vars.declare(name, control, init, write, read)
+    def get(name: String): Any = { readLog += name; entry(name).value }
+    def peek(name: String): Any = entry(name).value
+    def updated(name: String): Option[Any] =
+      observeLog += name
+      if EvalContext.trigger.contains(triggerOf(name)) then Some(entry(name).value) else None
+    def set(name: String, value: Any): Unit = Vars.set(name, value)
+  )
 
-  def register[A](name: String, tpe: String, init: () => A): ReactiveVar[A] =
-    WidgetRuntime.register(Widget(name, WidgetSpec.ReactiveVar(tpe)))
-    val typeChanged = declaredTypes.get(name).exists(_ != tpe)
-    if typeChanged || !store.contains(name) then store(name) = init()
-    declaredTypes(name) = tpe
-    ReactiveVar[A](name, WidgetRuntime.managedIdFor(name))
-
-  /** [[ReactiveVar.get]]: the value, recording that this evaluation read it. */
-  def read[A](name: String): A =
-    readLog += name
-    get[A](name)
-
-  /** [[ReactiveVar.updated]]: the server threads the var whose write is
-    * being propagated into every evaluation of that transaction, as the
-    * cascade's trigger (the var's managed cell id).
+  /** Touching the object installs the host; the evaluator does so before any
+    * cell runs.
     */
-  def observe[A](name: String, cellId: String): Option[A] =
-    observeLog += name
-    if cellId.nonEmpty && EvalContext.trigger.contains(cellId) then Some(get[A](name)) else None
+  def ensureHosting(): Unit = ()
 
-  /** Read the current value — this is what the managed cell's generated
-    * source calls; user cells read the exported binding instead.
-    */
-  def get[A](name: String): A = store.get(name) match
-    case Some(v) => v.asInstanceOf[A]
-    case None =>
-      throw IllegalStateException(
-        s"reactive var '$name' is not initialized — run its declaring cell first"
-      )
-
-  /** Overwrite the value. The managed cell and its dependents re-run after
-    * the writing cell's own cascade completes — but only when the value
-    * actually CHANGED. That change-detection is what lets a cell read and
-    * write the same var: the re-run writes the same value again, nothing
-    * propagates, and the cascade converges instead of cycling.
-    */
-  def set[A](name: String, value: A): Unit =
-    require(
-      store.contains(name),
-      s"reactive var '$name' is not declared — declare it with Vars.reactive first"
+  private def entry(name: String): Entry =
+    store.getOrElse(
+      name,
+      throw IllegalStateException(s"reactive var '$name' is not declared in this session — run its declaring cell first")
     )
+
+  private def declare(name: String, control: Option[Control], init: () => Any, write: Any => String, read: String => Option[Any]): Unit =
+    require(name.matches("[A-Za-z_][A-Za-z0-9_]*"), s"a reactive var's name must be a plain identifier: '$name'")
+    require(!declLog(name), s"reactive var '$name' is declared twice in one cell")
+    store.get(name) match
+      case None =>
+        // a saved value wins over the initializer, once per session
+        val default = init()
+        val restored = seeds.remove(name).flatMap(text => read(text)).filter(valid(control, _))
+        store(name) = Entry(restored.getOrElse(default), default, control, write, read)
+      case Some(e) =>
+        // Re-declared (its cell re-ran). The state survives, unless it no
+        // longer fits: the type changed (the new codec cannot write the old
+        // value), the editor no longer allows it (an option went away), or
+        // the declared default itself changed — which is how a declaration
+        // deliberately moves a control (`select(files, default = justWritten)`).
+        val fits = (try { write(e.value); true } catch case NonFatal(_) => false) && valid(control, e.value)
+        val default = if control.isDefined || !fits then init() else e.default
+        if !fits || default != e.default then e.value = default
+        e.default = default
+        e.control = control
+        e.write = write
+        e.read = read
+    declLog += name
+    valueLog += name
+
+  private def set(name: String, value: Any): Unit =
+    val e = entry(name)
     val changed =
-      try store(name) != value
-      catch case _: Throwable => true // unequatable values always propagate
-    store(name) = value
+      try e.value != value
+      catch case NonFatal(_) => true // unequatable values always propagate
+    e.value = value
     touchLog += name
-    if changed then writeLog += name
+    if changed then
+      writeLog += name
+      valueLog += name
 
-  /** Read-modify-write in one step (`Vars.update[Int]("n", _ + 1)`). */
-  def update[A](name: String, f: A => A): Unit =
-    set(name, f(get[A](name)))
+  /** Is `value` something this editor could hold? */
+  private def valid(control: Option[Control], value: Any): Boolean = control match
+    case Some(Control.Select(options))    => options.contains(value)
+    case Some(Control.Slider(min, max, _)) => value match
+        case n: Int => n >= min && n <= max
+        case _      => false
+    case _ => true
 
-  private[kernel] def beginWrites(): Unit =
-    writeLog.clear()
-    touchLog.clear()
-    readLog.clear()
-    observeLog.clear()
-  private[kernel] def endWrites(): Vector[String] =
-    val ws = writeLog.toVector
-    writeLog.clear()
-    ws
+  // --- the browser's wire encoding ---
+
+  private def scalarToWire(value: Any): String = String.valueOf(value)
+
+  private def scalarFromWire(control: Control, wire: String): Option[Any] = control match
+    case Control.Slider(_, _, _) | Control.Button(_) => wire.toIntOption
+    case Control.Watch(_)                            => wire.toLongOption
+    case _                                           => Some(wire)
+
+  private def toWire(e: Entry): String = e.control match
+    case Some(Control.Form(fields)) =>
+      WidgetSpec.encodeFields(
+        fields.map(_._1).zip(e.value.asInstanceOf[Product].productIterator.map(scalarToWire))
+      )
+    case _ => scalarToWire(e.value)
+
+  private def fromWire(e: Entry, wire: String): Option[Any] = e.control match
+    case Some(Control.Form(fields)) =>
+      val got = WidgetSpec.decodeFields(wire)
+      val current = e.value.asInstanceOf[Product].productIterator.toVector
+      val values = fields.zip(current).map { case ((name, control), now) =>
+        got.get(name).flatMap(scalarFromWire(control, _)).getOrElse(now)
+      }
+      Some(Tuple.fromArray(values.map(_.asInstanceOf[Object]).toArray))
+    case Some(control) => scalarFromWire(control, wire)
+    case None          => None
+
+  /** The control as the UI's widget spec (defaults are the declared ones). */
+  private def specOf(e: Entry): Option[WidgetSpec] =
+    def field(control: Control, default: Any): Option[FieldSpec] = control match
+      case Control.Select(options)      => Some(FieldSpec.Select(options, scalarToWire(default)))
+      case Control.Text                 => Some(FieldSpec.TextInput(scalarToWire(default)))
+      case Control.TextArea             => Some(FieldSpec.TextArea(scalarToWire(default)))
+      case Control.Slider(min, max, st) => Some(FieldSpec.IntSlider(min, max, st, default.asInstanceOf[Int]))
+      case _                            => None
+    e.control.flatMap {
+      case Control.Button(label) => Some(WidgetSpec.Button(label))
+      case Control.Watch(_)      => None
+      case Control.Form(fields) =>
+        val defaults = e.default.asInstanceOf[Product].productIterator.toVector
+        val specs = fields.zip(defaults).flatMap { case ((name, control), d) => field(control, d).map(FormField(name, _)) }
+        Some(WidgetSpec.Form(specs))
+      case scalar => field(scalar, e.default).map(FieldSpec.widen)
+    }
+
+  // --- the server's side of the conversation ---
+
+  final case class Declared(name: String, control: Option[WidgetSpec], watch: Option[String])
+  final case class Value(name: String, son: String, wire: String)
+
+  private[kernel] def seed(values: Iterable[(String, String)]): Unit = seeds ++= values
+
+  /** A write from outside the kernel — the browser's control, or the server
+    * for a watched path. None when the var is unknown or the text does not
+    * fit; else whether the value changed, and the new value.
+    */
+  private[kernel] def setFromWire(name: String, wire: String): Option[(Boolean, Value)] =
+    for
+      e <- store.get(name)
+      value <- fromWire(e, wire)
+    yield
+      val changed = try e.value != value catch case NonFatal(_) => true
+      e.value = value
+      (changed, valueOf(name, e))
+
+  private def valueOf(name: String, e: Entry): Value =
+    Value(name, try e.write(e.value) catch case NonFatal(_) => "", toWire(e))
+
+  private[kernel] def begin(): Unit =
+    Seq(writeLog, touchLog, readLog, observeLog, declLog, valueLog).foreach(_.clear())
+
   private def drain(log: mutable.LinkedHashSet[String]): Vector[String] =
     val names = log.toVector
     log.clear()
     names
-  /** every var written by the evaluation just finished, changed or not */
+
+  private[kernel] def endWrites(): Vector[String] = drain(writeLog)
   private[kernel] def endTouches(): Vector[String] = drain(touchLog)
   private[kernel] def endReads(): Vector[String] = drain(readLog)
   private[kernel] def endObserves(): Vector[String] = drain(observeLog)
+  private[kernel] def endDeclared(): Vector[Declared] =
+    drain(declLog).flatMap { name =>
+      store.get(name).map { e =>
+        Declared(name, specOf(e), e.control.collect { case Control.Watch(path) => path })
+      }
+    }
+  private[kernel] def endValues(): Vector[Value] =
+    drain(valueLog).flatMap(name => store.get(name).map(valueOf(name, _)))
 
   /** Kernel reset: all session state is gone, including var values. */
   private[kernel] def clear(): Unit =
     store.clear()
-    declaredTypes.clear()
-    writeLog.clear()
-    touchLog.clear()
-    readLog.clear()
-    observeLog.clear()
+    seeds.clear()
+    begin()

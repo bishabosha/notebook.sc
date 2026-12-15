@@ -100,17 +100,4 @@ class DuplicateNamesSuite extends munit.FunSuite:
     assert(d.message.contains("also defined below in cell c2"), d.message)
   }
 
-  test("a widget declaration and its managed cell are the one sanctioned duplicate") {
-    val ws = Vector(
-      Cell("n", CellKind.Code, "val n = slider(1, 10, 4)"),
-      Cell("n--n", CellKind.Code, "val n: Int = 7", managedBy = Some("n")),
-      Cell("other", CellKind.Code, "val n = 99")
-    )
-    val pair = ws.take(2)
-    assertEquals(clashes("n", pair), Vector.empty)
-    assertEquals(clashes("n--n", pair), Vector.empty)
-    // the declaration still clashes with any OTHER definer
-    assertEquals(clashes("n", ws).map(_.other), Vector("other"))
-    assertEquals(clashes("other", ws).map(c => (c.other, c.otherIsAbove)), Vector(("n--n", true)))
-  }
 

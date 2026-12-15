@@ -411,8 +411,7 @@ final class Evaluator(
 
     val loader = CellLayerLoader(outDir, chainLoader)
     val execStarted = System.nanoTime()
-    WidgetRuntime.begin(id) // registrations are a side effect of class init below
-    Vars.beginWrites()
+    Vars.begin() // declarations and reads are side effects of class init below
     val (initResult, stdout) = captureOutput(onStdout) {
       try
         val cls = Class.forName(objectName + "$", true, loader)
@@ -424,29 +423,12 @@ final class Evaluator(
     }
 
     val execMs = (System.nanoTime() - execStarted) / 1_000_000
-    // a `notebook.api` widget takes the name of the cell's one top-level
-    // val (`val n = slider(…)`): the managed cell then exports `n` right
-    // below, shadowing this cell's default for every cell further down
-    val selfDeclared = WidgetRuntime.endSelfDeclared()
-    val (apiWidgets, apiWidgetWarnings) = selfDeclared match
-      case Vector() => (Vector.empty[notebook.core.Widget], Vector.empty[String])
-      case Vector(spec) if scan.valNames.sizeIs == 1 && scan.definedNames.sizeIs == 1 =>
-        (Vector(notebook.core.Widget(scan.valNames.head, spec)), Vector.empty[String])
-      case _ =>
-        (
-          Vector.empty[notebook.core.Widget],
-          Vector(
-            "a notebook.api widget is live only as the whole right-hand side of its own " +
-              "top-level val, alone in its cell (`val n = slider(1, 10, 4)`); here it is just " +
-              "its default value"
-          )
-        )
-    val widgets = WidgetRuntime.end() ++ apiWidgets
-    val widgetWrites = WidgetRuntime.endWrites().map(KernelProtocol.WidgetWrite(_, _))
     val varWrites = Vars.endWrites()
     val varTouches = Vars.endTouches()
     val varReads = Vars.endReads()
     val varObserves = Vars.endObserves()
+    val varValues = Vars.endValues().map(v => KernelProtocol.VarValue(v.name, v.son, v.wire))
+    val varDecls = Vars.endDeclared().map(d => KernelProtocol.VarDecl(d.name, d.control, d.watch))
 
     initResult match
       case Left(e) =>
@@ -581,15 +563,16 @@ final class Evaluator(
           val ownerCell = objectToCell.getOrElse(ownerObject, ownerObject.stripPrefix("Cell_"))
           s"this cell assigns to var '$varName' defined in cell '$ownerCell' — the DAG cannot see " +
             s"writes: dependents of '$ownerCell' will not re-run and cached results go stale. " +
-            "Use a reactive var instead: notebook.kernel.Vars.reactive/set."
+            "Use a reactive var instead: `val x = notebook.api.reactive(…)`, then `x.set(…)`."
         }
 
         val durationMs = (System.nanoTime() - started) / 1_000_000
         KernelResponse.Evaluated(
           id, bindings, display, used, dependsOn, stdout, durationMs, objectName, outDir.toString,
-          exports, resultType, compileMs, execMs, widgets, varWrites, widgetWrites,
-          warnings ++ apiWidgetWarnings,
-          varTouches = varTouches, varReads = varReads, varObserves = varObserves
+          exports, resultType, compileMs, execMs, varWrites,
+          warnings,
+          varTouches = varTouches, varReads = varReads, varObserves = varObserves,
+          varValues = varValues, varDecls = varDecls
         )
 
   private def captureOutput[A](onChunk: String => Unit)(body: => A): (A, String) =

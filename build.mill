@@ -66,13 +66,14 @@ object dataframe extends Common with PublishModule {
 /** The library a notebook stored as a worksheet script depends on
   * (`//> using dep io.github.bishabosha::notebook-api:<version>`): widgets as
   * ordinary values that are just their defaults under scala-cli and other
-  * worksheet tools, and live when the kernel hosts them. Dependency-free on
-  * purpose. `./mill api.publishLocal` puts it in ~/.ivy2/local for scala-cli.
+  * worksheet tools, and live when the kernel hosts them. Depends only on scon. `./mill api.publishLocal` puts it in ~/.ivy2/local for scala-cli.
   * (Display types are still to move here — the `notebook-display-api` TODO.)
   */
 object api extends Common with PublishModule {
   def artifactName = "notebook-api"
-  def publishVersion = "0.1.0"
+  def publishVersion = "0.2.0"
+  // every reactive var is serialized with a SON ReadWriter
+  def mvnDeps = Seq(mvn"io.github.bishabosha::scala-object-notation::${V.scon}")
   def pomSettings = PomSettings(
     description = "Widgets and display for notebook.sc worksheet scripts",
     organization = "io.github.bishabosha",

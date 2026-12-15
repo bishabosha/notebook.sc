@@ -88,6 +88,13 @@ final class KernelLoop(input: BufferedReader, output: PrintStream, evaluator: Ev
             case KernelRequest.Invalidate(id) => evaluator.invalidate(id); KernelResponse.Ack
             case KernelRequest.SeedImports(id, imports) =>
               evaluator.seedImports(id, imports); KernelResponse.Ack
+            case KernelRequest.SeedVars(values) =>
+              Vars.seed(values.map(v => v.name -> v.son)); KernelResponse.Ack
+            case KernelRequest.SetVar(name, wire) =>
+              Vars.setFromWire(name, wire) match
+                case Some((changed, v)) =>
+                  KernelResponse.VarSet(changed, Some(VarValue(v.name, v.son, v.wire)))
+                case None => KernelResponse.VarSet(false, None)
             case KernelRequest.Reset          => evaluator.reset(); KernelResponse.Ack
             case KernelRequest.FetchSlice(id, binding, offset, count) =>
               evaluator.fetchSlice(id, binding, offset, count)

@@ -17,7 +17,23 @@ object KernelProtocol:
     * a reactive-var write, but durable (rewrites the managed cell's source).
     * `value` uses the same wire encoding as SetWidget ("+1" = button press).
     */
-  final case class WidgetWrite(name: String, value: String)
+  /** A reactive var's current value as SON text (scala-object-notation) —
+    * only for vars whose type has a `ReadWriter`. The one serialized form
+    * used to persist a var, to restore it in a new kernel session, and to
+    * key the cached outputs of cells that read it.
+    */
+  final case class VarValue(
+      name: String,
+      son: String,
+      /** the same value in the widgets' wire encoding, for the var's control */
+      wire: String = ""
+  )
+
+  /** A reactive var a cell declared: the control that edits it (as the UI's
+    * widget spec — none for plain state), and the path the server must watch
+    * for it, if it is an input from disk.
+    */
+  final case class VarDecl(name: String, control: Option[WidgetSpec] = None, watch: Option[String] = None)
 
   enum KernelRequest:
     case Ping
@@ -45,6 +61,16 @@ object KernelProtocol:
       * evaluation supersedes the seed.
       */
     case SeedImports(id: CellId, imports: Vector[String])
+    /** Saved values for reactive vars, by name: a var declared later in
+      * this session starts from its saved value instead of its initializer
+      * (if the text still reads as the var's type).
+      */
+    case SeedVars(values: Vector[VarValue])
+    /** Write a var from outside the kernel — the browser's control, or the
+      * server for a watched path — in the widgets' wire encoding. Answered
+      * with [[KernelResponse.VarSet]]; the server then re-runs the readers.
+      */
+    case SetVar(name: String, wire: String)
     /** Drop all state; next evals start from scratch. */
     case Reset
     /** Read a slice of an evaluated binding's live value — on-demand display
@@ -90,19 +116,10 @@ object KernelProtocol:
         compileMs: Long = 0L,
         /** kernel-side execution (class-init) time */
         execMs: Long = 0L,
-        /** widgets the cell registered while executing (`Widgets.select` etc.)
-          * — the server materializes one managed cell per entry
-          */
-        widgets: Vector[Widget] = Vector.empty,
-        /** reactive vars the cell wrote (`Vars.set`) — the server re-runs
-          * their managed cells (and dependents) after this cell's cascade
+        /** reactive vars whose VALUE the cell changed — the server re-runs
+          * their readers after this cell's cascade
           */
         varWrites: Vector[String] = Vector.empty,
-        /** widgets the cell wrote through a handle (`h.set`/`h.press`) — the
-          * server applies them after this cell's cascade via the SetWidget
-          * path (rewrite managed source + run)
-          */
-        widgetWrites: Vector[WidgetWrite] = Vector.empty,
         /** non-fatal kernel findings, e.g. a write to another cell's `var`
           * that the DAG cannot see
           */
@@ -119,8 +136,20 @@ object KernelProtocol:
         /** reactive vars the cell asked `updated` of: it re-runs on every
           * write to one of them
           */
-        varObserves: Vector[String] = Vector.empty
+        varObserves: Vector[String] = Vector.empty,
+        /** serialized values of the vars this evaluation declared or
+          * changed (those that can be serialized)
+          */
+        varValues: Vector[VarValue] = Vector.empty,
+        /** the vars this evaluation declared — a cell's vars are exactly
+          * the ones its last evaluation declared
+          */
+        varDecls: Vector[VarDecl] = Vector.empty
     )
+    /** Reply to SetVar: `value` is None when the var is not declared in this
+      * session or the text did not fit its type.
+      */
+    case VarSet(changed: Boolean, value: Option[VarValue])
     case EvalFailed(id: CellId, message: String, diagnostics: Vector[Diagnostic], stdout: String)
     /** table-shaped values fill `rows` (headers come from the original
       * display); other collections fill `items`

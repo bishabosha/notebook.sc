@@ -59,15 +59,6 @@ class WidgetModelSuite extends munit.FunSuite:
     val missing = WidgetSpec.encodeFields(Seq("pattern" -> "x"))
     assert(!WidgetSpec.validate(form, missing))
 
-  test("reactive var sourceFor reads the kernel store; not UI-settable"):
-    val spec = WidgetSpec.ReactiveVar("List[Int]")
-    assertEquals(
-      WidgetSpec.sourceFor("acc", spec, ""),
-      "val acc: List[Int] = notebook.kernel.Vars.get[List[Int]](\"acc\")"
-    )
-    assert(!WidgetSpec.validate(spec, "anything"))
-    assertEquals(WidgetSpec.parseValue("acc", spec, "whatever"), None)
-
   test("workspace round-trips widget cells through the file format"):
     val widget = Widget("category", WidgetSpec.Select(Vector("food", "rent"), "food"))
     val ws = Workspace(
@@ -93,9 +84,9 @@ class WidgetModelSuite extends munit.FunSuite:
         Cell(
           "c1--acc",
           CellKind.Code,
-          WidgetSpec.sourceFor("acc", WidgetSpec.ReactiveVar("Int"), ""),
+          WidgetSpec.sourceFor("acc", WidgetSpec.IntSlider(0, 9, 1, 3), "4"),
           managedBy = Some("c1"),
-          widget = Some(Widget("acc", WidgetSpec.ReactiveVar("Int"))),
+          widget = Some(Widget("acc", WidgetSpec.IntSlider(0, 9, 1, 3))),
           registeredUnder = Some("abcd1234")
         )
       ),

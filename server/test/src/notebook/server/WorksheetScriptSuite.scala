@@ -174,30 +174,7 @@ class WorksheetScriptSuite extends munit.FunSuite:
     )
   }
 
-  test("a widget statement is lifted into a cell of its own") {
-    val text =
-      """import notebook.api.*
-        |val suffix = select(Seq("", "_example")) // which input
-        |val input = "day01" + suffix
-        |val n = notebook.api.slider(1, 10, 4)
-        |val t = api.text("x"); val after = 1
-        |""".stripMargin
-    assertEquals(
-      split(text),
-      Vector(
-        "import notebook.api.*",
-        "val suffix = select(Seq(\"\", \"_example\")) // which input",
-        "val input = \"day01\" + suffix",
-        "val n = notebook.api.slider(1, 10, 4)",
-        "val t = api.text(\"x\");",
-        "val after = 1"
-      )
-    )
-  }
 
-  test("only a whole-right-hand-side widget call is lifted") {
-    assertEquals(split("val a = 1\nval b = slider(1, 10, 4) * 2\nval c = xs.select(1)\n").length, 1)
-  }
 
   // --- write-back ---
 
@@ -206,7 +183,8 @@ class WorksheetScriptSuite extends munit.FunSuite:
       |
       |
       |val a = 1 // one
-      |val b = select(Seq("x"))
+      |val b = Seq("x")
+      |
       |val c = b
       |
       |def f(x: Int) =
@@ -221,7 +199,7 @@ class WorksheetScriptSuite extends munit.FunSuite:
   private def ids(text: String) = WorksheetScript.assignIds(split(text))
 
   test("rendering untouched cells reproduces the file byte for byte") {
-    for text <- Seq(sample, "val a = 1", "val a = 1\n", "\n\n  val a = 1\n\n\nval b = 2\n\n\n", "val t = text(\"x\"); val u = 1\n") do
+    for text <- Seq(sample, "val a = 1", "val a = 1\n", "\n\n  val a = 1\n\n\nval b = 2\n\n\n", "val t = \"x\"; val u = 1\n") do
       val layout = WorksheetScript.layout(text)
       val cells = WorksheetScript.assignIds(layout.sources)
       assertEquals(WorksheetScript.render(layout, cells.map(_._1), cells), text)
@@ -238,21 +216,21 @@ class WorksheetScriptSuite extends munit.FunSuite:
   }
 
   test("new, removed and moved cells are separated by one blank line") {
-    val text = "val a = 1\n\n\n\nval b = 2\nval w = slider(1, 2, 1)\nval c = 3\n"
+    val text = "val a = 1\n\n\n\nval b = 2\n\nval c = 3\n"
     val layout = WorksheetScript.layout(text)
     val cells = WorksheetScript.assignIds(layout.sources)
     val baseIds = cells.map(_._1)
-    assertEquals(baseIds, Vector("a", "b", "w", "c"))
+    assertEquals(baseIds, Vector("a", "b", "c"))
     val src = cells.toMap
     // added between a and b
     assertEquals(
-      WorksheetScript.render(layout, baseIds, Vector("a" -> src("a"), "c9" -> "val n = 9", "b" -> src("b"), "w" -> src("w"), "c" -> src("c"))),
-      "val a = 1\n\nval n = 9\n\nval b = 2\nval w = slider(1, 2, 1)\nval c = 3\n"
+      WorksheetScript.render(layout, baseIds, Vector("a" -> src("a"), "c9" -> "val n = 9", "b" -> src("b"), "c" -> src("c"))),
+      "val a = 1\n\nval n = 9\n\nval b = 2\n\nval c = 3\n"
     )
-    // b removed: a and w were not neighbours
+    // b removed: a and c were not neighbours
     assertEquals(
-      WorksheetScript.render(layout, baseIds, Vector("a" -> src("a"), "w" -> src("w"), "c" -> src("c"))),
-      "val a = 1\n\nval w = slider(1, 2, 1)\nval c = 3\n"
+      WorksheetScript.render(layout, baseIds, Vector("a" -> src("a"), "c" -> src("c"))),
+      "val a = 1\n\nval c = 3\n"
     )
     // last cell removed, empty cell ignored
     assertEquals(
@@ -262,14 +240,6 @@ class WorksheetScriptSuite extends munit.FunSuite:
     assertEquals(WorksheetScript.render(layout, baseIds, Vector.empty), "")
   }
 
-  test("a same-line separator is not kept next to an edited cell") {
-    val text = "val a = 1; val w = slider(1, 2, 1)\n"
-    val layout = WorksheetScript.layout(text)
-    val cells = WorksheetScript.assignIds(layout.sources)
-    assertEquals(cells.map(_._1), Vector("a", "w"))
-    val edited = Vector("a" -> "val a = 1 // note", cells(1))
-    assertEquals(WorksheetScript.render(layout, cells.map(_._1), edited), "val a = 1 // note\nval w = slider(1, 2, 1)\n")
-  }
 
   test("re-read cells keep their ids: by text, then by defined name") {
     val known = ids("println(1)\n\nval a = 1\n\nval b = a\n\na + b\n")

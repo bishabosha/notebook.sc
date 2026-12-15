@@ -91,9 +91,7 @@ object WorksheetScript:
         for i <- 0 until spans.length - 1 do
           val gapStart = spans(i)._2
           val gap = text.substring(gapStart, spans(i + 1)._1)
-          // a widget statement is always a cell of its own, blank line or not
-          val forced = stmts(i).isWidget || stmts(i + 1).isWidget
-          firstBlankRun(gap).orElse(if forced then Some(lineBreak(gap)) else None).foreach { (from, until) =>
+          firstBlankRun(gap).foreach { (from, until) =>
             // before the blank line: trailing comments of the group above;
             // after it: leading comments of the group below
             out += ((pieceStart, gapStart + from))
@@ -248,16 +246,13 @@ object WorksheetScript:
       Parser(sourceFile)(using summon[Context].withSource(sourceFile)).blockStatSeq()
     catch case NonFatal(_) => Nil
 
-  /** A top-level statement at `[start, end)`. `isWidget`: it has the shape
-    * of a `notebook.api` widget declaration — see [[looksLikeWidget]].
-    */
-  private final case class Stmt(start: Int, end: Int, isWidget: Boolean)
+  private final case class Stmt(start: Int, end: Int)
 
   /** Top-level statements, ordered and non-overlapping. */
   private def statements(text: String): Vector[Stmt] =
     val raw = parse(text).iterator
       .filter(_.span.exists)
-      .map(t => Stmt(t.span.start.max(0), t.span.end.min(text.length), looksLikeWidget(t)))
+      .map(t => Stmt(t.span.start.max(0), t.span.end.min(text.length)))
       .filter(st => st.end > st.start)
       .toVector
       .sortBy(_.start)
@@ -266,36 +261,6 @@ object WorksheetScript:
     raw.foldLeft(Vector.empty[Stmt]) { (acc, st) =>
       if acc.lastOption.forall(_.end <= st.start) then acc :+ st else acc
     }
-
-  private val widgetCalls = Set("select", "text", "slider")
-
-  /** `val x = select(…)` / `text(…)` / `slider(…)`, bare or qualified by
-    * `api` (`notebook.api.slider(…)`). A widget is live only alone in its
-    * cell (the kernel names it after the cell's one val), so such a
-    * statement is lifted into a cell of its own.
-    *
-    * This is a guess from the syntax — whether the call really is the
-    * library's is only known once it evaluates. A wrong guess is harmless:
-    * an unrelated `select(…)` merely gets a cell to itself.
-    */
-  private def looksLikeWidget(tree: untpd.Tree): Boolean =
-    def callee(t: untpd.Tree): Option[untpd.Tree] = t match
-      case untpd.Apply(fun: untpd.Apply, _) => callee(fun)
-      case untpd.Apply(fun, _)              => Some(fun)
-      case _                                => None
-    tree match
-      case vd: untpd.ValDef =>
-        // straight from the parser the right-hand side is a plain tree
-        val rhs = vd.unforcedRhs match
-          case t: untpd.Tree @unchecked => Some(t)
-          case _                        => None
-        rhs.flatMap(callee).exists {
-          case untpd.Ident(name)                       => widgetCalls(name.toString)
-          case untpd.Select(untpd.Ident(q), name)      => q.toString == "api" && widgetCalls(name.toString)
-          case untpd.Select(untpd.Select(_, q), name)  => q.toString == "api" && widgetCalls(name.toString)
-          case _                                       => false
-        }
-      case _ => false
 
   private def firstDefinedName(source: String): Option[String] =
     parse(source).collectFirst {
@@ -357,15 +322,6 @@ object WorksheetScript:
     // a pending run but is never blank itself
     if runStart >= 0 then runs += ((runStart, lineStart))
     runs.result()
-
-  /** Where to cut a gap that has no blank line: after its first line break
-    * (a trailing comment stays with the statement above), or at its end when
-    * both statements share a line.
-    */
-  private def lineBreak(gap: String): (Int, Int) =
-    gap.indexOf('\n') match
-      case -1 => (gap.length, gap.length)
-      case i  => (i + 1, i + 1)
 
   private def firstBlankRun(gap: String): Option[(Int, Int)] = blankRuns(gap).headOption
   private def lastBlankRun(gap: String): Option[(Int, Int)] = blankRuns(gap).lastOption

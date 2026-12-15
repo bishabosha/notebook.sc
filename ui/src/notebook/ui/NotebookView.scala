@@ -284,17 +284,7 @@ object NotebookView:
             onClick --> (_ => send((latest().toIntOption.getOrElse(0) + 1).toString))
           )
         case WidgetSpec.Form(formFields) => formControl(w.name, formFields, valueSig, latest, send)
-        case WidgetSpec.ReactiveVar(tpe) =>
-          span(cls := "widget-note", s"reactive var · ${shortTypeName(tpe)}")
     )
-
-  /** Display-only shortening of the macro-captured (fully qualified) type in
-    * a reactive var's spec — the FQN belongs in the generated source, not on
-    * screen (`scala.collection.immutable.Vector[scala.Predef.String]` →
-    * `Vector[String]`).
-    */
-  private def shortTypeName(tpe: String): String =
-    tpe.replaceAll("""[A-Za-z_][A-Za-z0-9_]*\.""", "")
 
   /** A form: field edits stay local to the control; submit sends the whole
     * value atomically, so dependents re-run once with a consistent snapshot.

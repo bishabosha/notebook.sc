@@ -56,12 +56,6 @@ enum WidgetSpec derives ReadWriter, CanEqual:
     * macro cannot handle on Scala 3.8).
     */
   case Form(fields: Vector[FormField])
-  /** An in-memory reactive variable (`Vars.reactive`): the managed cell reads
-    * the kernel store, so there is no value in the source and the cell (plus
-    * its dependents) is never output-cached. `tpe` is the declared Scala
-    * type, spliced into the generated source.
-    */
-  case ReactiveVar(tpe: String)
 
 object WidgetSpec:
 
@@ -72,7 +66,6 @@ object WidgetSpec:
     case Button(_)                   => "0"
     case Form(fields)                =>
       encodeFields(fields.map(f => f.name -> defaultValue(FieldSpec.widen(f.spec))))
-    case ReactiveVar(_) => ""
 
   def validate(spec: WidgetSpec, value: String): Boolean = spec match
     case Select(options, _) => options.contains(value)
@@ -84,7 +77,6 @@ object WidgetSpec:
       val got = decodeFields(value)
       fields.forall(f => got.get(f.name).exists(validate(FieldSpec.widen(f.spec), _)))
         && got.keySet == fields.map(_.name).toSet
-    case ReactiveVar(_) => false // set from kernel code (Vars.set), never the UI
 
   /** The managed cell's whole source: one literal binding. The value lives in
     * the source itself, so hashing, staleness, caching, serialization, and the
@@ -105,8 +97,6 @@ object WidgetSpec:
           .map((n, sp) => s"$n = ${literal(sp, got.getOrElse(n, defaultValue(sp)))}")
           .mkString("(", ", ", ")")
         s"val $name: $tpe = $rhs"
-      case ReactiveVar(tpe) =>
-        s"val $name: $tpe = notebook.kernel.Vars.get[$tpe](\"$name\")"
 
   /** Read the current value back out of a managed cell's source (the inverse
     * of [[sourceFor]]; None when the source was edited out of shape).
@@ -138,17 +128,16 @@ object WidgetSpec:
             fields.map(f => f.name -> got.getOrElse(f.name, defaultValue(FieldSpec.widen(f.spec))))
           )
         }
-    case ReactiveVar(_) => None
 
   private def scalarType(spec: WidgetSpec): String = spec match
     case Select(_, _) | TextInput(_)       => "String"
     case IntSlider(_, _, _, _) | Button(_) => "Int"
-    case Form(_) | ReactiveVar(_)          => "Nothing" // rejected at declaration
+    case Form(_)                           => "Nothing" // rejected at declaration
 
   private def literal(spec: WidgetSpec, value: String): String = spec match
     case Select(_, _) | TextInput(_)       => s"\"${escape(value)}\""
     case IntSlider(_, _, _, _) | Button(_) => value.toIntOption.getOrElse(0).toString
-    case Form(_) | ReactiveVar(_)          => "???"
+    case Form(_)                           => "???"
 
   /** Wire/composite encoding of a form's fields: one `name=value` line per
     * field, values escaping backslash and newline. Deterministic (field

@@ -277,7 +277,26 @@ object ServerMain:
     val hub = EventHub()
     kernel.onStdout = (id, chunk) => hub.publish(WsEvent.CellStdout(id, chunk))
     val service =
-      WorkspaceService(filePath, kernel, pc, workspace, onToolchainChanged, hub.publish, worksheetText)
+      WorkspaceService(
+        filePath, kernel, pc, workspace, onToolchainChanged, hub.publish, worksheetText,
+        workDir = Some(kernelWorkDir)
+      )
+    // inputs from disk: `watch(path)` vars are written when their path changes
+    locally {
+      val t = Thread(
+        () =>
+          while true do
+            try
+              Thread.sleep(500)
+              service.pollWatches()
+            catch
+              case _: InterruptedException => ()
+              case NonFatal(e)             => System.err.println(s"[server] path watcher: $e"),
+        "var-path-watcher"
+      )
+      t.setDaemon(true)
+      t.start()
+    }
     if worksheetText.isDefined then
       println(s"[server] worksheet script: saving writes cells back into $fileName; watching it for outside edits (--watch ${watchMode.toString.toLowerCase})")
       WorksheetWatcher(filePath, service, watchMode).start()
@@ -385,7 +404,9 @@ object ServerMain:
   private def loadWorkspace(filePath: Path): Workspace =
     if Files.isRegularFile(filePath) then
       WorkspaceFormat.parse(Files.readString(filePath, StandardCharsets.UTF_8)) match
-        case Right(ws) => ws
+        // notebooks saved while widgets were managed cells carry those cells;
+        // a var's control is no longer a cell of the notebook
+        case Right(ws) => ws.cells.filter(_.managedBy.isDefined).foldLeft(ws)((w, c) => w.removeCell(c.id))
         case Left(err) => sys.error(s"cannot parse $filePath: $err")
     else defaultWorkspace(filePath)
 
