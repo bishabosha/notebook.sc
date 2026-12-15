@@ -12,8 +12,7 @@ object V {
   val laminar = "17.2.1"
   val scalajsDom = "2.8.1"
   val scon = "0.4.3"
-  // local publish of github.com/bishabosha/proper-columns until its first release
-  val properColumns = "0.0.0-56-aecfee"
+  val properColumns = "0.1.0"
   val coursierInterface = "1.0.28"
   val munit = "1.3.5"
 }
