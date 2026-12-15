@@ -11,7 +11,7 @@ their reasoning* and updated as they ship.
 
 ## Build / run / test
 
-- Mill 1.1.8 (`./mill`), Scala 3.8.4. Modules: `core` (cross JVM/JS: model,
+- Mill 1.1.8 (`./mill`), Scala 3.9.0. Modules: `core` (cross JVM/JS: model,
   protocol, display ADT) · `api` (`notebook-api`: the library notebooks
   import — reactive vars that are plain values outside the kernel) ·
   `kernel` (compiler + evaluation subprocess) · `server`

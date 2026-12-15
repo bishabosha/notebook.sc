@@ -1,6 +1,6 @@
 # notebook.sc
 
-An interactive computing workspace for the browser, built on Scala 3.8.4 with Mill.
+An interactive computing workspace for the browser, built on Scala 3.9.0 with Mill.
 
 Cells contain Scala code or text. Together they form a **dependency DAG**: evaluating a
 cell re-evaluates its transitive dependents (and lazily evaluates missing upstream cells
