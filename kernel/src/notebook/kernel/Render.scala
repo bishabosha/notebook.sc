@@ -22,11 +22,11 @@ object Render:
 
   private def render(value: Any, depth: Int): DisplayValue = value match
     case null => Atom("Null", "null")
-    case v: ntdataframe.DataFrame[?] =>
+    case v: proper.columns.DataFrame[?] =>
       val columns = v.columnNames.zip(v.columnTypeNames).map(TableColumn(_, _)).toVector
       val rows = v.rowStrings(0, MaxRows).map(_.toVector).toVector
       Table(columns, rows, v.len)
-    case v: ntdataframe.VegaChart => DisplayValue.Chart(v.spec)
+    case v: proper.columns.VegaChart => DisplayValue.Chart(v.spec)
     case notebook.kernel.Html(page) => DisplayValue.Html(page)
     case v: String  => Atom("String", v)
     case v: Char    => Atom("Char", v.toString)

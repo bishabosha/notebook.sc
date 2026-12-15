@@ -88,7 +88,7 @@ class EvaluatorSuite extends munit.FunSuite:
       "df",
       """case class Person(name: String, age: Int)
         |val people = (1 to 60).toList.map(i => Person(s"p$i", i))
-        |val frame = ntdataframe.DataFrame.from(people)
+        |val frame = proper.columns.DataFrame.from(people)
         |frame""".stripMargin
     ) match
       case ev: Evaluated if ev.display.exists(_.isInstanceOf[DisplayValue.Table]) =>

@@ -62,11 +62,11 @@ class WorksheetStateSuite extends munit.FunSuite:
     assert(!WorksheetState.Suffix.endsWith(".scala"))
   }
 
-  test("notebook-api and dataframe-nt are host-provided, other dependencies are not") {
+  test("notebook-api and proper-columns are host-provided, other dependencies are not") {
     assert(DepResolver.isHostProvided("io.github.bishabosha::notebook-api:0.1.0"))
     assert(DepResolver.isHostProvided("io.github.bishabosha:notebook-api_3:0.1.0") == false)
     assert(!DepResolver.isHostProvided("com.lihaoyi::os-lib:0.11.8"))
-    assert(DepResolver.isHostProvided("io.github.bishabosha::dataframe-nt:0.1.24"))
+    assert(DepResolver.isHostProvided("io.github.bishabosha::proper-columns:0.1.24"))
     assert(!DepResolver.isHostProvided("io.github.bishabosha::scala-object-notation:0.4.3"))
   }
 

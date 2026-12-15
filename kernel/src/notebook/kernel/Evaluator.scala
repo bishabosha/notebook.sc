@@ -220,7 +220,7 @@ final class Evaluator(
             case Some(accessor) =>
               val bounded = count.max(0).min(10_000)
               accessor.invoke(module) match
-                case df: ntdataframe.DataFrame[?] =>
+                case df: proper.columns.DataFrame[?] =>
                   val from = offset.max(0)
                   val rows = df.rowStrings(from, from + bounded).map(_.toVector).toVector
                   KernelResponse.Sliced(rows, Vector.empty, df.len)
@@ -370,7 +370,7 @@ final class Evaluator(
         outDir = Files.createDirectories(genDir.resolve("classes"))
 
         // -experimental: cells may use experimental features, and the
-        // kernel's own classes (Inspect, dataframe-nt) referenced by the
+        // kernel's own classes (Inspect, proper-columns) referenced by the
         // wrapper carry the flag
         def argsWith(cp: String) =
           Vector("-d", outDir.toString, "-classpath", cp)

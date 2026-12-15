@@ -23,16 +23,16 @@ object DepResolver:
       case _ => None
 
   /** Libraries the kernel itself provides: `notebook-api` (its copy is the
-    * one that makes widgets live) and `dataframe-nt` (vendored into the
-    * kernel). A worksheet's `//> using dep` on them — there for scala-cli and
+    * one that makes widgets live) and `proper-columns` (a kernel
+    * dependency, rendered natively). A worksheet's `//> using dep` on them — there for scala-cli and
     * other tools — is not resolved here: a second copy on the cell classpath
     * would only shadow or clash with the kernel's own. This also lets a
     * worksheet open before the artifacts are published anywhere.
     */
   def isHostProvided(coord: String): Boolean =
     coord.split(":").filter(_.nonEmpty).toList match
-      case "io.github.bishabosha" :: ("notebook-api" | "dataframe-nt") :: _ => true
-      case _                                                                => false
+      case "io.github.bishabosha" :: ("notebook-api" | "proper-columns") :: _ => true
+      case _                                                                  => false
 
   def resolve(coords: Seq[String]): Seq[Path] =
     val deps = coords.filterNot(isHostProvided).flatMap(parse)

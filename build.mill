@@ -12,6 +12,8 @@ object V {
   val laminar = "17.2.1"
   val scalajsDom = "2.8.1"
   val scon = "0.4.3"
+  // local publish of github.com/bishabosha/proper-columns until its first release
+  val properColumns = "0.0.0-56-aecfee"
   val coursierInterface = "1.0.28"
   val munit = "1.3.5"
 }
@@ -44,25 +46,6 @@ object core extends Module {
   }
 }
 
-/** Vendored dataframe-nt sources (see dataframe/README.md): improvements are
-  * made here and flowed back upstream. `./mill dataframe.publishLocal` puts
-  * `io.github.bishabosha::dataframe-nt:<version>` into ~/.ivy2/local so
-  * scala-cli projects (fincalc) can depend on it.
-  */
-object dataframe extends Common with PublishModule {
-  def artifactName = "dataframe-nt"
-  def publishVersion = "0.1.24"
-  def pomSettings = PomSettings(
-    description = "Typed columnar dataframes over named-tuple schemas",
-    organization = "io.github.bishabosha",
-    url = "https://github.com/bishabosha/scalar-2025",
-    licenses = Seq(License.`Apache-2.0`),
-    versionControl = VersionControl.github("bishabosha", "scalar-2025"),
-    developers = Seq(Developer("bishabosha", "Jamie Thompson", "https://github.com/bishabosha"))
-  )
-  object test extends CommonTests
-}
-
 /** The library a notebook stored as a worksheet script depends on
   * (`//> using dep io.github.bishabosha::notebook-api:<version>`): widgets as
   * ordinary values that are just their defaults under scala-cli and other
@@ -87,8 +70,10 @@ object api extends Common with PublishModule {
 
 /** Kernel subprocess: embeds the Scala 3 compiler, evaluates cells, tracks bindings. */
 object kernel extends Common {
-  def moduleDeps = Seq(core.jvm, dataframe, api)
+  def moduleDeps = Seq(core.jvm, api)
   def mvnDeps = Seq(
+    // rendered natively by the kernel (Render.scala) and on every cell's classpath
+    mvn"io.github.bishabosha::proper-columns::${V.properColumns}",
     mvn"org.scala-lang::scala3-compiler::${V.scala}",
     mvn"org.scala-lang::scala3-tasty-inspector::${V.scala}"
   )
