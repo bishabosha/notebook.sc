@@ -5,16 +5,16 @@ import mill.scalalib.publish.*
 
 object V {
   val scala = "3.9.0"
-  val scalaJS = "1.22.0"
+  val scalaJS = "1.23.0"
 
-  val tapir = "1.13.31"
-  val jsoniter = "2.40.1"
+  val tapir = "1.14.4"
+  val jsoniter = "2.42.0"
   val laminar = "17.2.1"
   val scalajsDom = "2.8.1"
-  val scon = "0.4.3"
+  val scon = "0.4.4"
   val properColumns = "0.1.0"
-  val coursierInterface = "1.0.28"
-  val munit = "1.3.5"
+  val coursierInterface = "1.0.31"
+  val munit = "1.3.6"
 }
 
 trait Common extends ScalaModule {
@@ -48,7 +48,7 @@ object core extends Module {
 /** The library a notebook imports (`import notebook.api.*`): reactive vars
   * and controls that are plain holders of their initial value outside the
   * kernel, and live when the kernel hosts them. Depends only on scon. Not
-  * published on its own (Jamie, 2026-12-16): it ships inside the `notebook`
+  * published on its own (Jamie, 2026-12-16): it ships inside the `notebook-cli`
   * artifact, and the server treats a worksheet's `//> using dep` on it as
   * kernel-provided. (Display types are still to move here — the
   * `notebook-display-api` TODO.)
@@ -99,7 +99,7 @@ object server extends Common {
 }
 
 /** The distributed application: ONE thin artifact,
-  * `io.github.bishabosha:notebook_3`, whose jar holds this repo's own code
+  * `io.github.bishabosha:notebook-cli_3`, whose jar holds this repo's own code
   * (core, api, kernel, server) plus the linked UI, and whose POM lists only
   * the third-party dependencies. Coursier resolves those into its shared
   * cache at install time (`cs install --channel … notebook`, see
@@ -114,8 +114,8 @@ object server extends Common {
   * the UI from classpath resources — no environment variables needed.
   */
 object dist extends Common with PublishModule with mill.util.VcsVersionModule {
-  def artifactName = "notebook"
-  def mainClass = Some("notebook.server.ServerMain")
+  def artifactName = "notebook-cli"
+  def mainClass = Some("notebook.server.Launcher")
 
   /** The modules whose classes are merged into the one jar. */
   private def bundled: Seq[ScalaModule] = Seq(core.jvm, api, kernel, server)

@@ -433,7 +433,7 @@ object ServerMain:
 
   /** The classpath this server runs on, if the kernel is on it — which it
     * is in every distributed form: the assembly jar (one entry), and the thin
-    * `notebook` jar started by a coursier launcher (that jar plus each
+    * `notebook-cli` jar started by a coursier launcher (that jar plus each
     * dependency jar from the coursier cache). A launcher may load the
     * application through its own class loader and leave `java.class.path`
     * naming only the launcher, so the loader chain is read first.
