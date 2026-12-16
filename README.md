@@ -48,9 +48,19 @@ Java 21 or later):
 java -jar out/dist/assembly.dest/out.jar [--port 8080] [--file my.notebook.sc]
 ```
 
-The distributed form is a thin `io.github.bishabosha:notebook_3` artifact
-installed with [coursier](https://get-coursier.io) through `channel.json`;
-it is not released yet.
+Once released (it is not yet), no checkout is needed — with
+[coursier](https://get-coursier.io) and Java 21 or later:
+
+```
+cs launch io.github.bishabosha:notebook-cli_3:<version> -- --file my.worksheet.sc
+```
+
+or install a `notebook` command:
+
+```
+cs install --channel https://raw.githubusercontent.com/bishabosha/notebook.sc/main/channel.json notebook
+notebook --file my.worksheet.sc
+```
 
 then open http://localhost:8080. `NOTEBOOK_KERNEL_CLASSPATH` / `NOTEBOOK_UI_ASSETS` /
 `NOTEBOOK_UI_VENDOR` remain available as overrides but are not required.

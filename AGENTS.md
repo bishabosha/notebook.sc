@@ -11,7 +11,7 @@ their reasoning* and updated as they ship.
 
 ## Build / run / test
 
-- Mill 1.1.8 (`./mill`), Scala 3.9.0. Modules: `core` (cross JVM/JS: model,
+- Mill 1.4.1 (`./mill`), Scala 3.9.0. Modules: `core` (cross JVM/JS: model,
   protocol, display ADT) · `api` (the library notebooks
   import, `notebook.api` — reactive vars that are plain values outside the
   kernel; NOT published on its own, it ships inside the app) ·
@@ -19,20 +19,24 @@ their reasoning* and updated as they ship.
   (HTTP/WS, presentation compiler, workspace store) · `ui` (Laminar, ScalaJS) ·
   `dist` (the distributed app — see "Distribution" below).
 - Distribution (decided 2026-12-16): ONE thin artifact,
-  `io.github.bishabosha:notebook_3` (module `dist`, ~3.4MB: core + api +
+  `io.github.bishabosha:notebook-cli_3` (module `dist`, ~3.4MB: core + api +
   kernel + server classes and the linked UI), whose POM lists the
-  third-party dependencies; version = the git tag. Installed with coursier
-  (`cs install --channel <raw URL of channel.json> notebook`), which
-  resolves the dependencies into its shared cache; for a GitHub release the
-  attachment is a `cs bootstrap` launcher (~170KB, downloads on first run),
-  not the assembly. The server hands its OWN classpath to the kernel
+  third-party dependencies; version = the git tag. Run with coursier, which
+  resolves the dependencies into its shared cache:
+  `cs launch io.github.bishabosha:notebook-cli_3:<version> -- --file x.worksheet.sc`
+  or `cs install --channel <raw URL of channel.json> notebook`. There is
+  deliberately NO GitHub release attachment (Jamie: `cs launch` is enough).
+  Pushing a tag `v<version>` runs `.github/workflows/publish.yml` (tests,
+  then Maven Central; needs the four `MILL_PGP_*` / `MILL_SONATYPE_*` repo
+  secrets). Entry point is `notebook.server.Launcher`, which checks for
+  Java 21 before touching any library class (tapir is built for 21, so
+  `ServerMain` cannot even load on 17). The server hands its OWN classpath to the kernel
   (`ServerMain.ownClasspathWithKernel`), so the kernel must be on it as a
   plain jar — which is why testing a launcher against `~/.ivy2/local` fails
   (coursier EMBEDS local-file artifacts in the launcher): test against an
   HTTP-served Maven layout (`dist.publishM2Local --m2RepoPath`,
   `python3 -m http.server`) and pass `--no-default` to `cs bootstrap`.
-  Needs Java 21+ (virtual threads); nothing checks that yet. NOT yet
-  released: no publish workflow, nothing on Central.
+  NOT yet released: the workflow has never run, nothing is on Central.
   `./mill dist.assembly` still builds a self-contained 76MB jar.
 - Run: `./mill server.run [--port 8080] --file <ws>.notebook.sc
   [--cwd <dir>] [--bsp <dir> --bsp-server scala-cli --module <name>]` — `--bsp` compiles a
