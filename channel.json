@@ -1,0 +1,7 @@
+{
+  "notebook": {
+    "repositories": ["central"],
+    "dependencies": ["io.github.bishabosha:notebook_3:latest.release"],
+    "mainClass": "notebook.server.ServerMain"
+  }
+}
