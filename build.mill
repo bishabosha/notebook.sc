@@ -45,25 +45,17 @@ object core extends Module {
   }
 }
 
-/** The library a notebook stored as a worksheet script depends on
-  * (`//> using dep io.github.bishabosha::notebook-api:<version>`): widgets as
-  * ordinary values that are just their defaults under scala-cli and other
-  * worksheet tools, and live when the kernel hosts them. Depends only on scon. `./mill api.publishLocal` puts it in ~/.ivy2/local for scala-cli.
-  * (Display types are still to move here — the `notebook-display-api` TODO.)
+/** The library a notebook imports (`import notebook.api.*`): reactive vars
+  * and controls that are plain holders of their initial value outside the
+  * kernel, and live when the kernel hosts them. Depends only on scon. Not
+  * published on its own (Jamie, 2026-12-16): it ships inside the `notebook`
+  * artifact, and the server treats a worksheet's `//> using dep` on it as
+  * kernel-provided. (Display types are still to move here — the
+  * `notebook-display-api` TODO.)
   */
-object api extends Common with PublishModule {
-  def artifactName = "notebook-api"
-  def publishVersion = "0.2.0"
+object api extends Common {
   // every reactive var is serialized with a SON ReadWriter
   def mvnDeps = Seq(mvn"io.github.bishabosha::scala-object-notation::${V.scon}")
-  def pomSettings = PomSettings(
-    description = "Widgets and display for notebook.sc worksheet scripts",
-    organization = "io.github.bishabosha",
-    url = "https://github.com/bishabosha/notebook.sc",
-    licenses = Seq(License.`Apache-2.0`),
-    versionControl = VersionControl.github("bishabosha", "notebook.sc"),
-    developers = Seq(Developer("bishabosha", "Jamie Thompson", "https://github.com/bishabosha"))
-  )
   object test extends CommonTests
 }
 
@@ -84,7 +76,10 @@ object kernel extends Common {
 object server extends Common {
   def moduleDeps = Seq(core.jvm)
   def mvnDeps = Seq(
-    mvn"com.softwaremill.sttp.tapir::tapir-netty-server-sync::${V.tapir}",
+    // tapir's netty-all drags in netty's HTTP/3 codec: ~11MB of native
+    // libraries for five platforms, for a protocol this server never speaks
+    mvn"com.softwaremill.sttp.tapir::tapir-netty-server-sync::${V.tapir}"
+      .exclude("io.netty" -> "netty-codec-native-quic"),
     mvn"com.softwaremill.sttp.tapir::tapir-files::${V.tapir}",
     mvn"org.scala-lang::scala3-presentation-compiler::${V.scala}",
     mvn"io.get-coursier:interface:${V.coursierInterface}",
@@ -103,19 +98,48 @@ object server extends Common {
   object test extends CommonTests
 }
 
-/** Standalone distribution: one assembly jar bundling server + kernel + UI.
-  * `./mill dist.assembly` then `java -jar out/dist/assembly.dest/out.jar`.
-  * The server spawns the kernel from the jar itself and serves the UI from
-  * classpath resources — no environment variables needed.
+/** The distributed application: ONE thin artifact,
+  * `io.github.bishabosha:notebook_3`, whose jar holds this repo's own code
+  * (core, api, kernel, server) plus the linked UI, and whose POM lists only
+  * the third-party dependencies. Coursier resolves those into its shared
+  * cache at install time (`cs install --channel … notebook`, see
+  * channel.json) — nothing third-party is bundled, and none of the internal
+  * modules is published as a library.
+  *
+  * The version is the git tag (`v0.1.0` publishes `0.1.0`).
+  * `./mill dist.publishLocal` puts it in ~/.ivy2/local;
+  * `./mill dist.assembly` still builds a self-contained jar
+  * (`java -jar out/dist/assembly.dest/out.jar`, needs Java 21+).
+  * Either way the server spawns the kernel from its own classpath and serves
+  * the UI from classpath resources — no environment variables needed.
   */
-object dist extends Common {
-  def moduleDeps = Seq(server, kernel)
+object dist extends Common with PublishModule with mill.util.VcsVersionModule {
+  def artifactName = "notebook"
   def mainClass = Some("notebook.server.ServerMain")
+
+  /** The modules whose classes are merged into the one jar. */
+  private def bundled: Seq[ScalaModule] = Seq(core.jvm, api, kernel, server)
+
+  def mvnDeps = Task { Task.traverse(bundled)(_.mvnDeps)().flatten.distinct }
+
   def resources = Task {
     os.copy(ui.fastLinkJS().dest.path, Task.dest / "assets", createFolders = true)
     os.copy(ui.vendorDir().path, Task.dest / "vendor", createFolders = true)
     Seq(PathRef(Task.dest))
   }
+
+  def localClasspath = Task {
+    super.localClasspath() ++ Task.traverse(bundled)(_.localClasspath)().flatten
+  }
+
+  def pomSettings = PomSettings(
+    description = "notebook.sc: a reactive Scala 3 notebook",
+    organization = "io.github.bishabosha",
+    url = "https://github.com/bishabosha/notebook.sc",
+    licenses = Seq(License.`Apache-2.0`),
+    versionControl = VersionControl.github("bishabosha", "notebook.sc"),
+    developers = Seq(Developer("bishabosha", "Jamie Thompson", "https://github.com/bishabosha"))
+  )
 }
 
 /** Browser UI: Laminar app rendering notebook and node-graph layouts. */

@@ -211,10 +211,11 @@ object ServerMain:
 
     val kernelClasspath = sys.env
       .get("NOTEBOOK_KERNEL_CLASSPATH") // dev override, set by ./mill server.run
-      .orElse(selfJarWithKernel) // standalone: the assembly jar contains the kernel
+      .orElse(ownClasspathWithKernel) // installed: the kernel is on our own classpath
       .getOrElse(
         sys.error(
-          "cannot locate the kernel: set NOTEBOOK_KERNEL_CLASSPATH (or run ./mill server.run / the dist assembly jar)"
+          "cannot locate the kernel as a jar or class directory on this server's classpath: " +
+            "set NOTEBOOK_KERNEL_CLASSPATH, or run ./mill server.run / an installed notebook"
         )
       )
     val kernel =
@@ -430,14 +431,39 @@ object ServerMain:
       )
     )
 
-  /** The path of the jar we are running from, if it also contains the kernel. */
-  private def selfJarWithKernel: Option[String] =
-    for
-      _ <- Option(getClass.getClassLoader.getResource("notebook/kernel/KernelMain.class"))
-      source <- Option(getClass.getProtectionDomain.getCodeSource)
-      uri = source.getLocation.toURI
-      if uri.getScheme == "file"
-    yield Paths.get(uri).toString
+  /** The classpath this server runs on, if the kernel is on it — which it
+    * is in every distributed form: the assembly jar (one entry), and the thin
+    * `notebook` jar started by a coursier launcher (that jar plus each
+    * dependency jar from the coursier cache). A launcher may load the
+    * application through its own class loader and leave `java.class.path`
+    * naming only the launcher, so the loader chain is read first.
+    */
+  private def ownClasspathWithKernel: Option[String] =
+    val kernelMain = "notebook/kernel/KernelMain.class"
+    def chain(l: ClassLoader): List[ClassLoader] =
+      if l == null then Nil else l :: chain(l.getParent)
+    val fromLoaders = chain(getClass.getClassLoader).reverse.flatMap {
+      case u: java.net.URLClassLoader => u.getURLs.toList
+      case _                          => Nil
+    }.filter(_.getProtocol == "file").map(u => Paths.get(u.toURI))
+    val fromProperty = sys.props
+      .get("java.class.path")
+      .toList
+      .flatMap(_.split(java.io.File.pathSeparator))
+      .filter(_.nonEmpty)
+      .map(p => Paths.get(p).toAbsolutePath)
+    val entries = (fromLoaders ++ fromProperty).distinct.filter(Files.exists(_))
+    // the kernel must be in one of them as a plain jar or class directory: a
+    // jar nested inside a launcher cannot go on `java -cp`
+    def holdsKernel(entry: Path): Boolean =
+      if Files.isDirectory(entry) then Files.exists(entry.resolve(kernelMain))
+      else
+        try
+          val jar = java.util.jar.JarFile(entry.toFile)
+          try jar.getEntry(kernelMain) != null
+          finally jar.close()
+        catch case NonFatal(_) => false
+    Option.when(entries.exists(holdsKernel))(entries.mkString(java.io.File.pathSeparator))
 
   /** Serve a static route from an env-configured directory (dev, set by Mill)
     * or from classpath resources (standalone assembly jar).
