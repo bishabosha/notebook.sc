@@ -1,0 +1,197 @@
+(
+  widgets = Vector(),
+  vars = Vector(
+    (
+      name = "count",
+      son = "6"
+    ),
+    (
+      name = "name",
+      son = "\"world\""
+    ),
+    (
+      name = "order",
+      son = "(item = \"espresso\", qty = 1, note = \"now\")"
+    ),
+    (
+      name = "orderLog",
+      son = "Vector(\"3 × cortado (scala)\", \"1 × espresso (now)\")"
+    ),
+    (
+      name = "reroll",
+      son = "1"
+    ),
+    (
+      name = "reset",
+      son = "1"
+    ),
+    (
+      name = "shape",
+      son = "\"★\""
+    )
+  ),
+  reads = Vector(
+    (
+      cell = "c16",
+      vars = Vector(
+        "order"
+      )
+    ),
+    (
+      cell = "c20",
+      vars = Vector(
+        "orderLog"
+      )
+    ),
+    (
+      cell = "c25",
+      vars = Vector(
+        "count"
+      )
+    ),
+    (
+      cell = "c3",
+      vars = Vector(
+        "count",
+        "shape"
+      )
+    ),
+    (
+      cell = "c5",
+      vars = Vector(
+        "count",
+        "name",
+        "shape"
+      )
+    ),
+    (
+      cell = "c7",
+      vars = Vector(
+        "count"
+      )
+    ),
+    (
+      cell = "c8",
+      vars = Vector(
+        "shape"
+      )
+    )
+  ),
+  edges = Vector(),
+  controls = Vector(
+    (
+      name = "count",
+      cell = "c2",
+      control = (
+        IntSlider = (
+          min = 1,
+          max = 20,
+          step = 1,
+          default = 6
+        )
+      ),
+      watch = null,
+      wire = "6"
+    ),
+    (
+      name = "shape",
+      cell = "c2",
+      control = (
+        Select = (
+          options = Vector(
+            "★",
+            "●",
+            "▲"
+          ),
+          default = "★"
+        )
+      ),
+      watch = null,
+      wire = "★"
+    ),
+    (
+      name = "reset",
+      cell = "c23",
+      control = (
+        Button = (
+          label = "reset count"
+        )
+      ),
+      watch = null,
+      wire = "1"
+    ),
+    (
+      name = "name",
+      cell = "c4",
+      control = (
+        TextInput = (
+          default = "world"
+        )
+      ),
+      watch = null,
+      wire = "world"
+    ),
+    (
+      name = "reroll",
+      cell = "c6",
+      control = (
+        Button = (
+          label = "re-roll"
+        )
+      ),
+      watch = null,
+      wire = "1"
+    ),
+    (
+      name = "order",
+      cell = "c15",
+      control = (
+        Form = (
+          fields = Vector(
+            (
+              name = "item",
+              spec = (
+                Select = (
+                  options = Vector(
+                    "espresso",
+                    "flat white",
+                    "cortado"
+                  ),
+                  default = "espresso"
+                )
+              )
+            ),
+            (
+              name = "qty",
+              spec = (
+                IntSlider = (
+                  min = 1,
+                  max = 12,
+                  step = 1,
+                  default = 2
+                )
+              )
+            ),
+            (
+              name = "note",
+              spec = (
+                TextInput = (
+                  default = "to go"
+                )
+              )
+            )
+          )
+        )
+      ),
+      watch = null,
+      wire = "item=espresso\nqty=1\nnote=now"
+    ),
+    (
+      name = "orderLog",
+      cell = "c18",
+      control = null,
+      watch = null,
+      wire = "Vector(3 × cortado (scala), 1 × espresso (now))"
+    )
+  )
+)

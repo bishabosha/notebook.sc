@@ -6,7 +6,7 @@ class PcServiceSuite extends munit.FunSuite:
 
   override def munitTimeout = scala.concurrent.duration.Duration(120, "s")
 
-  lazy val pc = PcService(DepResolver.scalaRuntime("3.8.4"))
+  lazy val pc = PcService(DepResolver.scalaRuntime("3.9.0"))
 
   test("diagnostics report type errors at cell-local offsets"):
     val source = "val x: Int = \"nope\""
@@ -40,7 +40,7 @@ class PcSourceContextSuite extends munit.FunSuite:
   override def munitTimeout = scala.concurrent.duration.Duration(120, "s")
 
   lazy val pc =
-    val p = PcService(DepResolver.scalaRuntime("3.8.4"))
+    val p = PcService(DepResolver.scalaRuntime("3.9.0"))
     p.contextProvider = (id, _) =>
       id match
         case "dep1" => Vector("case class Point(label: String, x: Int)\nval points = Vector(Point(\"a\", 1))")
@@ -80,7 +80,7 @@ class PcResultRewriteSuite extends munit.FunSuite:
 
   override def munitTimeout = scala.concurrent.duration.Duration(120, "s")
 
-  lazy val pc = PcService(DepResolver.scalaRuntime("3.8.4"))
+  lazy val pc = PcService(DepResolver.scalaRuntime("3.9.0"))
 
   test("no pure-expression warning for a trailing expression"):
     val result = pc.diagnostics(DiagnosticsRequest("r1", "val x = 2\nx * 2"))
@@ -111,7 +111,7 @@ class PcUpstreamResultSuite extends munit.FunSuite:
   override def munitTimeout = scala.concurrent.duration.Duration(120, "s")
 
   lazy val pc =
-    val p = PcService(DepResolver.scalaRuntime("3.8.4"))
+    val p = PcService(DepResolver.scalaRuntime("3.9.0"))
     p.contextProvider = (id, _) =>
       id match
         // both upstreams end in a trailing (pure) expression, like real cells

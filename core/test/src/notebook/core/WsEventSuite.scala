@@ -14,6 +14,8 @@ class WsEventSuite extends munit.FunSuite:
     roundtrip(WsEvent.CellStdout("c1", "line 1\nline 2\n"))
     roundtrip(WsEvent.KernelRestarted)
     roundtrip(WsEvent.CellSourceChanged("c2--count", "val count: Int = 7"))
+    roundtrip(WsEvent.WorkspaceChanged("file changed on disk — 2 cell(s) updated"))
+    roundtrip(WsEvent.WorkspaceChanged(""))
   }
 
   test("CellUpdated roundtrips with a full state (display, type tree)") {

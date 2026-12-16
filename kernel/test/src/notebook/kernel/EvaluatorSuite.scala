@@ -88,7 +88,7 @@ class EvaluatorSuite extends munit.FunSuite:
       "df",
       """case class Person(name: String, age: Int)
         |val people = (1 to 60).toList.map(i => Person(s"p$i", i))
-        |val frame = ntdataframe.DataFrame.from(people)
+        |val frame = proper.columns.DataFrame.from(people)
         |frame""".stripMargin
     ) match
       case ev: Evaluated if ev.display.exists(_.isInstanceOf[DisplayValue.Table]) =>
@@ -394,30 +394,6 @@ class EvaluatorSuite extends munit.FunSuite:
     ok("g3", "val proof = base + doubled") // upstream from BEFORE the discard
     ok("g4", "val chained = proof + 1") // and mixing pre- and post-discard
 
-  test("widget declarations register during evaluation"):
-    val src =
-      """notebook.kernel.Widgets.select("category", List("food", "rent"))
-        |notebook.kernel.Widgets.text("pattern")
-        |notebook.kernel.Widgets.button("apply")
-        |val marker = 1
-        |""".stripMargin
-    evaluator.eval("w", src) match
-      case ev: Evaluated =>
-        assertEquals(
-          ev.widgets.map(_.name),
-          Vector("category", "pattern", "apply")
-        )
-        assertEquals(
-          ev.widgets.head.spec,
-          notebook.core.WidgetSpec.Select(Vector("food", "rent"), "food")
-        )
-      case other => fail(s"unexpected: $other")
-
-  test("cells without declarations register no widgets"):
-    evaluator.eval("nw", "val q = 5") match
-      case ev: Evaluated => assertEquals(ev.widgets, Vector.empty)
-      case other         => fail(s"unexpected: $other")
-
   test("a managed cell's synthesized source evaluates like any cell"):
     val src = notebook.core.WidgetSpec.sourceFor(
       "category",
@@ -428,23 +404,6 @@ class EvaluatorSuite extends munit.FunSuite:
       case ev: Evaluated =>
         assertEquals(ev.bindings.map(_.name), Vector("category"))
         assertEquals(ev.bindings.head.tpe.short, "String")
-      case other => fail(s"unexpected: $other")
-
-  test("form declarations register with typed fields"):
-    val src =
-      """notebook.kernel.Widgets.form("rule")(
-        |  notebook.kernel.Widgets.field.text("pattern"),
-        |  notebook.kernel.Widgets.field.select("category", List("food", "rent"))
-        |)
-        |val fmarker = 1
-        |""".stripMargin
-    evaluator.eval("wf", src) match
-      case ev: Evaluated =>
-        assertEquals(ev.widgets.map(_.name), Vector("rule"))
-        ev.widgets.head.spec match
-          case notebook.core.WidgetSpec.Form(fields) =>
-            assertEquals(fields.map(_.name), Vector("pattern", "category"))
-          case other => fail(s"not a form: $other")
       case other => fail(s"unexpected: $other")
 
   test("a form's managed-cell source evaluates to a named tuple"):
@@ -463,26 +422,6 @@ class EvaluatorSuite extends munit.FunSuite:
     evaluator.eval("wfuse", "val chosen = rule.pattern + \"/\" + rule.weight\nchosen") match
       case ev: Evaluated =>
         assertEquals(ev.display, Some(DisplayValue.Atom("String", "x\"y/7")))
-      case other => fail(s"unexpected: $other")
-
-  test("reactive vars: declare, read via managed source, set reports the write"):
-    evaluator.eval("rv", "notebook.kernel.Vars.reactive(\"counter\", List(1, 2))") match
-      case ev: Evaluated =>
-        assertEquals(ev.widgets.map(_.name), Vector("counter"))
-        assertEquals(ev.widgets.head.spec, notebook.core.WidgetSpec.ReactiveVar("scala.collection.immutable.List[scala.Int]"))
-      case other => fail(s"unexpected: $other")
-    val managedSrc = notebook.core.WidgetSpec
-      .sourceFor("counter", notebook.core.WidgetSpec.ReactiveVar("scala.collection.immutable.List[scala.Int]"), "")
-    evaluator.eval("rv--counter", managedSrc) match
-      case ev: Evaluated => assertEquals(ev.bindings.map(_.name), Vector("counter"))
-      case other         => fail(s"unexpected: $other")
-    evaluator.eval("rvwrite", "notebook.kernel.Vars.update[List[Int]](\"counter\", 3 :: _)\nval done = true") match
-      case ev: Evaluated => assertEquals(ev.varWrites, Vector("counter"))
-      case other         => fail(s"unexpected: $other")
-    // the managed cell re-read sees the updated value
-    evaluator.eval("rv--counter", managedSrc) match
-      case ev: Evaluated =>
-        assert(ev.bindings.head.display.toString.contains("3"), ev.bindings.head.display.toString)
       case other => fail(s"unexpected: $other")
 
   test("writing an upstream cell's var raises a warning"):
@@ -505,25 +444,6 @@ class EvaluatorSuite extends munit.FunSuite:
       case ev: Evaluated => assertEquals(ev.warnings, Vector.empty)
       case other         => fail(s"unexpected: $other")
 
-  test("reactive var handle: typed writes and an automatic writer edge"):
-    evaluator.eval("rvh", "val gauge = notebook.kernel.Vars.reactive(\"gauge\", 10)") match
-      case ev: Evaluated =>
-        assertEquals(ev.widgets.map(_.name), Vector("gauge"))
-        val handle = ev.bindings.find(_.name == "gauge")
-        assert(handle.exists(_.tpe.short.contains("ReactiveVar[Int]")), handle.map(_.tpe.short).toString)
-      case other => fail(s"unexpected: $other")
-    // writer references the handle binding — no name string, no type param,
-    // and the dependency on the declaring cell comes from ordinary scanning
-    evaluator.eval("rvhw", "gauge.update(_ + 5)\nval bumped = true") match
-      case ev: Evaluated =>
-        assertEquals(ev.varWrites, Vector("gauge"))
-        assertEquals(ev.dependsOn, Vector("rvh"))
-      case other => fail(s"unexpected: $other")
-    // typed misuse fails at compile time, not at runtime
-    evaluator.eval("rvhbad", "gauge.update(_ :+ \"nope\")") match
-      case _: EvalFailed => ()
-      case other         => fail(s"expected a compile error, got: $other")
-
   test("a trailing assignment is not captured as a named tuple"):
     evaluator.eval("assignEnd", "var testWrite = 23\ntestWrite = 47") match
       case ev: Evaluated =>
@@ -540,39 +460,6 @@ class EvaluatorSuite extends munit.FunSuite:
     evaluator.eval("ntEnd", "val n = 5\n(testValue = n)") match
       case ev: Evaluated =>
         assert(ev.resultType.exists(_.short.contains("testValue")), ev.resultType.toString)
-      case other => fail(s"unexpected: $other")
-
-  test("writing an unchanged value does not propagate"):
-    evaluator.eval("cv", "val cvh = notebook.kernel.Vars.reactive(\"conv\", 56)")
-    evaluator.eval("cvw", "cvh.set(56)\nval same = true") match
-      case ev: Evaluated => assertEquals(ev.varWrites, Vector.empty)
-      case other         => fail(s"unexpected: $other")
-    evaluator.eval("cvw", "cvh.set(57)\nval bumped = true") match
-      case ev: Evaluated => assertEquals(ev.varWrites, Vector("conv"))
-      case other         => fail(s"unexpected: $other")
-    // and back-to-back: second identical write in a fresh eval stays silent
-    evaluator.eval("cvw", "cvh.set(57)\nval again = true") match
-      case ev: Evaluated => assertEquals(ev.varWrites, Vector.empty)
-      case other         => fail(s"unexpected: $other")
-
-  test("writer cells read through the handle: peek/updateAndGet, no binding edge"):
-    evaluator.eval("pk", "val ph = notebook.kernel.Vars.reactive(\"pkv\", 10)")
-    // multi-step read-modify-write: local seeded from peek, one final set
-    val src =
-      """var acc0 = ph.peek
-        |acc0 += 5
-        |acc0 *= 2
-        |ph.set(acc0)
-        |val result = ph.updateAndGet(_ + 1)
-        |result
-        |""".stripMargin
-    evaluator.eval("pkw", src) match
-      case ev: Evaluated =>
-        assertEquals(ev.display, Some(DisplayValue.Atom("Int", "31")))
-        assertEquals(ev.varWrites, Vector("pkv"))
-        // depends only on the declarer (handle binding) — never on the
-        // managed var cell, so no self-loop
-        assertEquals(ev.dependsOn, Vector("pk"))
       case other => fail(s"unexpected: $other")
 
   test("givens cross cells through implicit search, without naming them"):
@@ -725,3 +612,125 @@ class EvaluatorSuite extends munit.FunSuite:
         assertEquals(ev.dependsOn, Vector("shadow2"))
         assertEquals(ev.display, Some(DisplayValue.Atom("String", "second")))
       case other => fail(s"unexpected: $other")
+
+  // --- reactive vars (notebook.api, hosted by the kernel) ---
+
+  private def api(src: String) = "import notebook.api.*\n" + src
+
+  test("declaring a var reports it, its control and its serialized value"):
+    import notebook.core.KernelProtocol.{VarDecl, VarValue}
+    import notebook.core.WidgetSpec
+    evaluator.eval("vSize", api("val vSizeVar = slider(1, 10, 4)")) match
+      case ev: Evaluated =>
+        assertEquals(ev.varDecls, Vector(VarDecl("vSizeVar", Some(WidgetSpec.IntSlider(1, 10, 1, 4)))))
+        assertEquals(ev.varValues, Vector(VarValue("vSizeVar", "4", "4")))
+        assertEquals(ev.bindings.map(_.name), Vector("vSizeVar"))
+      case other => fail(s"unexpected: $other")
+    evaluator.eval("vPlain", api("val vPlainVar = reactive(Vector(1, 2))")) match
+      case ev: Evaluated =>
+        assertEquals(ev.varDecls, Vector(VarDecl("vPlainVar")))
+        assertEquals(ev.varValues.map(_.name), Vector("vPlainVar"))
+      case other => fail(s"unexpected: $other")
+    evaluator.eval("vButton", api("val vGo = button(\"go\")")) match
+      case ev: Evaluated => assertEquals(ev.varDecls, Vector(VarDecl("vGo", Some(WidgetSpec.Button("go")))))
+      case other         => fail(s"unexpected: $other")
+
+  test("a var must be a val, and its type must have a ReadWriter"):
+    evaluator.eval("vBad1", api("println(slider(1, 10, 4).get)")) match
+      case failed: EvalFailed => assert(failed.diagnostics.exists(_.message.contains("declared as a val")), failed.diagnostics)
+      case other              => fail(s"expected a compile error, got: $other")
+    evaluator.eval("vBad2", api("class Thing\nval vThing = reactive(new Thing)")) match
+      case failed: EvalFailed => assert(failed.diagnostics.exists(_.message.contains("ReadWriter")), failed.diagnostics)
+      case other              => fail(s"expected a compile error, got: $other")
+
+  test("get is a read, updated an observation, peek neither; state outlives the declaring cell's run"):
+    evaluator.eval("vDecl", api("val gauge = reactive(5)"))
+    evaluator.eval("vGet", "val a = gauge.get + 1", visible = Vector("vDecl")) match
+      case ev: Evaluated =>
+        assertEquals(ev.bindings.map(_.display), Vector(DisplayValue.Atom("Int", "6")))
+        assertEquals((ev.varReads, ev.varObserves, ev.varTouches), (Vector("gauge"), Vector.empty, Vector.empty))
+        assertEquals(ev.dependsOn, Vector("vDecl"))
+      case other => fail(s"unexpected: $other")
+    evaluator.eval("vPeek", "val b = gauge.peek", visible = Vector("vDecl")) match
+      case ev: Evaluated => assertEquals((ev.varReads, ev.varObserves), (Vector.empty, Vector.empty))
+      case other         => fail(s"unexpected: $other")
+    evaluator.eval("vSet", "gauge.set(7)", visible = Vector("vDecl")) match
+      case ev: Evaluated =>
+        assertEquals((ev.varWrites, ev.varTouches), (Vector("gauge"), Vector("gauge")))
+        assertEquals(ev.varValues.map(v => v.name -> v.son), Vector("gauge" -> "7"))
+      case other => fail(s"unexpected: $other")
+    // an unchanged write is a touch, not a change
+    evaluator.eval("vSet", "gauge.set(7)", visible = Vector("vDecl")) match
+      case ev: Evaluated => assertEquals((ev.varWrites, ev.varTouches, ev.varValues), (Vector.empty, Vector("gauge"), Vector.empty))
+      case other         => fail(s"unexpected: $other")
+    // the declaring cell re-runs: the value is kept, not re-initialized
+    evaluator.eval("vDecl", api("val gauge = reactive(5)"))
+    evaluator.eval("vGet", "val a = gauge.get + 1", visible = Vector("vDecl")) match
+      case ev: Evaluated => assertEquals(ev.bindings.map(_.display), Vector(DisplayValue.Atom("Int", "8")))
+      case other         => fail(s"unexpected: $other")
+    // observing: None, unless this run belongs to a write to the var
+    val observer = "val c = gauge.updated.map(_ * 10).getOrElse(-1)"
+    evaluator.eval("vObs", observer, visible = Vector("vDecl")) match
+      case ev: Evaluated =>
+        assertEquals(ev.bindings.map(_.display), Vector(DisplayValue.Atom("Int", "-1")))
+        assertEquals((ev.varReads, ev.varObserves), (Vector.empty, Vector("gauge")))
+      case other => fail(s"unexpected: $other")
+    EvalContext.setTrigger(Some(Vars.triggerOf("gauge")))
+    try
+      evaluator.eval("vObs", observer, visible = Vector("vDecl")) match
+        case ev: Evaluated => assertEquals(ev.bindings.map(_.display), Vector(DisplayValue.Atom("Int", "70")))
+        case other         => fail(s"unexpected: $other")
+    finally EvalContext.setTrigger(None)
+
+  test("a form is one var holding a named tuple, read through its field names"):
+    import notebook.core.{FieldSpec, FormField, WidgetSpec}
+    evaluator.eval("vForm", api("val paste = form((file = field.text(\"day01\"), body = field.textArea()))")) match
+      case ev: Evaluated =>
+        val spec = WidgetSpec.Form(Vector(FormField("file", FieldSpec.TextInput("day01")), FormField("body", FieldSpec.TextArea(""))))
+        assertEquals(ev.varDecls.map(d => d.name -> d.control), Vector("paste" -> Some(spec)))
+        assertEquals(ev.varValues.map(_.son), Vector("(file = \"day01\", body = \"\")"))
+        assertEquals(ev.varValues.map(_.wire), Vector(WidgetSpec.encodeFields(Vector("file" -> "day01", "body" -> ""))))
+      case other => fail(s"unexpected: $other")
+    // the browser submits in the widgets' wire encoding
+    val (changed, v) = Vars.setFromWire("paste", notebook.core.WidgetSpec.encodeFields(Vector("file" -> "day02", "body" -> "a\nb"))).get
+    assert(changed)
+    assertEquals(v.son, "(file = \"day02\", body = \"a\\nb\")")
+    val reader = "val file = paste.file\nval lines = paste.body.linesIterator.size\npaste.updated.foreach(p => paste.set((file = p.file, body = \"\")))"
+    evaluator.eval("vFormReader", reader, visible = Vector("vForm")) match
+      case ev: Evaluated =>
+        assertEquals(ev.bindings.map(b => b.name -> b.display).toMap, Map("file" -> DisplayValue.Atom("String", "day02"), "lines" -> DisplayValue.Atom("Int", "2")))
+        assertEquals((ev.varReads, ev.varObserves, ev.varTouches), (Vector("paste"), Vector("paste"), Vector.empty))
+      case other => fail(s"unexpected: $other")
+    EvalContext.setTrigger(Some(Vars.triggerOf("paste")))
+    try
+      evaluator.eval("vFormReader", reader, visible = Vector("vForm")) match
+        case ev: Evaluated => assertEquals(ev.varValues.map(_.son), Vector("(file = \"day02\", body = \"\")"))
+        case other         => fail(s"unexpected: $other")
+    finally EvalContext.setTrigger(None)
+
+  test("a re-declared control keeps its value while it still fits, and follows a changed default"):
+    def declare(options: String, default: String) =
+      evaluator.eval("vPick", api(s"val pick = select(Seq($options), default = \"$default\")")) match
+        case ev: Evaluated => ev.varValues.map(_.wire).headOption
+        case other         => fail(s"unexpected: $other")
+    assertEquals(declare("\"a\", \"b\"", ""), Some("a"))
+    assert(Vars.setFromWire("pick", "b").exists(_._1))
+    assertEquals(declare("\"a\", \"b\", \"c\"", ""), Some("b")) // options grew: the pick survives
+    assertEquals(declare("\"a\", \"c\"", ""), Some("a"))          // the pick went away: back to the default
+    assertEquals(declare("\"a\", \"c\"", "c"), Some("c"))         // the declared default moved: follow it
+    assertEquals(Vars.setFromWire("pick", "zzz").map(_._1), Some(true)) // (the server validates against the spec)
+    assertEquals(Vars.setFromWire("noSuchVar", "1"), None)
+
+  test("a saved value seeds a var once; text that does not fit falls back to the initializer"):
+    Vars.seed(Seq("seeded" -> "42", "badSeed" -> "\"not an int\"", "outOfRange" -> "99"))
+    def valueOf(id: String, src: String) = evaluator.eval(id, api(src)) match
+      case ev: Evaluated => ev.varValues.map(_.son).head
+      case other         => fail(s"unexpected: $other")
+    assertEquals(valueOf("vSeed1", "val seeded = reactive(1)"), "42")
+    assertEquals(valueOf("vSeed2", "val badSeed = reactive(3)"), "3")
+    assertEquals(valueOf("vSeed3", "val outOfRange = slider(1, 10, 4)"), "4")
+
+  test("a watch var names the path the server must watch"):
+    evaluator.eval("vWatch", api("val inputsDir = watch(\"inputs\")")) match
+      case ev: Evaluated => assertEquals(ev.varDecls.map(d => (d.name, d.control, d.watch)), Vector(("inputsDir", None, Some("inputs"))))
+      case other         => fail(s"unexpected: $other")

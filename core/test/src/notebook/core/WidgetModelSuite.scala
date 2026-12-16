@@ -59,15 +59,6 @@ class WidgetModelSuite extends munit.FunSuite:
     val missing = WidgetSpec.encodeFields(Seq("pattern" -> "x"))
     assert(!WidgetSpec.validate(form, missing))
 
-  test("reactive var sourceFor reads the kernel store; not UI-settable"):
-    val spec = WidgetSpec.ReactiveVar("List[Int]")
-    assertEquals(
-      WidgetSpec.sourceFor("acc", spec, ""),
-      "val acc: List[Int] = notebook.kernel.Vars.get[List[Int]](\"acc\")"
-    )
-    assert(!WidgetSpec.validate(spec, "anything"))
-    assertEquals(WidgetSpec.parseValue("acc", spec, "whatever"), None)
-
   test("workspace round-trips widget cells through the file format"):
     val widget = Widget("category", WidgetSpec.Select(Vector("food", "rent"), "food"))
     val ws = Workspace(
@@ -93,9 +84,9 @@ class WidgetModelSuite extends munit.FunSuite:
         Cell(
           "c1--acc",
           CellKind.Code,
-          WidgetSpec.sourceFor("acc", WidgetSpec.ReactiveVar("Int"), ""),
+          WidgetSpec.sourceFor("acc", WidgetSpec.IntSlider(0, 9, 1, 3), "4"),
           managedBy = Some("c1"),
-          widget = Some(Widget("acc", WidgetSpec.ReactiveVar("Int"))),
+          widget = Some(Widget("acc", WidgetSpec.IntSlider(0, 9, 1, 3))),
           registeredUnder = Some("abcd1234")
         )
       ),
@@ -131,4 +122,16 @@ class WidgetModelSuite extends munit.FunSuite:
         assertEquals(ws.cells.head.widget, None)
         assertEquals(ws.cells.head.managedBy, None)
       case Left(err) => fail(s"legacy parse failed: $err")
+
+  test("a form's text-area field round-trips multi-line text"):
+    val spec = WidgetSpec.Form(Vector(
+      FormField("file", FieldSpec.TextInput("day01")),
+      FormField("text", FieldSpec.TextArea(""))
+    ))
+    val value = WidgetSpec.encodeFields(Vector("file" -> "day01_sample", "text" -> "L68\nR30\n\"q\" \\ end\n"))
+    assert(WidgetSpec.validate(spec, value))
+    val src = WidgetSpec.sourceFor("paste", spec, value)
+    assert(src.startsWith("val paste: (file: String, text: String) = ("), src)
+    assertEquals(src.linesIterator.length, 1, src)
+    assertEquals(WidgetSpec.parseValue("paste", spec, src), Some(value))
 end WidgetModelSuite

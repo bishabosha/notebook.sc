@@ -172,6 +172,12 @@ enum WsEvent:
   case CellSourceChanged(id: CellId, source: String)
   /** The kernel was restarted: all session bindings are gone. */
   case KernelRestarted
+  /** The set of cells changed server-side — cells added, removed, reordered
+    * or rewritten because the workspace file was edited outside the notebook
+    * (or re-read after a save). Clients re-fetch the workspace; `message` is
+    * shown to the user when non-empty.
+    */
+  case WorkspaceChanged(message: String)
 
 /** Client→server commands over the events WebSocket. This lane exists because
   * urgent requests must never wait behind the work they interrupt: a browser

@@ -22,8 +22,20 @@ object DepResolver:
         Some(coursierapi.Dependency.of(org, artifact, version))
       case _ => None
 
+  /** Libraries the kernel itself provides: `notebook-api` (its copy is the
+    * one that makes widgets live) and `proper-columns` (a kernel
+    * dependency, rendered natively). A worksheet's `//> using dep` on them — there for scala-cli and
+    * other tools — is not resolved here: a second copy on the cell classpath
+    * would only shadow or clash with the kernel's own. This also lets a
+    * worksheet open before the artifacts are published anywhere.
+    */
+  def isHostProvided(coord: String): Boolean =
+    coord.split(":").filter(_.nonEmpty).toList match
+      case "io.github.bishabosha" :: ("notebook-api" | "proper-columns") :: _ => true
+      case _                                                                  => false
+
   def resolve(coords: Seq[String]): Seq[Path] =
-    val deps = coords.flatMap(parse)
+    val deps = coords.filterNot(isHostProvided).flatMap(parse)
     if deps.isEmpty then Seq.empty
     else
       coursierapi.Fetch

@@ -19,7 +19,7 @@ import notebook.core.*
   *     cell's top-level imports (visible to cells below), whether or not a
   *     DAG edge exists — a name imported upstream resolves to the LIBRARY,
   *     so no edge ever records the dependency (`DataFrame` used below an
-  *     `import ntdataframe.DataFrame` cell). Above-cells not inlined in
+  *     `import proper.columns.DataFrame` cell). Above-cells not inlined in
   *     full contribute just their import clauses, at their notebook
   *     position, so the probe scopes exactly like the evaluator: imports
   *     shadow top-down and never leak upward.

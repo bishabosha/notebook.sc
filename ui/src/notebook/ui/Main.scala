@@ -67,7 +67,7 @@ object Main:
   /** Bumped on UI behavior fixes; check the browser console to confirm which
     * bundle is actually loaded.
     */
-  val BuildTag = "notebook-ui 2026-08-31 chart-fit-instant"
+  val BuildTag = "notebook-ui 2026-12-01 coalesced-cell-events"
 
   def main(args: Array[String]): Unit =
     dom.console.log(BuildTag)
@@ -96,7 +96,7 @@ object Main:
       runningVar.update(_ + (id -> scala.scalajs.js.Date.now()))
       nowVar.set(scala.scalajs.js.Date.now())
       liveOutVar.update(_ - id)
-      updateStates(s => if s.id == id then s.copy(status = CellStatus.Running) else s)
+      queueCellEvent(id, event)
     case WsEvent.CellStdout(id, chunk) =>
       liveOutVar.update { m =>
         val next = m.getOrElse(id, "") + chunk
@@ -108,8 +108,7 @@ object Main:
       if state.status != CellStatus.Running then
         runningVar.update(_ - state.id)
         liveOutVar.update(_ - state.id)
-      updateStates(s => if s.id == state.id then state else s)
-      ensureKnownCells(List(state.id))
+      queueCellEvent(state.id, event)
     case WsEvent.CellSourceChanged(id, source) =>
       // server-side rewrite (widget set / spec reset): track it locally so
       // value labels parsed from the source stay live
@@ -118,6 +117,41 @@ object Main:
       runningVar.set(Map.empty)
       liveOutVar.set(Map.empty)
       notify("kernel restarted — session cleared, evaluated cells are stale")
+    case WsEvent.WorkspaceChanged(message) =>
+      // cells were added, removed, reordered or rewritten server-side (the
+      // file was edited outside the notebook): take the server's structure
+      refreshFromServer()
+      if message.nonEmpty then notify(message)
+
+  // Cell lifecycle events are applied at most once per animation frame, and
+  // only the NEWEST one per cell. The server re-runs a slider's dependents
+  // faster than a browser can redraw them (a 2s drag is ~90 cascades, each
+  // re-sending every table and chart downstream); painting each one in turn
+  // builds a backlog that replays long after the drag ended. A result that
+  // was superseded before it could be shown is simply never drawn. A frame
+  // callback only runs once the previous redraw has finished, so the rate
+  // adapts by itself to however slow the page's charts are.
+  private var pendingCellEvents = Map.empty[CellId, WsEvent]
+  private var cellFlushScheduled = false
+
+  private def queueCellEvent(id: CellId, event: WsEvent): Unit =
+    pendingCellEvents = pendingCellEvents.updated(id, event)
+    if !cellFlushScheduled then
+      cellFlushScheduled = true
+      dom.window.requestAnimationFrame(_ => flushCellEvents())
+
+  private def flushCellEvents(): Unit =
+    cellFlushScheduled = false
+    val batch = pendingCellEvents
+    pendingCellEvents = Map.empty
+    if batch.nonEmpty then
+      updateStates { s =>
+        batch.get(s.id) match
+          case Some(WsEvent.CellUpdated(state)) => state
+          case Some(WsEvent.CellStarted(_))     => s.copy(status = CellStatus.Running)
+          case _                                => s
+      }
+      ensureKnownCells(batch.collect { case (id, _: WsEvent.CellUpdated) => id })
 
   /** Rebuild the view with transformed states, preserving what's being typed:
     * live editor buffers are folded into the workspace exactly like
@@ -142,6 +176,29 @@ object Main:
       val f = ApiClient.workspace()
       f.onComplete(_ => structureRefreshPending = false)
       refresh(f)
+
+  /** Adopt the server's workspace after it changed there. Unlike
+    * [[refresh]], an editor buffer is kept only when it holds an edit of the
+    * user's own: an untouched buffer still shows the OLD text, and folding
+    * that over the snapshot would both hide the change and, on the next run,
+    * push the old text back over it.
+    */
+  private def refreshFromServer(): Unit =
+    val before = viewVar.now().map(_.workspace)
+    ApiClient.workspace().onComplete {
+      case Success(v) =>
+        val liveNow = NotebookView.liveDocs()
+        val unsaved = liveNow.filter((id, text) => before.flatMap(_.cell(id)).exists(_.source != text))
+        val ws = unsaved.foldLeft(v.workspace)((w, kv) => w.updateCell(kv._1, kv._2))
+        viewVar.set(Some(v.copy(workspace = ws)))
+        // an untouched buffer follows the server even while focused (the
+        // per-cell signal skips a focused editor so typing is never clobbered)
+        ws.cells.foreach { c =>
+          if !unsaved.contains(c.id) && liveNow.get(c.id).exists(_ != c.source) then
+            NotebookView.replaceBuffer(c.id, c.source)
+        }
+      case Failure(e) => notify(s"error: ${e.getMessage}")
+    }
 
   def refresh(f: Future[WorkspaceView]): Unit =
     f.onComplete {

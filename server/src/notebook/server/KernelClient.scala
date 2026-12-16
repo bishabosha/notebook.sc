@@ -45,8 +45,8 @@ final class KernelClient(
        else Seq.empty) ++
       scalacOptions.flatMap(o => Seq("--opt", o))
     val builder = ProcessBuilder(args*)
-    // cells resolve relative paths against the workspace file's directory, so
-    // project-adjacent workspaces read the project's data files naturally
+    // the directory cells' relative paths resolve against — chosen by
+    // ServerMain (`--cwd`, else per file format)
     workDir.foreach(d => builder.directory(d.toFile))
     builder.redirectError(ProcessBuilder.Redirect.INHERIT) // kernel logs -> server stderr
     process = builder.start()

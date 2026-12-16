@@ -25,7 +25,7 @@ class DirectiveDiagnosticsSuite extends munit.FunSuite:
 
   test("scala error for a different version does not mark this directive"):
     val diags = DirectiveDiagnostics.check(
-      "//> using scala 3.8.4",
+      "//> using scala 3.9.0",
       Some(("nightly", "boom")),
       None
     )

@@ -220,7 +220,7 @@ final class Evaluator(
             case Some(accessor) =>
               val bounded = count.max(0).min(10_000)
               accessor.invoke(module) match
-                case df: ntdataframe.DataFrame[?] =>
+                case df: proper.columns.DataFrame[?] =>
                   val from = offset.max(0)
                   val rows = df.rowStrings(from, from + bounded).map(_.toVector).toVector
                   KernelResponse.Sliced(rows, Vector.empty, df.len)
@@ -370,7 +370,7 @@ final class Evaluator(
         outDir = Files.createDirectories(genDir.resolve("classes"))
 
         // -experimental: cells may use experimental features, and the
-        // kernel's own classes (Inspect, dataframe-nt) referenced by the
+        // kernel's own classes (Inspect, proper-columns) referenced by the
         // wrapper carry the flag
         def argsWith(cp: String) =
           Vector("-d", outDir.toString, "-classpath", cp)
@@ -411,8 +411,7 @@ final class Evaluator(
 
     val loader = CellLayerLoader(outDir, chainLoader)
     val execStarted = System.nanoTime()
-    WidgetRuntime.begin(id) // registrations are a side effect of class init below
-    Vars.beginWrites()
+    Vars.begin() // declarations and reads are side effects of class init below
     val (initResult, stdout) = captureOutput(onStdout) {
       try
         val cls = Class.forName(objectName + "$", true, loader)
@@ -424,9 +423,12 @@ final class Evaluator(
     }
 
     val execMs = (System.nanoTime() - execStarted) / 1_000_000
-    val widgets = WidgetRuntime.end()
-    val widgetWrites = WidgetRuntime.endWrites().map(KernelProtocol.WidgetWrite(_, _))
     val varWrites = Vars.endWrites()
+    val varTouches = Vars.endTouches()
+    val varReads = Vars.endReads()
+    val varObserves = Vars.endObserves()
+    val varValues = Vars.endValues().map(v => KernelProtocol.VarValue(v.name, v.son, v.wire))
+    val varDecls = Vars.endDeclared().map(d => KernelProtocol.VarDecl(d.name, d.control, d.watch))
 
     initResult match
       case Left(e) =>
@@ -561,13 +563,16 @@ final class Evaluator(
           val ownerCell = objectToCell.getOrElse(ownerObject, ownerObject.stripPrefix("Cell_"))
           s"this cell assigns to var '$varName' defined in cell '$ownerCell' — the DAG cannot see " +
             s"writes: dependents of '$ownerCell' will not re-run and cached results go stale. " +
-            "Use a reactive var instead: notebook.kernel.Vars.reactive/set."
+            "Use a reactive var instead: `val x = notebook.api.reactive(…)`, then `x.set(…)`."
         }
 
         val durationMs = (System.nanoTime() - started) / 1_000_000
         KernelResponse.Evaluated(
           id, bindings, display, used, dependsOn, stdout, durationMs, objectName, outDir.toString,
-          exports, resultType, compileMs, execMs, widgets, varWrites, widgetWrites, warnings
+          exports, resultType, compileMs, execMs, varWrites,
+          warnings,
+          varTouches = varTouches, varReads = varReads, varObserves = varObserves,
+          varValues = varValues, varDecls = varDecls
         )
 
   private def captureOutput[A](onChunk: String => Unit)(body: => A): (A, String) =

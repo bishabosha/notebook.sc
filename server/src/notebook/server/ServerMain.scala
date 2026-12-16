@@ -23,7 +23,7 @@ import notebook.core.Protocol.wsCommandCodec
   */
 object ServerMain:
 
-  private val ScalaVersion = "3.8.4"
+  private val ScalaVersion = "3.9.0"
 
   /** Last toolchain-resolution failures, surfaced as in-cell diagnostics on
     * the offending directive instead of dying silently in the server log.
@@ -52,8 +52,27 @@ object ServerMain:
     val opts = parseArgs(args)
     val port = opts.getOrElse("port", "8080").toInt
     val filePath = Paths.get(opts.getOrElse("file", "workspace" + WorkspaceFormat.Suffix)).toAbsolutePath
-    if !filePath.getFileName.toString.endsWith(WorkspaceFormat.Suffix) then
-      sys.error(s"workspace file must end in ${WorkspaceFormat.Suffix}: $filePath")
+    val fileName = filePath.getFileName.toString
+    if !fileName.endsWith(WorkspaceFormat.Suffix) && !WorksheetScript.isWorksheet(fileName) then
+      sys.error(
+        s"workspace file must end in ${WorkspaceFormat.Suffix} or ${WorksheetScript.Suffix}: $filePath"
+      )
+
+    // The kernel's working directory — what cells' relative paths and
+    // `os.pwd` resolve against. `--cwd <dir>` sets it. Otherwise a SON
+    // notebook uses its own directory (project-adjacent workspaces read the
+    // project's data files naturally), while a worksheet script uses the
+    // directory the server was started from: that is what the same file
+    // sees under `scala-cli run`, so both read the same relative paths.
+    val kernelWorkDir: Path = opts.get("cwd") match
+      case Some(dir) =>
+        val p = Paths.get(dir).toAbsolutePath.normalize
+        if !Files.isDirectory(p) then sys.error(s"--cwd is not a directory: $p")
+        p
+      case None =>
+        if WorksheetScript.isWorksheet(fileName) then Paths.get("").toAbsolutePath
+        else Option(filePath.getParent).getOrElse(Paths.get("").toAbsolutePath)
+    println(s"[server] kernel working directory: $kernelWorkDir")
 
     // --bsp <dir>: discover the build server, pick a module (via --module or an
     // interactive prompt), and add its classpath to the workspace
@@ -98,7 +117,21 @@ object ServerMain:
           cp
         finally session.close()
 
-    val workspace = loadWorkspace(filePath)
+    // a worksheet script is loaded from its text, which the service keeps as
+    // the baseline for write-back and for telling outside edits apart
+    val worksheetText: Option[String] =
+      if !WorksheetScript.isWorksheet(fileName) then None
+      else if Files.isRegularFile(filePath) then Some(Files.readString(filePath, StandardCharsets.UTF_8))
+      else
+        println(s"[server] $fileName does not exist yet — starting empty; saving creates it")
+        Some("")
+    val watchMode = opts.get("watch").map(WorksheetWatcher.parseMode) match
+      case Some(Left(err))   => sys.error(err)
+      case Some(Right(mode)) => mode
+      case None              => WorksheetWatcher.Mode.Run
+    val workspace = worksheetText match
+      case Some(text) => WorksheetScript.load(fileName.stripSuffix(WorksheetScript.Suffix), text)
+      case None       => loadWorkspace(filePath)
 
     println(s"[server] workspace '${workspace.name}' (${workspace.cells.length} cells) from $filePath")
 
@@ -178,10 +211,11 @@ object ServerMain:
 
     val kernelClasspath = sys.env
       .get("NOTEBOOK_KERNEL_CLASSPATH") // dev override, set by ./mill server.run
-      .orElse(selfJarWithKernel) // standalone: the assembly jar contains the kernel
+      .orElse(ownClasspathWithKernel) // installed: the kernel is on our own classpath
       .getOrElse(
         sys.error(
-          "cannot locate the kernel: set NOTEBOOK_KERNEL_CLASSPATH (or run ./mill server.run / the dist assembly jar)"
+          "cannot locate the kernel as a jar or class directory on this server's classpath: " +
+            "set NOTEBOOK_KERNEL_CLASSPATH, or run ./mill server.run / an installed notebook"
         )
       )
     val kernel =
@@ -190,7 +224,7 @@ object ServerMain:
         depsClasspath,
         initialCompilerJars.getOrElse(Nil),
         initialOpts,
-        workDir = Option(filePath.getParent)
+        workDir = Some(kernelWorkDir)
       )
     sys.addShutdownHook(kernel.close())
 
@@ -243,7 +277,30 @@ object ServerMain:
 
     val hub = EventHub()
     kernel.onStdout = (id, chunk) => hub.publish(WsEvent.CellStdout(id, chunk))
-    val service = WorkspaceService(filePath, kernel, pc, workspace, onToolchainChanged, hub.publish)
+    val service =
+      WorkspaceService(
+        filePath, kernel, pc, workspace, onToolchainChanged, hub.publish, worksheetText,
+        workDir = Some(kernelWorkDir)
+      )
+    // inputs from disk: `watch(path)` vars are written when their path changes
+    locally {
+      val t = Thread(
+        () =>
+          while true do
+            try
+              Thread.sleep(500)
+              service.pollWatches()
+            catch
+              case _: InterruptedException => ()
+              case NonFatal(e)             => System.err.println(s"[server] path watcher: $e"),
+        "var-path-watcher"
+      )
+      t.setDaemon(true)
+      t.start()
+    }
+    if worksheetText.isDefined then
+      println(s"[server] worksheet script: saving writes cells back into $fileName; watching it for outside edits (--watch ${watchMode.toString.toLowerCase})")
+      WorksheetWatcher(filePath, service, watchMode).start()
     // cross-cell context for completions/hover/diagnostics comes from sources
     // + the persisted DAG, so it works before anything has been evaluated
     pc.contextProvider = service.probeContext
@@ -262,6 +319,7 @@ object ServerMain:
         Right(
           compilerDiags.copy(items =
             compilerDiags.items
+              ++ DuplicateNames.diagnostics(service.duplicateNames(r.id, r.source))
               ++ DepWarnings.check(r.source, ScalaVersion)
               ++ DirectiveDiagnostics.check(r.source, status.scalaError, status.depsError)
           )
@@ -347,7 +405,9 @@ object ServerMain:
   private def loadWorkspace(filePath: Path): Workspace =
     if Files.isRegularFile(filePath) then
       WorkspaceFormat.parse(Files.readString(filePath, StandardCharsets.UTF_8)) match
-        case Right(ws) => ws
+        // notebooks saved while widgets were managed cells carry those cells;
+        // a var's control is no longer a cell of the notebook
+        case Right(ws) => ws.cells.filter(_.managedBy.isDefined).foldLeft(ws)((w, c) => w.removeCell(c.id))
         case Left(err) => sys.error(s"cannot parse $filePath: $err")
     else defaultWorkspace(filePath)
 
@@ -371,14 +431,39 @@ object ServerMain:
       )
     )
 
-  /** The path of the jar we are running from, if it also contains the kernel. */
-  private def selfJarWithKernel: Option[String] =
-    for
-      _ <- Option(getClass.getClassLoader.getResource("notebook/kernel/KernelMain.class"))
-      source <- Option(getClass.getProtectionDomain.getCodeSource)
-      uri = source.getLocation.toURI
-      if uri.getScheme == "file"
-    yield Paths.get(uri).toString
+  /** The classpath this server runs on, if the kernel is on it — which it
+    * is in every distributed form: the assembly jar (one entry), and the thin
+    * `notebook-cli` jar started by a coursier launcher (that jar plus each
+    * dependency jar from the coursier cache). A launcher may load the
+    * application through its own class loader and leave `java.class.path`
+    * naming only the launcher, so the loader chain is read first.
+    */
+  private def ownClasspathWithKernel: Option[String] =
+    val kernelMain = "notebook/kernel/KernelMain.class"
+    def chain(l: ClassLoader): List[ClassLoader] =
+      if l == null then Nil else l :: chain(l.getParent)
+    val fromLoaders = chain(getClass.getClassLoader).reverse.flatMap {
+      case u: java.net.URLClassLoader => u.getURLs.toList
+      case _                          => Nil
+    }.filter(_.getProtocol == "file").map(u => Paths.get(u.toURI))
+    val fromProperty = sys.props
+      .get("java.class.path")
+      .toList
+      .flatMap(_.split(java.io.File.pathSeparator))
+      .filter(_.nonEmpty)
+      .map(p => Paths.get(p).toAbsolutePath)
+    val entries = (fromLoaders ++ fromProperty).distinct.filter(Files.exists(_))
+    // the kernel must be in one of them as a plain jar or class directory: a
+    // jar nested inside a launcher cannot go on `java -cp`
+    def holdsKernel(entry: Path): Boolean =
+      if Files.isDirectory(entry) then Files.exists(entry.resolve(kernelMain))
+      else
+        try
+          val jar = java.util.jar.JarFile(entry.toFile)
+          try jar.getEntry(kernelMain) != null
+          finally jar.close()
+        catch case NonFatal(_) => false
+    Option.when(entries.exists(holdsKernel))(entries.mkString(java.io.File.pathSeparator))
 
   /** Serve a static route from an env-configured directory (dev, set by Mill)
     * or from classpath resources (standalone assembly jar).

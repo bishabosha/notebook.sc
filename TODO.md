@@ -1,5 +1,16 @@
 # TODO
 
+> **Naming note (2026-12-15).** The dataframe library this log calls
+> *dataframe-nt* / `ntdataframe` / "the vendored dataframe module" is now
+> **Proper Columns** (`proper.columns`, github.com/bishabosha/proper-columns):
+> extracted to its own repo so it can be released to Maven Central, and the
+> vendored `dataframe/` module here was deleted in favour of a normal kernel
+> dependency (`V.properColumns`). Entries below keep the names that were
+> true when written. Pinned to the Maven Central release 0.1.0 (built with
+> Scala 3.9.0, so this repo moved to 3.9.0 with it). Open: publishing
+> `notebook-api` and a runnable `dist` jar are the remaining steps for other
+> people to run a notebook.
+
 ## Roadmap — toward a truly useful interactive computing environment
 
 Recorded 2026-08-19, after the execution story landed (WebSocket push,
@@ -41,6 +52,16 @@ the priorities; 2026-08-31: inspector follow-up batch queued, see item 5):**
    after), bottom-dock grid layout, scalar sparklines — and the pop-out
    watches window riding on persistence. Details + reasoning in §7's
    follow-up list.
+
+6. **Worksheet-script notebook format** (design 2026-12-01; read-only
+   loader SHIPPED same day, rest unbuilt) — a notebook is a plain
+   `.worksheet.sc` that also runs under scala-cli and standard worksheet
+   tools; driven by the Advent of Code use case. See the dedicated
+   section below. Also shipped: the duplicate-name error (both formats),
+   `--cwd`, `notebook.api` widgets with the companion state file, and
+   write-back + file watching with a cell-level merge. Remaining: the
+   converter from the SON format; a real AoC day; a browser check of
+   the reload path.
 
 Also unblocked: **persistent reactive vars** need only scon `ReadWriter`
 (encode the value as a SON literal in the managed cell's source) — the
@@ -914,6 +935,759 @@ needs the public demo.
 
 ---
 
+## Worksheet-script notebook format — a notebook IS a `.worksheet.sc` (design 2026-12-01)
+
+**Status:** staging steps 1–4 (loader, duplicate-name error,
+`notebook.api` widgets + companion state file, write-back + file
+watching) and `--cwd` shipped 2026-12-01; the converter is design
+only. Decisions marked DECIDED are Jamie's; the rest are
+recommendations or open.
+
+### What prompted it
+
+Jamie wants to do Advent of Code in the notebook. His repo layout
+(`github.com/bishabosha/advent-of-code-2025`): a scala-cli project,
+one file per day exposing `solve1/solve2(input: String)`, inputs in a
+gitignored `inputs/<year>_day<NN>[_suffix]`. The first proposal — keep
+solutions as project files and sit a `.notebook.sc` on top via `--bsp` —
+was rejected: **the solutions should be the notebooks**. That rules out
+the SON workspace file as the primary format, because it is not something
+you can run, diff comfortably, or edit in an ordinary editor.
+
+Requirement: one file that is an ordinary executable Scala script, and
+becomes live and interactive when opened in notebook.sc. Widgets are
+ordinary-looking code that becomes live under the notebook kernel.
+
+Prior art for exactly this shape: marimo (reactive Python notebooks stored
+as runnable `.py`; UI elements take their defaults in script mode) and
+Pluto.jl (reactive notebooks stored as plain Julia files).
+
+### The format: enhance `.worksheet.sc`, don't invent one
+
+A `// %%`-marker script format was sketched first and dropped in favour of
+the existing worksheet format, because that gives three tiers from one
+file instead of two:
+
+| Opened with | Behaviour |
+|---|---|
+| `scala-cli run day01.worksheet.sc` | runs top to bottom; only `println` output |
+| Metals / IntelliJ / any tool on `WorksheetEvaluator` (scala3#27007) | inline text result per statement |
+| notebook.sc | live cells, widgets, tables, charts |
+
+Verified 2026-12-01: scala-cli 1.19.0 runs a `.worksheet.sc` as a script
+today. It emits an `E230` warning on every run — the dot in the file name
+yields a generated object `day01$u002Eworksheet_sc` — worth an upstream
+scala-cli fix.
+
+This reframes scala3#27007 (assessed below, under the cold-compile
+section): still not the engine, but it is the **compatibility target** —
+a notebook.sc file must stay a valid worksheet that the standard
+evaluator can run. Its evaluator resolves `//> using dep` itself, so the
+runtime library can be declared in the file.
+
+**DECIDED: this is intended to become official one day**, not stay a
+notebook.sc convention. Consequences for every choice below:
+
+- Each convention must degrade gracefully — a tool that knows none of
+  them still sees a valid worksheet.
+- Rules must be specifiable from the parser alone (no notebook.sc
+  internals), so Metals and the scala3 evaluator could implement them.
+- Comment syntax is designed with those tools in mind, and kept minimal.
+- No rule may require a tool to rewrite the user's code.
+- The runtime library must be small and tool-neutral.
+
+### Cells
+
+- **A cell is a blank-line-separated group of top-level statements.** No
+  new syntax; "top-level" is decided by the parser, so a blank line
+  inside a `def` body does not split a cell. One cell per statement (how
+  worksheets display results) was rejected as too granular — each cell
+  compiles as its own `Cell_<id>` object.
+- **Display:** the notebook shows the last expression of each group, as
+  now. Worksheets promise a value per statement, so this is a subset of
+  the format's promise rather than a departure. Under plain scala-cli a
+  bare trailing expression is evaluated and discarded — answers wanted
+  from a script run need `println` or a `val`.
+- **Scoping:** unchanged. Notebook-order scoping (a binding is visible
+  only below its definer) is already how a script reads.
+- **Identity:** a cell's id derives from the first name it defines, with
+  a positional/content fallback for cells that define nothing. An
+  optional comment above a group can pin an id/title when needed
+  (syntax OPEN — see "Authored vs volatile" below).
+- **`//> using` directives** stay at the top of the file, as scala-cli
+  and the worksheet evaluator expect; the notebook already resolves them.
+
+### Duplicate names — DECIDED: an error, in BOTH formats
+
+A top-level name defined in two cells is rejected, in worksheet-script
+notebooks **and** in the existing SON `.notebook.sc` format.
+
+Reasoning: the three tiers disagree on redefinition — script wrapping
+makes a duplicate top-level definition a compile error, while a
+REPL-based evaluator lets the later one shadow. The only portable subset
+is "no duplicates". Applying it to the SON format too keeps one scoping
+rule across the project rather than a per-format one.
+
+This CHANGES earlier behaviour, where "nearest-above wins" let a lower
+cell shadow an upper one. OPEN: names brought in by imports — proposal
+is to leave those to Scala's own shadowing rules, since a script
+behaves that way too.
+
+SHIPPED 2026-12-01 (`server/DuplicateNames.scala`,
+`CellScan.definitions`, `DuplicateNamesSuite`; proven live over the
+HTTP API). How it works, and the choices made:
+
+- **Enforced server-side, from sources alone** — the server holds every
+  cell's source, so never-run cells are covered too. The kernel is
+  untouched: driven directly it still shadows, and the nearest-above
+  machinery stays (harmless, and still what orders imports).
+- **Run time: the LOWER definer fails**, before reaching the kernel,
+  with an error naming the cell above. The upper definer stays valid.
+- **Editor: an error on the name in BOTH cells** (`/api/diagnostics`),
+  "already defined above in cell X" / "also defined below in cell Y" —
+  either end is a reasonable place to fix it. Checked against the
+  unsaved editor contents.
+- **By plain name, across kinds.** `class A` in one cell and `object A`
+  in another clash (they would silently not be companions), and so do
+  `def f(x: Int)` / `def f(s: String)` in different cells — stricter
+  than a script, which would overload them. Deliberate: one simple
+  rule; split-cell overloads were shadowing before, never overloading.
+- Covered: vals, vars, defs, objects, classes, enums, type aliases,
+  named givens, managed-cell exports (a widget name vs a definition),
+  and pattern-bound variables (`val (a, b) = …` — `CellScan.defs` now
+  sees these too, which also improves probe-context name resolution).
+  Not covered: extension methods; anonymous givens and `val _` define
+  no name.
+- Definition scans are memoized per source: the check consults every
+  cell above on every evaluation and must not cost a widget tick a
+  parse per cell.
+- Audit before flipping: none of the five `demo/` notebooks defined a
+  name twice. Known gap: a cell that becomes a duplicate because a cell
+  ABOVE it was edited keeps its old state until it next runs (the
+  editor diagnostic shows at once).
+
+### Widgets as ordinary code
+
+```scala
+//> using dep io.github.bishabosha::notebook-api:<version>
+import notebook.api.*
+
+val suffix = select("", "example")
+val input  = os.read(os.pwd / "inputs" / s"2026_day01$suffix")
+
+val part1 = solve1(input)
+println(part1)
+```
+
+- Outside the notebook, `select(...)` / `slider(...)` return their
+  declared default; displays and charts print text or do nothing.
+- This inverts today's model, where the declarer never sees the value
+  (it lives in a managed cell, keeping the declarer off the drag path).
+  Resolution: the loader **lifts each top-level `val x = widget(...)`
+  statement into its own managed cell**, so a tick still re-runs one
+  tiny cell and dependents re-run without recompiling. The widget's name
+  is the `val` name — no string name argument.
+- Restriction that follows: a widget must be its own top-level `val`,
+  not nested in an expression.
+- The runtime library is the standing **`notebook-display-api`
+  artifact** — scripts need it as a dependency anyway, and it retires
+  the `kernel/Render.scala` special-casing. It must have a non-kernel
+  mode (defaults + text output).
+- OPEN: `ButtonHandle.pressed` / `FormHandle.submitted` have no obvious
+  script-mode meaning; proposal `false`. Reactive vars are plain
+  in-memory vars outside the notebook.
+
+### Where the current widget value lives — literal write-back REJECTED
+
+Rewriting the default literal in the script when a slider moves was the
+first recommendation and Jamie rejected it as problematic. Agreed, on
+reflection: the argument may not be a literal; it conflates "declared
+default" with "current value"; it makes a tool rewrite user code on
+every interaction (which an official format should never require); and
+it fights with an editor that has the file open.
+
+So: **the source declares the default; the current value is notebook
+state.** Plain scala-cli and standard worksheet tools always run with
+defaults — accepted. Two places the state could be persisted, both
+raised by Jamie:
+
+1. **Companion file** beside the worksheet. Holds widget values plus
+   the other notebook-only state (layout, pinned watches, collapsed
+   cells). Recommended:
+   - interaction never touches the source file, so no reload loops with
+     an open editor and no diff noise in the code;
+   - a spec for the worksheet format needs no value-comment grammar;
+   - it is close to what exists — effectively today's SON workspace
+     reduced to managed-cell values and UI metadata.
+   The file name must NOT end in `.sc`/`.scala`, or scala-cli will
+   compile it. Whether it is committed is the author's choice.
+2. **Marker comment** in the worksheet (a comment on or above the widget
+   line carrying the current value). Single self-contained file — you
+   can share one file with its state — but the tool writes into the
+   source on every interaction, formatters may move the comment, and
+   the official format would have to specify the comment grammar.
+
+**DECIDED 2026-12-01 (Jamie): the authored-vs-volatile split.**
+*Volatile* state (widget values; later layout, pinned watches, collapsed
+cells) goes in the companion file. Marker comments are for *authored*,
+rarely-changing metadata only (a cell title or pinned id — written by
+the user, or once by the tool). Companion file SHIPPED same day (widget
+values) — see staging step 3. Marker-comment SYNTAX is still open;
+nothing needs it yet.
+
+Engine consequence of moving the value out of source: a managed cell's
+source `val n: Int = 4` is what makes hashing and the output cache work
+unchanged. As built, that is KEPT: the managed cell still exists in the
+live workspace with the value in its source — it is simply not part of
+the worksheet's text, and its value is what the companion file
+persists. So `SetWidget`, hashing, caching and the UI are all
+unchanged.
+
+### External edits and write-back — SHIPPED 2026-12-01
+
+The file is edited in ordinary editors (Metals support, readable diffs)
+AND in the notebook, so both directions exist and have to be reconciled.
+Proven live over the HTTP API and the events WebSocket; the UI's handling
+of the new event was NOT seen in a browser (extension unavailable that
+day) — it compiles and the bundle is served, no more than that.
+
+**Write-back (save).** `WorksheetScript.layout` records where each cell
+sits in the text; `render` writes the user's cells back into it.
+- An untouched cell and its surroundings survive byte for byte: the
+  separator between two cells that were neighbours is kept (so is the
+  text before the first and after the last cell). Anywhere else — a new
+  cell, a moved one, a removed neighbour — one blank line, the format's
+  own rule.
+- After writing, the notebook re-reads its own output and adopts what
+  the FORMAT makes of it: a cell edited to contain a blank line is now
+  two cells, a widget gets a cell of its own, a comment-only cell joins
+  the cell below. The notebook never holds a structure the file cannot
+  express.
+- Not representable: an empty cell (not written; stays in the notebook)
+  and a text cell — prose becomes a `//` comment block on save, and from
+  then on is a comment (CellKind.Text is lost). Markdown cells (§3) need
+  their own answer here; a marker comment is the obvious candidate.
+- Managed widget cells are never written; their values go to the
+  companion file as before.
+- `--file` may name a worksheet that does not exist yet: the notebook
+  starts empty and saving creates it.
+
+**Watching.** `WorksheetWatcher` polls the file (400ms; a change is
+acted on once the text is stable for two polls, so a half-written file
+is never loaded — and the JDK watch service is itself a slow poller on
+macOS). `--watch run|reload|off`, default `run`: reload, then re-run the
+cells the edit touched (cascading as usual). `reload` leaves them stale.
+
+**Reconciling the two — `WorksheetSync.merge`, a three-way merge by
+cell** over (base = last agreed text, mine = notebook, theirs = disk):
+*everything follows the disk, except cells the notebook has changed and
+not yet saved — those the notebook keeps.* A cell changed on both sides
+is a conflict: the notebook's version stays (the one with nowhere else
+to live; the disk's is still in the file) and the cell is named in the
+notification. Order follows the disk. This was the OPEN conflict
+question; the alternatives considered were "disk wins" (silently loses
+typing) and "stop following the file while anything is unsaved" (the
+notebook goes deaf after one keystroke).
+- Save checks the file first and merges anything unseen. If that finds a
+  conflict it writes NOTHING and fails with a message saying so; saving
+  again overwrites. Explicit, with no flag or UI change.
+- The browser's editor buffers are a second place unsaved text lives:
+  on `WsEvent.WorkspaceChanged` the UI re-fetches the workspace and
+  keeps a buffer only if it holds an edit of the user's own (an
+  untouched buffer still shows the OLD text; folding it over the
+  snapshot would hide the change and push the old text back on the next
+  run). `WorkspaceChanged` is a NEW wire event — UI rebuilt, codec
+  round-trip in `WsEventSuite`.
+
+**Identity across re-reads** (`assignIds` against known cells) decides
+whether an edit keeps a cell's outputs, session state and widget cells:
+exact text first; then a shared DEFINED NAME ("this is that cell,
+edited" — so a line added above `val input = …` does not make it a
+different cell); otherwise new, never reusing a known id. Unnamed cells
+(bare expressions) therefore lose their identity when edited.
+
+General fixes this forced:
+- **A cell not current in the session has its dependencies seeded from
+  its source before it runs** (`seedDependencies`, memoized). Recorded
+  edges only describe the last evaluation, so a cell typed into a new
+  notebook, or added by an outside edit, had none: running the second
+  cell of a fresh notebook failed with "Not found" unless the first had
+  been run by hand. Applies to both formats.
+- Cells that read from a cell which vanished are re-seeded and re-run
+  (their edge went with it).
+- A trailing comment block after a blank line is its own cell, like the
+  header.
+
+OPEN: a rename on disk (`val a` → `val b`) is a remove plus an add, so
+dependents error until edited — correct, but a rename-aware match would
+be kinder. Watching the files a worksheet READS (the `inputs/` listing)
+is still the input-node item, not this.
+
+### Existing SON format
+
+`.notebook.sc` (SON) stays readable; format is detected by content.
+Provide a converter to worksheet-script. It also gains the
+duplicate-name error above.
+
+### Advent of Code specifics
+
+From `adventofcode.com/2026/about` and Jamie's 2025 repo:
+
+- Puzzle inputs and text must not be committed, so no "paste input"
+  widget whose value would be persisted — inputs stay as files in the
+  gitignored `inputs/`. The `.cache/` sidecar holds outputs (answers,
+  anything displayed from the input): the AoC repo needs `*.cache/` in
+  its `.gitignore`.
+- Input choice is a `select` over the `inputs/` listing by the
+  `<year>_day<NN>[_suffix]` convention. A `Widgets.file` helper would
+  only be a nicety.
+- **Pasting an input** (2026-12-01): a form with a `file` field and a
+  multi-line `text` field, and a cell that writes on submit and then
+  empties the box through the handle —
+  `if pasteH.submitted && paste.text.nonEmpty then { os.write.over(…);
+  pasteH.set("file" -> paste.file, "text" -> "") }`. Only new piece:
+  `Widgets.field.textArea` (`FieldSpec.TextArea`; a single-line input
+  flattens pasted line breaks), plus large widget values going over HTTP
+  instead of one WebSocket frame. The emptying is what keeps the pasted
+  text out of the managed cell's source and so out of the `.state` file.
+  A dedicated `textFile` widget kind (server writes the file, value never
+  in source, script mode reads the file) was built first and DROPPED at
+  Jamie's call as overboard — the form composes from what exists. Its
+  one advantage is gone with it: the form is `notebook.kernel.Widgets`,
+  which scala-cli does not have, so a worksheet containing the paste
+  form does NOT run as a script (forms in `notebook.api` remain open).
+- **Kernel working directory** (Jamie, 2026-12-01: it must be settable
+  from where the notebook is started, or by configuration). SHIPPED same
+  day: `--cwd <dir>` sets it; without it a worksheet script uses the
+  directory the server was started from (what the same file sees under
+  `scala-cli run`, so both read the same relative paths), while a SON
+  notebook keeps its own directory (the demos read data files beside
+  them). Proven live: a worksheet in `scala/` read `inputs/…` from the
+  repo root via `os.pwd`. Under `./mill server.run` the start directory
+  is THIS repo's root, so pass `--cwd` in development; the dist jar
+  inherits the shell's directory.
+- `inputToday()` in his `challenges.scala` does not use the working
+  directory: it is `inline` and resolves both the day and the inputs
+  path from the calling SOURCE file (`sourcecode.File`). From a cell
+  that only works if the kernel compiles cells under the worksheet's
+  real path — believed feasible, UNVERIFIED. Until then a worksheet
+  reads `os.pwd / "inputs" / …`. Real paths would also make diagnostics
+  point into the file.
+- Later, not part of the format: a grid display (many puzzles are
+  grids; his `Grid` is an opaque `IArray[IArray[Char]]`, so it needs a
+  `ValueDisplay` given or a helper, not type detection), and runtime
+  charts across days (every puzzle is said to be solvable in ≤15s).
+- The site answers "should I use AI to solve the puzzles" with "No" —
+  tooling work here, not puzzle solving.
+
+### Staging
+
+1. ~~**Read-only loader**~~ SHIPPED 2026-12-01 — `server.run --file
+   <x>.worksheet.sc` opens a worksheet, splits it into cells by the
+   blank-line rule, and runs it live. No write-back, no widget lifting.
+   `server/WorksheetScript.scala` + `WorksheetScriptSuite`. Proven live
+   over the HTTP API on a synthetic AoC-shaped day (directive header,
+   input read from `inputs/`, a `def` with a blank line in its body,
+   `println`, trailing expression): the same file printed the same
+   answer under `scala-cli run`. What it settled:
+   - **Comments** attach to the statement they sit beside; in the gap
+     between two statements, text before the first blank line belongs
+     to the cell above and everything after it to the cell below. A
+     comment/directive block before the first statement, separated by a
+     blank line, is its own (comment-only) cell — the `//> using`
+     header. Blank lines inside block comments do not split.
+   - **Edges must be seeded.** A SON workspace carries the edges of its
+     last evaluation; a worksheet has none, and with an empty DAG
+     running a cell did NOT run the cells above it ("Not found: turns").
+     The loader now seeds parse-level edges (nearest definer above of
+     each mentioned name — over-approximate; real dependencies replace
+     them at first evaluation).
+   - **Save** at this step wrote the output cache only — rendering the
+     workspace over the file would replace the script with SON.
+     (Superseded by step 4: save now writes cells back into the text.)
+   - **Ids from the first defined name** read oddly for multi-definition
+     cells (a cell `val suffix…; val input…` is `suffix`). Fine for now;
+     revisit with the metadata-comment decision.
+   - Not yet checked: a real AoC day from Jamie's repo, and whether
+     cells can compile under the worksheet's real path (`inputToday()`).
+2. ~~Duplicate-name error, both formats~~ SHIPPED 2026-12-01 — see
+   "Duplicate names" above. `--cwd` shipped alongside.
+3. ~~Runtime library with script-mode defaults; widget lifting; state
+   persistence~~ SHIPPED 2026-12-01 for select / text / slider. Proven
+   live over the HTTP API on an AoC-shaped worksheet (a `select` over the
+   `inputs/` listing + a slider): widget changes cascade, save writes the
+   companion file and leaves the worksheet byte-identical, a restart
+   restores the picks, and the same file under `scala-cli run` prints
+   the defaults' answer.
+   - **`api` module → artifact `io.github.bishabosha::notebook-api`
+     0.1.0** (`notebook.api.{select, text, slider}`), dependency-free.
+     Each call returns its normalized default; a host can install a
+     listener (`NotebookHost.install`) and is told each declaration.
+     NOT PUBLISHED — `./mill api.publishLocal` is Jamie's call, as are
+     the coordinates. Until then scala-cli needs `--jar`. Display types
+     have not moved here yet (the `notebook-display-api` TODO stands).
+   - **The kernel is the host.** A declaration is named after the
+     cell's one top-level val and reported like any `Widgets.*`
+     registration, so the EXISTING managed-cell machinery does the rest:
+     `val file = select(…)` (cell `file`) gets a managed cell
+     `file--file` with source `val file: String = "…"` right below it.
+   - **The shadow pair.** Declaration and managed cell define the SAME
+     name; the managed cell, being nearest above, is what cells below
+     see. So the declarer still never holds the live value (it is off
+     the drag path, as with `Widgets.*`), and no kernel, protocol or UI
+     change was needed. The pair is the one sanctioned duplicate name
+     (`DuplicateNames`), and a probe never inlines a declaration beside
+     its managed cell (`ProbeContext` — it would double-define).
+   - **A widget must be alone in its cell.** Other statements in the
+     declaring cell would see only the default, so the loader lifts
+     `val x = select|text|slider(…)` (bare or `api.`-qualified) into its
+     own cell regardless of blank lines. That is a syntactic guess —
+     harmless when wrong (an unrelated `select(…)` just gets its own
+     cell). A widget that still shares a cell (possible in the SON
+     format) is inert and the cell carries a warning saying so.
+   - **`//> using dep …notebook-api…` is host-provided**: the server
+     never resolves it (the kernel's copy is the live one), which also
+     lets a worksheet open before the artifact is published.
+   - **Companion file `<file>.worksheet.sc.state`** — SON,
+     `(widgets = Vector((name = …, value = …)))`, written on save, read
+     when a managed cell first materializes (invalid values fall back to
+     the default).
+   - Fixes this forced, all general: (a) evaluating a cell now also
+     brings up its managed cells — a reader reached first would
+     otherwise bind the declaration's default and never hear a change;
+     (b) when evaluation corrects a cell's edges, its result is stored
+     under the NEW hash — the mid-run `refreshStates` in widget
+     reconciliation was marking just-evaluated cells Stale; (c) a
+     changed declaration keeps the current value when it is still valid
+     and the default is unchanged — a `select` over a directory listing
+     gains a file and the pick survives (it used to reset).
+   - Found in first real use (2026-12-01): clients were never told when
+     a re-evaluated declaration changed a widget's SPEC — a select's
+     options stayed as first rendered (the old reset-on-change at least
+     pushed a source change; keeping the value pushed nothing). Widget
+     reconciliation now publishes `WorkspaceChanged` when a spec changes
+     or a widget is dropped; the UI re-fetches and rebuilds the control.
+   - Slider-drag backlog (2026-12-01, first real use): measured on a
+     scratch copy, a 2s / 120-step drag ran the slider → table → chart
+     chain 88 times and the server was done 4ms after the last value —
+     but that pushed 704 `CellUpdated` events (1.9MB), and the browser
+     redrew every table and chart for each. The backlog was entirely
+     client-side. Fix: the UI applies cell lifecycle events at most once
+     per animation frame, newest per cell (a superseded result is never
+     drawn; a frame callback only fires once the previous redraw is done,
+     so the rate adapts to how slow the charts are), and a drag sends at
+     most one value per frame. NOT seen in a browser. If it is still too
+     much: pace the SERVER by client acknowledgement instead of running
+     every coalesced value.
+   - Not done: buttons and forms in `notebook.api` (script-mode meaning
+     still open); the UI was not looked at in a browser this round
+     (nothing in it changed — widgets render through the existing
+     managed-cell path); the declaring cell's own binding shows the
+     default in the inspector, which may confuse.
+4. ~~Write-back of cell edits + file watching~~ SHIPPED 2026-12-01 —
+   see "External edits and write-back" above.
+5. Converter from the SON format.
+
+---
+
+## Everything is a reactive var (design + build 2026-12-01 — SHIPPED)
+
+**Status:** all five stages shipped the same day (see Staging). Items
+marked DECIDED are Jamie's. Supersedes the managed-cell pattern of §2 and
+the "shadow pair" of the worksheet-script format, both now deleted.
+
+### The problem that prompted it
+
+Jamie, from the first real worksheet (the AoC paste form): **a smart
+cell has no visible value definition in the source, so the file does
+not compile.** `Widgets.form("paste")(…)` puts the name in a string; the
+`val paste` that other cells read exists only in a managed cell inside
+the running notebook. A worksheet using it is not a complete program.
+(`notebook.api`'s `val n = slider(…)` already avoids this — the
+declaration is the definition — but only for scalars, and only by
+having a managed cell shadow it.)
+
+### The model
+
+- **DECIDED: everything is a reactive var.** One primitive — a typed var
+  with a visible `val` definition. A widget is a var the browser writes;
+  a form is a var holding a named tuple; an input node (file watcher,
+  timer) is a var the server writes — which is how "Next up" item 3
+  already describes it.
+- **DECIDED: tuple-valued vars are read through `scala.Selectable`.** The
+  wrapper has `type Fields = <the named tuple>` and `selectDynamic`
+  returns the current value from the kernel's store:
+  `val paste = form((file = text("day01"), body = textArea()))`, then
+  `paste.body`. The wrapper is a live view of kernel state, not a copy.
+- **DECIDED: var state is serialized with a SON `ReadWriter`.** One
+  mechanism for three jobs: persistence (the companion `.state` file is
+  already SON), folding a var's value into the hashes of the cells that
+  read it (so they stay output-cacheable — today var cells and all their
+  dependents are excluded from the cache, which with everything a var
+  would be most of a notebook), and the wire value the UI's control
+  shows. This is the "persistent reactive vars: needs only a scon
+  ReadWriter" thread, now load-bearing. Consequences to check: scon
+  0.4.3 has named-tuple schemas internally, but whether a `ReadWriter`
+  is given for a named-tuple TYPE was not verified; and `notebook-api`
+  stops being dependency-free (it would depend on scon).
+- Outside the notebook a var is a plain holder of its initial value, so
+  the file compiles and runs; "was it submitted" is false and writes
+  from code are local.
+
+### The one new mechanism: telling reads from writes
+
+Today a var is deliberately split across two cells — readers use the
+exported value (and re-run on change), writers use the handle (and do
+not) — which is what stops a cell that updates a var from re-running
+itself. With one `val`, every use is a dependency on the same cell.
+**DECIDED (Jamie, 2026-12-01): two mechanisms, one per verdict** — the
+engine already gives every cell two verdicts per cascade, and a var
+splits along exactly that line:
+
+- **Recompile — static.** Which cells still COMPILE when a declaration
+  changes (a var's type, a form's fields) is a compile-time question,
+  and the existing machinery already answers it: referencing `paste` is
+  using a member of its declaring cell, so the API hash decides. Nothing
+  new is needed here.
+- **Re-run — dynamic.** Which cells must RUN again when a var's VALUE
+  changes is decided by what actually read it: `get` (and a field read
+  through `Selectable`) records (evaluating cell → var) in the store; a
+  change re-runs those cells. `peek` / `update` / `set` record nothing,
+  which is what keeps a writer from re-running on its own write. Exact
+  for conditional reads and for vars that are passed around.
+
+(How this was reached: run-time tracking was proposed first; Jamie asked
+why it needed to be dynamic; a fully static read/handle/escape
+classification in the extraction phase was drafted in reply; Jamie then
+drew the line above. The static draft is dropped — its escape rule was
+the weak part, and the compile-time half it wanted is the API hash.)
+
+One hole the dynamic half must close: a cell that has not executed in
+this session — restored from the output cache, or never run — has
+recorded no reads. PROPOSED: the read set is part of a cell's result.
+It is saved with the cached output, as (var → hash of the SON value
+read). That is the same record the cache needs anyway to know a cached
+output is still valid for the vars' current values, so one thing does
+both jobs: a cached cell is current iff every var it read still hashes
+the same, and a var change marks exactly the cached cells that read it.
+A cell that has never run has no output to be stale.
+CONFIRMED (Jamie), with the write policy: **nothing is flushed per
+change.** Read sets and var values live in memory during a session and
+reach disk only on save — which is already how the output cache and the
+companion `.state` file behave — so a slider drag writes nothing, and
+whatever coalescing applies to var writes applies unchanged.
+
+### What it deletes
+
+Managed cells: `managedBy` / `widget` / `registeredUnder` on `Cell`, the
+`<owner>--<name>` ids, the generated one-line source the UI parses for
+a value (`sourceFor` / `parseValue` — the wire format that twice had to
+be treated as UI contract), SetWidget as "rewrite source + run", widget
+reconciliation, and from 2026-12-01 the declaration/managed-cell shadow
+pair with its duplicate-name exemption and probe-context special case.
+Controls render on the declaring cell from a registry of vars.
+
+### Costs, stated plainly
+
+- Scalars read as `bucketSize.get`, not a plain name — there is no
+  keeping the plain name without an invisible definition.
+- It rewrites the smart-cells layer across kernel, server, protocol and
+  UI: the largest change since the incremental engine.
+- Script and notebook differ on writes: immediate for the lines below in
+  a script; applied after the cascade, re-running readers, in the
+  notebook.
+- A closure capturing a var and called later sees the then-current
+  value, not the value at definition.
+
+### OPEN
+
+1. ~~Scalar read syntax~~ DECIDED (Jamie): **`.get`**. It is the TRACKED
+   read (the reading cell re-runs on change); the existing `peek` stays
+   the untracked one, for writers. (`Vars.get[A](name)`, the by-name
+   static the managed cells call today, goes away with them.)
+2. ~~The dependency rule for vars~~ DECIDED: static for recompile,
+   dynamic for re-run; read sets saved with cached outputs, on save
+   only (above).
+3. `submitted` / `pressed` → ONE observation on any var. Jamie's
+   direction (2026-12-01), from Airstream's transactions: a cell running
+   in response to a var's update can observe that it is part of that
+   var's update TRANSACTION, and the same check hands over the current
+   value. This is the project's own framing already ("one cascade = one
+   transaction over a root set"), given a user-facing form. PROPOSED
+   shape, not confirmed: a query, not a callback — a cell re-runs, so
+   registering an observer on each run would pile up; the equivalent is
+   `x.updated: Option[A]`, `Some(value)` exactly when this run belongs
+   to a transaction that wrote `x` (name open: it sits beside the write
+   op `update`). Outside the notebook it is always `None`.
+   `paste.updated.foreach(p => os.write.over(inputs / p.file, p.body))`.
+   DECIDED (Jamie, same day):
+   - **Two kinds of read.** The check must itself subscribe the cell
+     (else it would never run to observe anything): `get` subscribes to
+     the VALUE (re-run only when it changed — the existing convergence
+     rule), `updated` subscribes to WRITES (re-run on every write, same
+     value or not). Airstream's signal / event split. It retires the
+     "intent widgets bypass the echo-skip" special case: a button is a
+     var whose writes are the event, with no counter.
+   - **Writes from code count**, like any other writer's (as in
+     Airstream) — one rule for browser, server and code. Consequence: a
+     cell that observes a var and then writes it (emptying a paste box
+     after saving) sees its own write as a second transaction and must
+     guard (`if p.body.nonEmpty`). Still to work out: how the existing
+     write-cycle error tells such a settling follow-up from a real loop
+     — presumably as now, by the second run not writing again.
+   Still open here: the name (`updated` vs the write op `update`), and
+   several vars written in one transaction (a form; code writing two
+   vars) — proposed: one cascade, `updated` is `Some` for each.
+4. ~~Where a control renders~~ — settled for now by presenting vars to the
+   unchanged UI as view-only widget cells (staging step 3).
+
+### Staging (proposal)
+
+1. ~~`get` and `updated` on the EXISTING var handle~~ SHIPPED 2026-12-01
+   — nothing else changed, so the model can be tried in a notebook
+   today: `val counter = Vars.reactive("count", 0)`, then in other cells
+   `counter.get`, `counter.updated`, `counter.peek`, `counter.set(…)`.
+   - Kernel: `ReactiveVar.get` / `.updated` record the read; each
+     evaluation reports `varReads`, `varObserves`, and `varTouches`
+     (every write, where `varWrites` stays "changed only").
+   - Server: keeps what each cell read on its last run. Propagating a
+     var write re-runs, in one plan, the managed cell and its dependents
+     plus the handle readers (when the value changed) and the observers
+     (always); the var is the cascade's trigger, which is what `updated`
+     sees. Handle readers and their dependents are cache-volatile until
+     stage 2.
+   - Write cycles: the old rule ("a var processed twice in one run is an
+     error") could not allow a cell that observes and then writes, which
+     the model requires. New rule: a cell writing a var again WHILE ITS
+     OWN WRITE to it is being propagated is the cycle; a different cell
+     writing in response is a new transaction; 64 transactions per run
+     bounds anything that never settles. An unchanged write by a cell
+     that does not itself observe the var is the old "settles" case and
+     is ignored.
+   - Proven on a scratch server over the HTTP API: a changed write
+     re-ran the `get` reader (and its dependent) and the observer but not
+     the `peek` cell; an unchanged write re-ran only the observer;
+     "observe, then reset values over 100" settled in two transactions
+     with no error; `update(_ + 1)` beside `get` was reported as not
+     converging instead of looping. Kernel tests cover the reporting.
+   - Wart of doing it on the existing handle: the old exported binding
+     still exists, so a handle named the same as its var is hidden by it
+     (`val counter = Vars.reactive("counter", …)` makes `counter` an
+     `Int` below). Use different names until managed cells go.
+   - Not yet: the browser cannot write a var (only code can), and
+     nothing is in `notebook.api`.
+2. ~~SON-serialized var state: persistence + hash folding~~ SHIPPED
+   2026-12-01.
+   - **`Vars.reactive` REQUIRES a `scalanotation.ReadWriter[A]`** — a
+     using parameter; a type without one is a compile error at the
+     declaration. (First built as optional, with an in-memory-only
+     fallback for types lacking one, to keep old vars working. Jamie,
+     same day: "I don't care about backwards compat, just always require
+     the ReadWriter" — the fallback and the server's "var with no
+     serialized form is cache-volatile" branches are gone.) Named tuples
+     are covered (scon's `NamedTupleSchema`; "it was the first case I
+     tried to support"), which is what forms will need.
+   - Each evaluation reports `varValues` (SON text of the vars it
+     declared or changed); the server keeps the latest per var.
+   - **Hashes:** a cell's hash folds in the SON of every var it read
+     through a handle on its last run (and a var's managed cell folds in
+     its own var). Such cells are cacheable again; only cells that ask
+     `updated` (provenance) stay cache-volatile.
+   - **The state file** (`<file>.state`, now for BOTH formats) gains
+     `vars`, `reads` (which vars each cell read — needed BEFORE running a
+     cell in a new session, to find its cached output) and, for
+     worksheet scripts, `edges` (a worksheet has nowhere else to keep the
+     evaluated DAG; with only parse-level edges its cached outputs were
+     looked up under different hashes, so worksheets were not really
+     output-cached across restarts until now). Old widgets-only files
+     still read. Flushed on save only.
+   - **Restore:** at the first evaluation of a kernel session the server
+     hands the saved values over (`SeedVars`); a declaration then starts
+     from its saved value instead of its initializer when the text still
+     reads as the var's type.
+   - Proven on a scratch server: after set + save + restart, readers came
+     back `Cached` with the right values without running; a `peek` cell
+     saw the restored value; a later `set` re-ran the cached reader and
+     its dependent (the "cell that has not run this session" hole).
+   - Notes: var SON is stored as a string inside the state file's SON
+     (embedding it as a raw sub-expression would read better); a cached
+     cell that performs side effects (a writer cell) shows as `Cached`
+     like any other.
+3. ~~`notebook.api`: `reactive`, `form` as a `Selectable` var, controls~~
+   SHIPPED 2026-12-01 (after a same-day stepping stone that put `form` on
+   top of the old form widget — replaced; see git history).
+   - `notebook.api` 0.2.0 (now depending on scon): `Var[A]` with `get` /
+     `updated` / `peek` / `set` / `update`; declarations `reactive`,
+     `slider`, `select`, `text`, `button`, `form`, `watch`. The val's name
+     is captured by a macro (`Symbol.spliceOwner`) — "must be the
+     right-hand side of a val" is a compile error everywhere.
+   - Form fields are `field.text` / `textArea` / `select` / `slider`
+     DESCRIPTIONS (`FormInput[A]`), so that the standalone functions can
+     return vars: `form((file = field.text("d"), body = field.textArea()))`
+     is a `FormVar[(file: String, body: String)]` — the value type is
+     `Tuple.InverseMap` of the fields. (The description class is not named
+     `Field`: on a case-insensitive file system its class file collides
+     with the `field` object's — that cost a confusing "Not found: type".)
+   - Kernel `Vars` hosts the API (store keyed by var name). Evaluations
+     report `varDecls` (name, control as a `WidgetSpec`, watched path) and
+     `varValues` (SON + the widgets' wire encoding). `KernelRequest.SetVar`
+     carries an outside write.
+   - Re-declaration rule (replaces "a changed spec resets the value"): the
+     value is kept while it still fits (type, options, range); a changed
+     DEFAULT moves it — which is how a declaration deliberately moves a
+     control (`select(files, default = justPasted)`).
+   - **Where a control is drawn** (was OPEN): decided by not changing the
+     UI. The server presents each control-bearing var as a widget cell
+     `<cell>--<name>` in `WorkspaceView` only — the exact shape the UI
+     already renders — so there was no UI or wire-format change, and the
+     kernel, DAG, hashes and saved notebook know nothing of it. A real
+     var registry in the UI (controls on the declaring cell, pinnable) is
+     a follow-up, now purely a UI job.
+   - Observers and the cache: a cell that asks `updated` is cache-volatile
+     only if its LAST run reacted to a write. A run outside any write sees
+     `None`, which is what a new session computes, so it is cached.
+   - Proven end to end on a scratch server (form submit writes a file and
+     empties itself, a watched directory re-lists, select follows a
+     changed default, slider, button, invalid value rejected, save, and
+     after a restart the controls show before anything runs and a control
+     works immediately). The AoC worksheet passes `scala-cli compile`.
+4. ~~Scalars as vars; input-node vars~~ SHIPPED 2026-12-01. Scalars are
+   stage 3's `slider` / `select` / `text` / `button`. The input node is
+   `watch(path): Var[Long]`, a stamp the server bumps when the file or
+   directory changes (polled, 500ms) — one primitive covers "re-list a
+   directory" and "re-read a file": read it in the cell that should
+   re-run. This is "Next up" item 3's file watcher; a TIMER input node is
+   still not built.
+5. ~~Delete managed cells and the shadow pair~~ SHIPPED 2026-12-01.
+   Removed: `notebook.kernel.Widgets` and its handles, `WidgetRuntime`,
+   `Vars.reactive(name, …)` and the `ReactiveVar` handle, the
+   `ReactiveVar` widget spec, `Evaluated.widgets` / `widgetWrites`,
+   widget reconciliation, SetWidget-as-source-rewrite, programmatic
+   widget writes, the press transaction (`alsoDependentsOf`), the
+   `.pressed` / `.submitted` provenance scan, the declaration/managed-cell
+   shadow pair with its duplicate-name exemption and probe special case,
+   and widget lifting in the worksheet loader.
+   - `Cell.managedBy` / `widget` / `registeredUnder` remain in the model
+     only as the view shape described above (and so saved notebooks keep
+     parsing); a SON notebook saved with managed cells has them dropped at
+     load.
+   - `demo/widgets` and `demo/charts` were converted through the live API
+     (every cell runs; every control, the form, the code-written var and
+     the button-resets-a-slider case were driven) and re-saved with their
+     `.state` files. The other three demos used no widgets.
+   - NOT done: the old design text in §2 above still describes managed
+     cells — it is history now; a notebook saved before today that used a
+     `ReactiveVar` managed cell needs its stale cells stripped by hand
+     (the enum case is gone, so it no longer parses).
+
+**The plan is complete.** Follow-ups, none blocking: a var registry in
+the UI; a timer input node; `updated`'s name; several vars written in
+one transaction (currently one transaction per var, in turn); a browser
+check — none of this session's UI-visible behaviour was seen in a
+browser.
+
+---
+
 ## dataframe-nt expression engine — from interpreted rows to plans (2026-08-27)
 
 The question that prompted this (Jamie): `fun`/`mapN` lift Scala functions
@@ -1389,6 +2163,70 @@ removes the floor for *changed* cells too.
   toolchain; custom toolchains keep the per-eval cost until the bridge grows
   a resident mode (would need a small reflective shim around a REPL-like
   driver inside the isolated classloader).
+
+### Evaluated: the upstream worksheet interface (scala/scala3#27007) — NOT adopted as the engine (2026-12-01)
+
+scala/scala3#27007 (merged 2026-11-23, labelled `needs-minor-release`;
+absent from the published 3.10.1 `scala3-repl` / `scala3-interfaces` jars,
+checked 2026-12-01 — so expected in the next minor after 3.10) adds a standard worksheet
+evaluator built on the REPL: a Java interface
+`dotty.tools.repl.worksheet.interfaces.WorksheetEvaluator` in
+`scala3-interfaces`, implemented in the `repl` module and discovered via
+`ServiceLoader`. `evaluate(filename, text)` returns statements
+(`position`, `summary`, `details` strings) plus diagnostics; there is
+`cancel()`, and `withClasspath` / `withScalacOptions` / `withScreenWidth`.
+Assessed from reading the merged source (commit `3d7dd23`); nothing was run.
+
+Why it is not a basis for the kernel engine:
+
+- **Linear, append-only incrementality.** The session is reused only when
+  the new text is the old text plus a suffix; any other edit discards it
+  and re-runs everything, side effects included. The kernel re-runs only
+  dataflow dependents and recompiles only on API-hash change.
+- **String outputs only.** Results are REPL-rendered text fitted to a
+  screen width — no value, symbol or type to hang `DisplayValue`,
+  `ValueDisplay`, `Inspect.of`, table paging or charts on.
+- **No compiler access.** `MemberExtraction` as a phase, API hashing,
+  notebook-order scoping and import harvesting need trees and contexts;
+  the implementation is all `private[worksheet]`, over `ReplCompiler`
+  with a linear `objectIndex` — the generation-numbered model dropped on
+  2026-08-22.
+- **One worksheet per evaluator.** A single session slot; `filename` is
+  an identity check, not a key, so alternating two filenames re-runs each
+  from the top. Several worksheets = several evaluators, each a full
+  resident compiler, with no bindings shared between them. So "one cell =
+  one worksheet" is not a way round the linear model. (Thread-safety of
+  running several evaluators concurrently was not checked.)
+- Widgets, reactive vars and press transactions rely on re-running one
+  stable `Cell_<id>` in isolation, which a prefix-append session cannot
+  express.
+
+Where it could still be useful:
+
+- **Not as the `//> using scala` path by default.** It looks like the
+  "reflective shim around a REPL-like driver" wished for under Fix 2, but
+  `CompilerBridge` already serves every version with the full feature set
+  (cold per compile); routing newer versions through the interface would
+  make them LOSE the DAG, widgets and rich outputs relative to older
+  ones. The fix for the bridge's cold cost that keeps everything is a
+  resident compiler instance inside the isolated loader — needs nothing
+  from this PR.
+- **An explicit, opt-in "plain worksheet" mode**, if interop with other
+  worksheet tooling is ever wanted. Select by capability, not version
+  range: `ServiceLoader.load(WorksheetEvaluator, loader)` on the isolated
+  loader (handles nightlies/RCs/backports); error naming the minimum
+  version when absent. Wiring needed: `DepResolver.scalaCompiler` must
+  also resolve the REPL artifact, and `CompilerBridge`'s parent loader
+  must share `dotty.tools.repl.worksheet.interfaces.*` (or the kernel
+  calls it reflectively — the kernel's own interfaces jar lacks the
+  package until it builds against a release that has it).
+- **Cancellation technique worth studying.** It stops running code via
+  `ReplBytecodeInstrumentation.setStopFlag` (a bytecode-instrumented stop
+  flag), not only thread interrupt — would catch tight CPU loops, and
+  might avoid discarding the resident compiler state on cancel.
+- **Export target.** For the "graduate to scala-cli" thread, a notebook
+  flattened to a linear `.worksheet.sc` would run under any tool speaking
+  this interface.
 
 ### Non-goals / notes
 

@@ -3,7 +3,7 @@
 A reactive Scala 3 notebook: typed cells forming a dependency DAG, evaluated by a
 resident compiler in a kernel subprocess, served over HTTP+WebSocket to a Laminar
 web UI. The initial usecase (see `financial-calculator-usecase.md`):
-**dataframe-nt is the data model, the notebook is the display/execution surface** —
+**Proper Columns (`proper.columns`, formerly dataframe-nt) is the data model, the notebook is the display/execution surface** —
 Example - tracking payments accross multiple sources, and analysing trends.
 `TODO.md` is the living design log and roadmap — read its "Next up" block and
 shipped/open markers before proposing work; designs are recorded there *with
@@ -11,16 +11,41 @@ their reasoning* and updated as they ship.
 
 ## Build / run / test
 
-- Mill 1.1.8 (`./mill`), Scala 3.8.4. Modules: `core` (cross JVM/JS: model,
-  protocol, display ADT) · `dataframe` (vendored dataframe-nt, also a
-  PublishModule) · `kernel` (compiler + evaluation subprocess) · `server`
+- Mill 1.4.1 (`./mill`), Scala 3.9.0. Modules: `core` (cross JVM/JS: model,
+  protocol, display ADT) · `api` (the library notebooks
+  import, `notebook.api` — reactive vars that are plain values outside the
+  kernel; NOT published on its own, it ships inside the app) ·
+  `kernel` (compiler + evaluation subprocess) · `server`
   (HTTP/WS, presentation compiler, workspace store) · `ui` (Laminar, ScalaJS) ·
-  `dist` (assembly jar).
+  `dist` (the distributed app — see "Distribution" below).
+- Distribution (decided 2026-12-16): ONE thin artifact,
+  `io.github.bishabosha:notebook-cli_3` (module `dist`, ~3.4MB: core + api +
+  kernel + server classes and the linked UI), whose POM lists the
+  third-party dependencies; version = the git tag. Run with coursier, which
+  resolves the dependencies into its shared cache:
+  `cs launch io.github.bishabosha:notebook-cli_3:<version> -- --file x.worksheet.sc`
+  or `cs install --channel <raw URL of channel.json> notebook`. There is
+  deliberately NO GitHub release attachment (Jamie: `cs launch` is enough).
+  Pushing a tag `v<version>` runs `.github/workflows/publish.yml` (tests,
+  then Maven Central; needs the four `MILL_PGP_*` / `MILL_SONATYPE_*` repo
+  secrets). Entry point is `notebook.server.Launcher`, which checks for
+  Java 21 before touching any library class (tapir is built for 21, so
+  `ServerMain` cannot even load on 17). The server hands its OWN classpath to the kernel
+  (`ServerMain.ownClasspathWithKernel`), so the kernel must be on it as a
+  plain jar — which is why testing a launcher against `~/.ivy2/local` fails
+  (coursier EMBEDS local-file artifacts in the launcher): test against an
+  HTTP-served Maven layout (`dist.publishM2Local --m2RepoPath`,
+  `python3 -m http.server`) and pass `--no-default` to `cs bootstrap`.
+  NOT yet released: the workflow has never run, nothing is on Central.
+  `./mill dist.assembly` still builds a self-contained 76MB jar.
 - Run: `./mill server.run [--port 8080] --file <ws>.notebook.sc
-  [--bsp <dir> --bsp-server scala-cli --module <name>]` — `--bsp` compiles a
+  [--cwd <dir>] [--bsp <dir> --bsp-server scala-cli --module <name>]` — `--bsp` compiles a
   scala-cli/Mill project and adds its classpath to cells, e.g. to immediately use the classpath of a project without modifying the build.
-- Tests: `./mill kernel.test` / `server.test` / `core.jvm.test` /
-  `dataframe.test`. **Run targets individually** — multi-target invocations can
+  `--file` also takes a plain `<name>.worksheet.sc` (created on save if
+  missing), split into cells; saving writes cells back into the script's own
+  text, and `--watch run|reload|off` (default `run`) follows outside edits
+  (TODO.md, "Worksheet-script notebook format").
+- Tests: `./mill kernel.test` / `server.test` / `core.jvm.test`. **Run targets individually** — multi-target invocations can
   report suites as "0 total, 1 ignored" (cached/selective); single-target runs
   show real totals. Core tests live in `core/test/src` (NOT `core/jvm/test/src`
   — the PlatformScalaModule test module never discovers that path).
@@ -46,7 +71,10 @@ Essentials:
   cells via implicit search; imports harvested post-typer as source text and
   re-typed at injection). No textual `import Cell_X.{...}` splicing.
 - **Notebook-order scoping**: a binding/import is visible only to cells BELOW
-  its definer. `Eval` carries the visible-above cell set; nearest-above wins.
+  its definer. `Eval` carries the visible-above cell set; nearest-above wins
+  in the kernel — but the SERVER rejects a name defined by two cells
+  (`DuplicateNames`, 2026-12-01: the lower definer fails at run time, both
+  get an editor error), so shadowing no longer reaches the kernel.
 - **Two verdicts per cell per cascade**: re-run (dataflow, the DAG rule) and
   recompile (API-hash driven). A widget tick recompiles zero dependents
   (dependent tick ~1ms; the finance dashboard's currency cascade ~50ms
@@ -57,42 +85,59 @@ Essentials:
 - The trailing expression is captured as `val __result = ( … )` — a trailing
   **assignment is deliberately not captured** (`(x = 47)` parses as a named
   tuple).
-- Kernel ↔ server protocol: JSON-RPC over stdio (`KernelProtocol`), kernel cwd
-  = the workspace file's directory (cells' relative paths resolve there).
+- Kernel ↔ server protocol: JSON-RPC over stdio (`KernelProtocol`). Kernel cwd
+  (where cells' relative paths resolve): `--cwd` if given, else the workspace
+  file's directory for a SON notebook, or the server's start directory for a
+  worksheet script (under `./mill server.run` that is this repo's root).
 
-## Smart cells: widgets, forms, reactive vars
+## State: reactive vars (rewritten 2026-12-01 — "everything is a reactive var")
 
-One pattern, three faces (design + deviations recorded in TODO.md §2):
-evaluation-time registration materializes **managed cells** (`managedBy`,
-`widget`, `registeredUnder` on `Cell`; id `<owner>--<name>`; hard-attached
-below the owner) that *export the value binding* — the declarer never sees the
-value, keeping it off the drag path.
+Design, decisions and how each was reached: TODO.md, "Everything is a
+reactive var". There are NO managed cells any more. Essentials:
 
-- `notebook.kernel.Widgets.select/text/slider/button` and
-  `Widgets.form(name)(field.text(…), field.select(…), …)` (atomic submit; the
-  value is a named-tuple literal). **The value lives IN the managed cell's
-  source** (`val n: Int = 4`) so hashing/caching/serialization work unchanged;
-  `SetWidget` = rewrite source + run. Server pushes `CellSourceChanged` so
-  clients' parsed-value labels stay live. SetWidget coalesces latest-wins
-  (`setWidgetAsync` + drainer thread); sliders stream `onInput` over the WS.
-- Constructors return **write handles** (`WidgetHandle[A].set`,
-  `ButtonHandle.press()/pressed`, `FormHandle.set/submitted`); kernel-side
-  writes are reported as `Evaluated.widgetWrites` and applied post-cascade
-  through the SetWidget path with the vars convergence rule. `pressed`/
-  `submitted` are cascade provenance (Eval carries `trigger`); a press/submit
-  is ONE transaction over the root set {managed cell, owner}; intent
-  SetWidgets bypass the drainer echo-skip; provenance-consulting cells are
-  cache-volatile. Details + the bugs that shaped this: TODO §2, 2026-08-31.
-- `Vars.reactive(name, init)` returns a typed `ReactiveVar[A]` handle
-  (in-memory store, macro-captured type spliced into the managed source).
-  **Readers use the exported binding; writers read through the handle**
-  (`peek`/`update`/`updateAndGet` — no DAG edge, no self-loop). Writes are
-  transactions applied after the writer's cascade and only propagate when the
-  value CHANGED (convergence); divergent read-write cells fail with a named
-  error. Var cells + transitive dependents are excluded from the output cache;
-  kernel restart re-seeds from the declaration.
-- Cross-cell writes to a plain `var` compile (imported setter) but are detected
-  at TASTy level and surfaced as cell warnings.
+- **One primitive**, in `notebook.api` (module `api`, depends only on scon; a
+  worksheet's `//> using dep io.github.bishabosha::notebook-api:…` is
+  treated as kernel-provided, the artifact itself is not published): a `Var[A]`
+  declared as a `val` — `reactive(init)`, `slider`, `select`, `text`,
+  `button`, `form((a = field.text(), b = field.textArea()))`, `watch(path)`.
+  The val's NAME is the var's identity (captured by a macro; not being the
+  right-hand side of a val is a compile error). `A` must have a scon
+  `ReadWriter` — no fallback, by Jamie's call.
+- **Outside the kernel a var is a plain holder of its initial value**, so a
+  file using the library is a complete program (`scala-cli` compiles and
+  runs it; `updated` is always `None` there).
+- **Reads**: `get` (cell re-runs when the value CHANGES), `updated`
+  (`Some(value)` during the transaction of a write; cell re-runs on EVERY
+  write — this replaced `pressed`/`submitted`), `peek` (neither). A form is
+  a `FormVar`, a `Selectable` whose fields read the current state.
+- **Two verdicts, two mechanisms** (Jamie): recompile is static (the API
+  hash, as for any binding); re-run is DYNAMIC — each evaluation reports
+  `varReads` / `varObserves` / `varTouches`, and the server re-runs those
+  cells when a var is written.
+- **Kernel** (`Vars.scala`) hosts the API: the store is keyed by var name
+  and outlives every cell's re-runs, including the declarer's. Re-declaring
+  keeps the value while it still fits the control; a changed default moves
+  it. `EvalContext.trigger` is `var:<name>` during a write's cascade.
+- **Writes are transactions** applied after the writer's cascade; writes
+  from code count like any other. A cell writing a var again while its OWN
+  write is propagated is a cycle (reported); 64 transactions per run bound
+  the rest. Outside writes (browser control, watched path) arrive as
+  `KernelRequest.SetVar` in the widgets' wire encoding.
+- **Controls are view-only.** `WorkspaceService.withControls` presents each
+  control-bearing var to clients as a widget cell `<cell>--<name>` (the
+  shape the UI already draws from: `Cell.managedBy`/`widget`, value in a
+  one-line source). Those cells exist ONLY in `WorkspaceView`; SetWidget on
+  one is `setVar`. `WidgetSpec`/`FieldSpec` survive as the UI's control
+  description; `sourceFor`/`parseValue` as that view's value encoding.
+- **Persistence**: `<file>.state` (SON, both formats, flushed on save only)
+  holds var values, each cell's read set, the controls (so they show before
+  anything runs), and a worksheet's edges. A cell's hash folds in the SON of
+  every var it read, so readers are output-cached; only a cell whose LAST
+  run reacted to a write (`updated` was Some) is not.
+- **Input nodes**: `watch(path)` is a `Var[Long]` the server bumps when the
+  file/directory changes (`pollWatches`, 500ms).
+- Cross-cell writes to a plain `var` compile (imported setter) but are
+  detected at TASTy level and surfaced as cell warnings.
 
 ## Display pipeline
 
@@ -101,8 +146,8 @@ TODO.md §1. Cases include `Table` (with `FetchSlice` paging), `Chart`
 (Vega-Lite spec JSON; rendered by vendored `ui/vendor/vega.js`, themed in
 `ChartView`), `Html` (sandboxed `allow-scripts` iframe escape hatch — sandbox
 blocks same-origin, NOT network, so CDN scripts load), `Markup`, atoms/structs.
-Producers: `notebook.kernel.Html(page)`, `ntdataframe.VegaChart(json)`, and the
-`df.plot` bridge (`dataframe/src/ntdataframe/VegaPlot.scala`:
+Producers: `notebook.kernel.Html(page)`, `proper.columns.VegaChart(json)`, and the
+`df.plot` bridge (`VegaPlot.scala` in the proper-columns repo:
 `df.plot.titled(…).sized(…).line(x = col.a, y = col.b, series = col.c)` —
 options chain BEFORE the mark call). Library types are special-cased in
 `kernel/Render.scala`; extracting a `notebook-display-api` artifact to retire
@@ -131,6 +176,14 @@ scon writes `Some(x)` as bare `x`; enum cases render `(Case = null)`.
 jsoniter enum payloads on the wire look like `{"type":"Code"}`. jsoniter's
 macro **hangs on mutually recursive ADTs** (why `FieldSpec` is a flat enum).
 
+Worksheet scripts (`<name>.worksheet.sc`) are the other workspace format: the
+file stays the user's script. `WorksheetScript.layout/render` map cells to
+spans of the text (untouched text survives a save byte for byte);
+`WorksheetSync.merge` is the cell-level three-way merge between disk and
+unsaved notebook edits (notebook's unsaved cells win, everything else follows
+the disk); `WorksheetWatcher` polls the file. Structural changes reach clients
+as `WsEvent.WorkspaceChanged` (UI re-fetches).
+
 ## Demos & verification workflow
 
 `demo/`: `widgets`, `charts`, `dataframes`, `csv-sniffing` (+`statement.csv`,
@@ -147,16 +200,18 @@ before trusting live-run results.
 
 ## Sibling repos
 
-- `github.com/bishabosha/scalar-2025` — upstream dataframe-nt. The `dataframe/` module
-  here is a **hand-synced vendored copy** (see its README); improvements flow
-  both ways — when you change one, sync the other and bump
-  `.project-version`/`publishVersion`. `./mill dataframe.publishLocal`
-  publishes `io.github.bishabosha::dataframe-nt:<version>` for scala-cli
-  consumers. **Never publish `-SNAPSHOT`** — coursier re-checks snapshot
+- `github.com/bishabosha/proper-columns` (`~/workspace/proper-columns`) — the
+  dataframe library, extracted 2026-12-02 from `scalar-2025` (where it was
+  dataframe-nt, package `ntdataframe`) and from the vendored `dataframe/`
+  module that used to live here. Now an ordinary kernel dependency
+  (`V.properColumns` in `build.mill`), Mill 1.4.0, version from its git tag.
+  Released to Maven Central from 0.1.0 (2026-12-15, built with Scala 3.9.0,
+  which is why this repo moved to 3.9.0); pushing a `v*` tag there publishes.
+  To try an unreleased change: `./mill __.publishLocal` there, then point
+  `V.properColumns` here at the version it prints.
+  **Never publish `-SNAPSHOT`** — coursier re-checks snapshot
   metadata against every configured resolver on each run, and one unreachable
-  resolver means minutes-long hangs. Feature branches + PRs there; don't
-  commit to its `main`. Sync branches `dataframe-0.1.12` through `-0.1.21`
-  exist, unpushed.
+  resolver means minutes-long hangs.
 - `~/workspace/fincalc` — the sample financial calculations project, to remodel with
   notebook and dataframe.
 - `github.com/bishabosha/scala-object-notation` — scon upstream (also Jamie's).
@@ -172,11 +227,11 @@ before trusting live-run results.
   overloads also break `col` given-injection).
 - `scala-cli compile` crash output says "Error compiling project" — grep
   case-insensitively for `error|exception`, plain `error]` greps miss it.
-- `TupledFunction` is still experimental; dataframe-nt uses explicit arities.
+- `TupledFunction` is still experimental; proper-columns uses explicit arities.
 - 3.8 synthesizes named-tuple mirrors natively.
 - Under `-Yexplicit-nulls`, flexible types (`(Month)?`) must not leak into
   inferred def results — pin with typed function vals.
-- dataframe-nt API style: trailing inferred type clauses — an extra VALUE
+- proper-columns API style: trailing inferred type clauses — an extra VALUE
   clause after them breaks inference; keep value params in one clause and use
   evidence (see `leftJoinDefault`).
 
@@ -185,24 +240,31 @@ before trusting live-run results.
 - **Commit only when asked.** Match the repo's short lowercase message style;
   group by directory/module, ordered so each prefix builds. **No Claude
   attribution in commits** (no Co-Authored-By).
-- The user (Jamie, bishabosha) owns scala-object-notation, dataframe-nt, and
+- The user (Jamie, bishabosha) owns scala-object-notation, proper-columns, and
   the proving-ground project — prefer their libraries; upstream improvements
   are welcome.
 - Update `TODO.md` as designs ship — it is the project's memory; keep
   DONE/SHIPPED markers honest and include reasoning. Anything specific to the
   proving-ground project goes in ITS repo's docs, not here.
 
-## Current open threads (2026-08-31 — cross-check TODO.md first)
+## Current open threads (2026-12-01 — cross-check TODO.md first)
 
-Open: input nodes (file watcher/timer = a reactive var the server writes) ·
+Open: a TIMER input node (the file/directory one shipped as `watch`) ·
+a var registry in the UI (controls are view-only widget cells for now) ·
 slice D of the incremental engine (per-name invalidation) + compile-dep
-invalidation subsuming the import-change sweep · markdown text cells ·
-`notebook-display-api` artifact · postMessage widget bridge · export/lockfile
-("graduate" to scala-cli) · persistent reactive vars (unblocked: needs only a
-scon ReadWriter) · Selectable/store research (managed-cell values out of
-source — deliberately sequenced after the handle API) · inspector follow-up
-batch (TODO §7: watch persistence, bottom-dock grid, sparklines, pop-out) ·
-`scanFrom` (spelling nicety, unbuilt).
+invalidation subsuming the import-change sweep · markdown text cells (in a
+worksheet they become comments on save) · display types into
+`notebook-api` (the `notebook-display-api` seam) · postMessage widget
+bridge · export/lockfile · inspector follow-up batch (TODO §7) · converter
+from SON notebooks to worksheet scripts · `scanFrom`.
+
+Shipped 2026-12-01 (TODO.md, "Worksheet-script notebook format" and
+"Everything is a reactive var"): a notebook can be a plain `.worksheet.sc`
+(cells = blank-line groups; write-back; file watching with a cell-level
+merge; `--cwd`); duplicate top-level names are an error in both formats;
+state is reactive vars in `notebook.api` with SON-serialized values, and
+managed cells are gone. NOTHING UI-visible from that day was seen in a
+browser — the Chrome extension was not connected.
 
 Shipped 2026-08-31 (from live worksheet use — see TODO §2/§7 and the usecase
 doc for reasoning): widget write handles + `pressed`/`submitted` provenance
@@ -210,10 +272,11 @@ with the press-transaction model; SeedImports (first slice of the two-layer
 dep graph: parse-level imports-only context layers — import providers are
 seeded, not eagerly run); inspector dock + pinned watches; animated charts
 (`df.plot.animate`, tiers 1–2) + chart shrink-to-fit; form reset button.
-dataframe-nt is vendored at 0.1.24 — the full version-by-version changelog
+The dataframe library was vendored here as dataframe-nt through 0.1.24
 (0.1.12 windowed ops → 0.1.15 expression engine → 0.1.20/0.1.21 breaking
 mainstream alignment → 0.1.22 `crossJoin` → 0.1.23 density-agnostic `concat`
-→ 0.1.24 `animate`) lives in `dataframe/README.md`. Lesson recorded twice
+→ 0.1.24 `animate`); the version-by-version changelog is in this repo's git
+history at `dataframe/README.md`. It is now proper-columns (Sibling repos). Lesson recorded twice
 over: a wire format the UI parses (e.g. managed-cell source) is part of the
 UI contract — changing it demands a `ui.fastLinkJS` rebuild AND a UI-path
 test.

@@ -1,6 +1,6 @@
 # notebook.sc
 
-An interactive computing workspace for the browser, built on Scala 3.8.4 with Mill.
+An interactive computing workspace for the browser, built on Scala 3.9.0 with Mill.
 
 Cells contain Scala code or text. Together they form a **dependency DAG**: evaluating a
 cell re-evaluates its transitive dependents (and lazily evaluates missing upstream cells
@@ -40,12 +40,26 @@ Development (Mill wires the kernel classpath and linked UI assets via `forkEnv`)
 ./mill server.run [--port 8080] [--file demo/demo.notebook.sc]
 ```
 
-Standalone (one self-contained jar — server, kernel, and UI resources; the kernel
-subprocess is spawned from the jar itself):
+Standalone (one self-contained jar — server, kernel, and UI resources; needs
+Java 21 or later):
 
 ```
 ./mill dist.assembly
 java -jar out/dist/assembly.dest/out.jar [--port 8080] [--file my.notebook.sc]
+```
+
+Once released (it is not yet), no checkout is needed — with
+[coursier](https://get-coursier.io) and Java 21 or later:
+
+```
+cs launch io.github.bishabosha:notebook-cli_3:<version> -- --file my.worksheet.sc
+```
+
+or install a `notebook` command:
+
+```
+cs install --channel https://raw.githubusercontent.com/bishabosha/notebook.sc/main/channel.json notebook
+notebook --file my.worksheet.sc
 ```
 
 then open http://localhost:8080. `NOTEBOOK_KERNEL_CLASSPATH` / `NOTEBOOK_UI_ASSETS` /
@@ -147,9 +161,9 @@ recompile skipping, stdout capture, error diagnostics, tabular rendering).
   `ValueDisplay` for the binding's static type (named tuples render with their labels —
   single values as labelled records, collections as labelled tables, schema available
   even for empty collections) and falls back to the runtime-structural `Render`.
-  Cells compile with `-experimental` (dataframe-nt and the kernel's own classes
+  Cells compile with `-experimental` (Proper Columns and the kernel's own classes
   require it), and the presentation compiler matches.
-- `dataframe-nt` is on the kernel classpath (rendered via its own pretty-printer;
+- [Proper Columns](https://github.com/bishabosha/proper-columns) is on the kernel classpath (rendered via its own pretty-printer;
   first-class `Table` extraction pending public column accessors).
 - WebSocket push for cell states (netty-sync supports WS via Ox) is stubbed out in
   favour of full-state responses for now.
@@ -158,7 +172,6 @@ recompile skipping, stdout capture, error diagnostics, tabular rendering).
 
 ## License
 
-Apache License 2.0 (see `LICENSE` and `NOTICE`). The vendored `dataframe/`
-module is Apache-2.0 like its upstream; the vendored JavaScript bundles in
+Apache License 2.0 (see `LICENSE` and `NOTICE`). The vendored JavaScript bundles in
 `ui/vendor/` contain third-party code under MIT, BSD-3-Clause and ISC
 licenses — notices in `ui/vendor/THIRD-PARTY-NOTICES.md`.

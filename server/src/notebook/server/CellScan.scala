@@ -61,21 +61,55 @@ object CellScan:
       out.toVector
     catch case NonFatal(_) => Vector.empty
 
-  /** Top-level definition names: vals, vars, defs, objects, classes, enums,
-    * type aliases, givens.
+  /** A top-level definition: its name and the `[from, to)` span of the name
+    * in the source (the whole definition when the name has no span).
     */
-  def defs(source: String): Set[String] =
+  final case class Definition(name: String, from: Int, to: Int)
+
+  /** Top-level definitions in source order: vals, vars, defs, objects,
+    * classes, enums, type aliases, named givens, and every variable a
+    * top-level pattern definition binds (`val (a, b) = …`, `val a, b = …`).
+    * Anonymous definitions (`given Ord[Int] = …`, `val _ = …`) define no
+    * name. Extension methods are not listed.
+    */
+  def definitions(source: String): Vector[Definition] =
     try
       given Context = silentCtx
       val sourceFile = SourceFile.virtual("<cell>", source)
       val parser = Parser(sourceFile)(using summon[Context].withSource(sourceFile))
-      parser
-        .blockStatSeq()
-        .collect {
-          case vd: untpd.ValDef                                      => vd.name.toString
-          case dd: untpd.DefDef if !dd.name.toString.startsWith("<") => dd.name.toString
-          case md: untpd.ModuleDef                                   => md.name.toString
-          case td: untpd.TypeDef                                     => td.name.toString
-        }
-        .toSet
-    catch case NonFatal(_) => Set.empty
+      val out = Vector.newBuilder[Definition]
+      def add(name: String, tree: untpd.Tree, nameSpan: dotty.tools.dotc.util.Spans.Span): Unit =
+        if name.nonEmpty && name != "_" && !name.startsWith("<") then
+          val span = if nameSpan.exists then nameSpan else tree.span
+          if span.exists then out += Definition(name, span.start.max(0), span.end.min(source.length))
+          else out += Definition(name, 0, 0)
+      // variables bound by a pattern: lower-case identifiers and `x @ p`
+      // binders, but not the extractor/constructor being applied
+      def binds(pat: untpd.Tree): Unit = pat match
+        case id: untpd.Ident =>
+          // a backquoted identifier is a stable-identifier pattern, not a binder
+          val n = id.name.toString
+          if !id.isBackquoted && n.headOption.exists(c => c.isLower || c == '_') then add(n, id, id.span)
+        case b: untpd.Bind =>
+          add(b.name.toString, b, b.nameSpan)
+          binds(b.body)
+        case untpd.Typed(expr, _)     => binds(expr)
+        case untpd.Tuple(trees)       => trees.foreach(binds)
+        case untpd.Parens(inner)      => binds(inner)
+        case untpd.Apply(_, args)     => args.foreach(binds)
+        case untpd.InfixOp(l, _, r)   => binds(l); binds(r)
+        case _                        => ()
+      parser.blockStatSeq().foreach {
+        case vd: untpd.ValDef    => add(vd.name.toString, vd, vd.nameSpan)
+        case dd: untpd.DefDef    => add(dd.name.toString, dd, dd.nameSpan)
+        case md: untpd.ModuleDef => add(md.name.toString, md, md.nameSpan)
+        case td: untpd.TypeDef   => add(td.name.toString, td, td.nameSpan)
+        case pd: untpd.PatDef    => pd.pats.foreach(binds)
+        case _                   => ()
+      }
+      out.result()
+    catch case NonFatal(_) => Vector.empty
+
+  /** Top-level definition names — see [[definitions]]. */
+  def defs(source: String): Set[String] =
+    definitions(source).iterator.map(_.name).toSet
