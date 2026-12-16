@@ -40,13 +40,17 @@ Development (Mill wires the kernel classpath and linked UI assets via `forkEnv`)
 ./mill server.run [--port 8080] [--file demo/demo.notebook.sc]
 ```
 
-Standalone (one self-contained jar — server, kernel, and UI resources; the kernel
-subprocess is spawned from the jar itself):
+Standalone (one self-contained jar — server, kernel, and UI resources; needs
+Java 21 or later):
 
 ```
 ./mill dist.assembly
 java -jar out/dist/assembly.dest/out.jar [--port 8080] [--file my.notebook.sc]
 ```
+
+The distributed form is a thin `io.github.bishabosha:notebook_3` artifact
+installed with [coursier](https://get-coursier.io) through `channel.json`;
+it is not released yet.
 
 then open http://localhost:8080. `NOTEBOOK_KERNEL_CLASSPATH` / `NOTEBOOK_UI_ASSETS` /
 `NOTEBOOK_UI_VENDOR` remain available as overrides but are not required.

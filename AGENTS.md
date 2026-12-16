@@ -12,11 +12,28 @@ their reasoning* and updated as they ship.
 ## Build / run / test
 
 - Mill 1.1.8 (`./mill`), Scala 3.9.0. Modules: `core` (cross JVM/JS: model,
-  protocol, display ADT) · `api` (`notebook-api`: the library notebooks
-  import — reactive vars that are plain values outside the kernel) ·
+  protocol, display ADT) · `api` (the library notebooks
+  import, `notebook.api` — reactive vars that are plain values outside the
+  kernel; NOT published on its own, it ships inside the app) ·
   `kernel` (compiler + evaluation subprocess) · `server`
   (HTTP/WS, presentation compiler, workspace store) · `ui` (Laminar, ScalaJS) ·
-  `dist` (assembly jar).
+  `dist` (the distributed app — see "Distribution" below).
+- Distribution (decided 2026-12-16): ONE thin artifact,
+  `io.github.bishabosha:notebook_3` (module `dist`, ~3.4MB: core + api +
+  kernel + server classes and the linked UI), whose POM lists the
+  third-party dependencies; version = the git tag. Installed with coursier
+  (`cs install --channel <raw URL of channel.json> notebook`), which
+  resolves the dependencies into its shared cache; for a GitHub release the
+  attachment is a `cs bootstrap` launcher (~170KB, downloads on first run),
+  not the assembly. The server hands its OWN classpath to the kernel
+  (`ServerMain.ownClasspathWithKernel`), so the kernel must be on it as a
+  plain jar — which is why testing a launcher against `~/.ivy2/local` fails
+  (coursier EMBEDS local-file artifacts in the launcher): test against an
+  HTTP-served Maven layout (`dist.publishM2Local --m2RepoPath`,
+  `python3 -m http.server`) and pass `--no-default` to `cs bootstrap`.
+  Needs Java 21+ (virtual threads); nothing checks that yet. NOT yet
+  released: no publish workflow, nothing on Central.
+  `./mill dist.assembly` still builds a self-contained 76MB jar.
 - Run: `./mill server.run [--port 8080] --file <ws>.notebook.sc
   [--cwd <dir>] [--bsp <dir> --bsp-server scala-cli --module <name>]` — `--bsp` compiles a
   scala-cli/Mill project and adds its classpath to cells, e.g. to immediately use the classpath of a project without modifying the build.
@@ -74,8 +91,9 @@ Essentials:
 Design, decisions and how each was reached: TODO.md, "Everything is a
 reactive var". There are NO managed cells any more. Essentials:
 
-- **One primitive**, in `notebook.api` (module `api`, artifact
-  `io.github.bishabosha::notebook-api`, depends only on scon): a `Var[A]`
+- **One primitive**, in `notebook.api` (module `api`, depends only on scon; a
+  worksheet's `//> using dep io.github.bishabosha::notebook-api:…` is
+  treated as kernel-provided, the artifact itself is not published): a `Var[A]`
   declared as a `val` — `reactive(init)`, `slider`, `select`, `text`,
   `button`, `form((a = field.text(), b = field.textArea()))`, `watch(path)`.
   The val's NAME is the var's identity (captured by a macro; not being the
