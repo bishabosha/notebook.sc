@@ -7,9 +7,12 @@
 > vendored `dataframe/` module here was deleted in favour of a normal kernel
 > dependency (`V.properColumns`). Entries below keep the names that were
 > true when written. Pinned to the Maven Central release 0.1.0 (built with
-> Scala 3.9.0, so this repo moved to 3.9.0 with it). Open: publishing
-> `notebook-api` and a runnable `dist` jar are the remaining steps for other
-> people to run a notebook.
+> Scala 3.9.0, so this repo moved to 3.9.0 with it). Other people can
+> now run a notebook: notebook.sc 0.1.0 was released to Maven Central on
+> 2026-12-16 as `io.github.bishabosha:notebook-cli_3`, run through coursier
+> (`cs launch`, or `cs install` with this repo's `channel.json`).
+> `notebook-api` is deliberately not published on its own; it ships inside
+> the app.
 
 ## Roadmap — toward a truly useful interactive computing environment
 

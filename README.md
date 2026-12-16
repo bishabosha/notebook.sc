@@ -1,5 +1,7 @@
 # notebook.sc
 
+[![Maven Central](https://img.shields.io/maven-central/v/io.github.bishabosha/notebook-cli_3)](https://central.sonatype.com/artifact/io.github.bishabosha/notebook-cli_3)
+
 An interactive computing workspace for the browser, built on Scala 3.9.0 with Mill.
 
 Cells contain Scala code or text. Together they form a **dependency DAG**: evaluating a
@@ -48,12 +50,14 @@ Java 21 or later):
 java -jar out/dist/assembly.dest/out.jar [--port 8080] [--file my.notebook.sc]
 ```
 
-Once released (it is not yet), no checkout is needed — with
+Released (from 0.1.0, on Maven Central) — no checkout is needed, only
 [coursier](https://get-coursier.io) and Java 21 or later:
 
 ```
-cs launch io.github.bishabosha:notebook-cli_3:<version> -- --file my.worksheet.sc
+cs launch io.github.bishabosha:notebook-cli_3:latest.release -- --file my.worksheet.sc
 ```
+
+(`latest.release` picks the newest release; put a version number there to pin one.)
 
 or install a `notebook` command:
 

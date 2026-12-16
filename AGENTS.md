@@ -36,7 +36,15 @@ their reasoning* and updated as they ship.
   (coursier EMBEDS local-file artifacts in the launcher): test against an
   HTTP-served Maven layout (`dist.publishM2Local --m2RepoPath`,
   `python3 -m http.server`) and pass `--no-default` to `cs bootstrap`.
-  NOT yet released: the workflow has never run, nothing is on Central.
+  Released from 0.1.0 (2026-12-16, tag `v0.1.0` on the merge commit of PR
+  #1): the workflow published it, Central served it 11 minutes later, and
+  both `cs launch` and `cs install` through the channel were run against
+  the Central artifact. The README and `channel.json` say `latest.release`,
+  so neither needs a bump per release — but a `dist.publishLocal` build in
+  `~/.ivy2/local` SHADOWS it on this machine (coursier picked a local
+  `0.0.0-79-…` over Central's 0.1.0): delete the local build after testing.
+  Tag the commit itself — a tag elsewhere publishes a
+  `<tag>-<n>-<hash>` version.
   `./mill dist.assembly` still builds a self-contained 76MB jar.
 - Run: `./mill server.run [--port 8080] --file <ws>.notebook.sc
   [--cwd <dir>] [--bsp <dir> --bsp-server scala-cli --module <name>]` — `--bsp` compiles a
@@ -204,7 +212,7 @@ before trusting live-run results.
   dataframe library, extracted 2026-12-02 from `scalar-2025` (where it was
   dataframe-nt, package `ntdataframe`) and from the vendored `dataframe/`
   module that used to live here. Now an ordinary kernel dependency
-  (`V.properColumns` in `build.mill`), Mill 1.4.0, version from its git tag.
+  (`V.properColumns` in `build.mill`), Mill 1.4.1, version from its git tag.
   Released to Maven Central from 0.1.0 (2026-12-15, built with Scala 3.9.0,
   which is why this repo moved to 3.9.0); pushing a `v*` tag there publishes.
   To try an unreleased change: `./mill __.publishLocal` there, then point
